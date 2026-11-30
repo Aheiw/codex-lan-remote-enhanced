@@ -47,6 +47,7 @@ final class RichMessageView extends WebView {
         settings.setGeolocationEnabled(false);settings.setBlockNetworkLoads(true);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setSupportMultipleWindows(false);settings.setJavaScriptCanOpenWindowsAutomatically(false);
+        if(!fitContent){settings.setBuiltInZoomControls(true);settings.setDisplayZoomControls(false);settings.setSupportZoom(true);}
         settings.setTextZoom(100);settings.setDefaultTextEncodingName("UTF-8");
         addJavascriptInterface(new NativeCallbacks(),"CodexNative");
         setWebViewClient(new WebViewClient(){
@@ -77,9 +78,22 @@ final class RichMessageView extends WebView {
         @JavascriptInterface public void heightChanged(int cssPixels,int forRevision){post(()->{
             if(disposed||!fitContent||forRevision!=revision||cssPixels<1)return;
             int height=dp(Math.min(cssPixels,32768));ViewGroup.LayoutParams params=getLayoutParams();
-            if(params!=null&&Math.abs(params.height-height)>dp(1)){params.height=height;setLayoutParams(params);}
+            if(params!=null&&Math.abs(params.height-height)>dp(1)){
+                android.view.ViewParent parent=getParent();while(parent!=null&&!(parent instanceof TranscriptListView))parent=parent.getParent();
+                if(parent instanceof TranscriptListView)((TranscriptListView)parent).contentWillChange();
+                params.height=height;setLayoutParams(params);
+            }
         });}
         @JavascriptInterface public void copyCode(String text){if(text==null||text.length()>2000000)return;post(()->{if(disposed)return;((ClipboardManager)getContext().getSystemService(Context.CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("聊天内容",text));Toast.makeText(getContext(),"已复制",Toast.LENGTH_SHORT).show();});}
+        @JavascriptInterface public void openVisual(String kind,String source){if(source==null||source.length()>1000000||!("svg".equals(kind)||"mermaid".equals(kind)))return;post(()->{
+            if(disposed||!(getContext() instanceof android.app.Activity))return;
+            android.app.Dialog dialog=new android.app.Dialog(getContext(),android.R.style.Theme_Material_NoActionBar);
+            android.widget.LinearLayout body=new android.widget.LinearLayout(getContext());body.setOrientation(android.widget.LinearLayout.VERTICAL);body.setBackgroundColor(dark?0xff1b1b1b:0xfffafcfb);
+            android.widget.Button close=new android.widget.Button(getContext());close.setText("关闭 · 双指缩放查看图形");body.addView(close);close.setOnClickListener(v->dialog.dismiss());
+            RichMessageView web=new RichMessageView(getContext(),"```"+kind+"\n"+source+"\n```",false);body.addView(web,new android.widget.LinearLayout.LayoutParams(-1,0,1));dialog.setContentView(body);dialog.setOnDismissListener(d->web.dispose());dialog.show();if(dialog.getWindow()!=null)dialog.getWindow().setLayout(-1,-1);
+        });}
+        @JavascriptInterface public void saveResource(String name,String base64){if(disposed||base64==null||base64.length()>16000000||!("diagram.svg".equals(name)||"diagram.png".equals(name)))return;post(()->{if(!disposed&&getContext() instanceof MainActivity)((MainActivity)getContext()).saveVisual(name,base64);});}
+        @JavascriptInterface public void openRemoteImage(String url){if(url==null||url.length()>4096)return;post(()->{if(!disposed&&getContext() instanceof MainActivity)((MainActivity)getContext()).openRemoteImage(url);});}
     }
     @Override protected void onAttachedToWindow(){super.onAttachedToWindow();if(!disposed)onResume();}
     @Override protected void onDetachedFromWindow(){if(!disposed)onPause();super.onDetachedFromWindow();}

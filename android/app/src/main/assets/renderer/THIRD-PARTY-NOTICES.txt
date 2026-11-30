@@ -14,3 +14,6 @@ https://github.com/highlightjs/highlight.js
 See LICENSE-HIGHLIGHT.txt.
 
 All scripts, styles and fonts are packaged locally. No CDN is used.
+
+Mermaid 11.16.1, MIT License, https://github.com/mermaid-js/mermaid
+See LICENSE-MERMAID.txt. Loaded from packaged assets only when a Mermaid diagram is present.

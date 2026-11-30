@@ -55,3 +55,11 @@ test('modern desktop start, steer and queue retain native images and exact file 
  for(const method of ['turn/start','turn/steer','thread/queue/add']){const params=calls.find(call=>call.method===method).params;assert.equal(params.input[1].type,'localImage');assert.equal(params.input[1].path,'local-image.png');assert.match(params.input[0].text,/local-data\.bin/);}
  assert.equal(calls.find(call=>call.method==='turn/steer').params.expectedTurnId,'active');assert.match(calls.find(call=>call.method==='thread/queue/add').params.input[0].text,/## My request:\nqueued text$/);
 });
+test('resuming a paused queue uses atomic native dispatch and refuses stale first items or active turns',async()=>{
+ const client=new ModernDesktopClient({controlThreadIds:['chat-a']});client.initialized=true;let status='interrupted',first='queued-one';const calls=[];
+ client.rpc=async(method,params)=>{calls.push({method,params});if(method==='thread/turns/list')return{data:[{id:'turn',status}]};if(method==='thread/queue/list')return{data:[{id:first,input:[{type:'localImage',path:'kept.png'}]}]};return{};};
+ await client.resumeQueue('chat-a','queued-one');assert.deepEqual(calls.find(row=>row.method==='thread/queue/start').params,{threadId:'chat-a',queuedSubmissionId:'queued-one'});
+ assert.ok(!calls.some(row=>row.method==='thread/queue/delete'||row.method==='turn/start'));
+ calls.length=0;status='inProgress';await assert.rejects(client.resumeQueue('chat-a','queued-one'),/仍在执行/);assert.ok(!calls.some(row=>row.method==='thread/queue/start'));
+ status='interrupted';first='new-first';await assert.rejects(client.resumeQueue('chat-a','queued-one'),/首条已变化/);
+});

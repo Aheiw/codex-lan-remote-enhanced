@@ -7,6 +7,7 @@
 第三方组件保持各自许可证：
 
 - KaTeX 0.16.11：MIT；包含字体和许可证，见 `android/app/src/main/assets/renderer/`。
+- Mermaid 11.16.1：MIT，离线完整发行组件；许可证见渲染资源目录。
 - Marked：MIT，包含其附带 Markdown 声明；Highlight.js 11.11.1：BSD 3-Clause。许可证均在渲染资源目录。
 - Android ZXing、Vosk、JNA 和 EasyTier 原生库沿用上游固定依赖和声明；原生库来源及哈希见 `scripts/prepare-easytier.ps1`。
 - Windows 插件运行包包含 Node.js、qrcode-generator、EasyTier、Wintun 的许可证和对应来源说明（`licenses/`）；组件未修改。

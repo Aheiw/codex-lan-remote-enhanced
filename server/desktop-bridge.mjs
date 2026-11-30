@@ -163,7 +163,8 @@ export class DesktopBridge extends EventEmitter {
           toolResults: turn.toolResults?.length ? turn.toolResults : previous?.toolResults || [] });
       }
       return { id: entry.id, name: entry.name || '桌面聊天', ready: entry.ready,
-        queueSupported:!!this.historyReader?.queuedMessages,
+        queueSupported:!!this.client?.refreshQueue||!!this.historyReader?.queuedMessages,
+        queueResumeSupported:typeof this.client?.resumeQueue==='function'&&this.client.queueResumeAvailable!==false,
         queuedMessages:(entry.nativeQueue||[]).slice(0,100).map(message=>{const text=String(message.prompt||message.context?.prompt||'').slice(0,16000);return{id:message.id,text,files:messageFiles(text),status:message.submission?.status||'queued'};}),
         model: state?.latestThreadSettings?.model || state?.latestModel || entry.modelSettings?.model || '', reasoningEffort:state?.latestReasoningEffort || state?.latestThreadSettings?.effort || entry.modelSettings?.reasoningEffort || '',
         serviceTier:state?.latestThreadSettings?.serviceTier??'default',
@@ -195,7 +196,7 @@ export class DesktopBridge extends EventEmitter {
     });
   }
   async command(threadId, command, serialized = false) {
-    if(!serialized&&['queue','queue-remove'].includes(command.op)){
+    if(!serialized&&['queue','queue-remove','queue-resume'].includes(command.op)){
       const entry=this.entries.get(threadId);if(!entry)throw Error('聊天尚未就绪，请等待重新连接');
       const operation=(entry.queueOperation||Promise.resolve()).catch(()=>{}).then(()=>this.command(threadId,command,true));entry.queueOperation=operation;
       try{return await operation;}finally{if(entry.queueOperation===operation)delete entry.queueOperation;}
@@ -220,13 +221,18 @@ export class DesktopBridge extends EventEmitter {
       }
       this.emit('changed');
     } else if(command.op==='queue'){
-      if(!this.historyReader?.queuedMessages)throw Error('桌面排队状态暂不可读，请更新电脑插件');
-      const epoch=entry.queueEpoch||0,stored=await this.historyReader.queuedMessages(threadId);if((entry.queueEpoch||0)===epoch)entry.nativeQueue=stored;
+      if(!this.client.refreshQueue&&!this.historyReader?.queuedMessages)throw Error('桌面排队状态暂不可读，请更新电脑插件');
+      const epoch=entry.queueEpoch||0,stored=this.client.refreshQueue?await this.client.refreshQueue(threadId):await this.historyReader.queuedMessages(threadId);if((entry.queueEpoch||0)===epoch)entry.nativeQueue=stored;
       if((entry.nativeQueue||[]).length>=100)throw Error('此会话已有 100 条排队消息');
       const id=randomUUID(),message={id,prompt:attachmentText(command.text,command.attachments),attachments:command.attachments||[],createdAt:Date.now(),cwd:state.cwd,submissionIntent:'queue',
         context:{prompt:command.text,addedFiles:[],fileAttachments:[],imageAttachments:[],commentAttachments:[],ideContext:null,messageThreadId:randomUUID()},
         submission:{hostId:'local',status:'queued',queueModeOverride:'queue'}};
       await this.client.setQueuedFollowUps(threadId,[...(entry.nativeQueue||[]),message],{ownerId:entry.owner});this.emit('changed');return {accepted:true,queued:true,messageId:id};
+    } else if(command.op==='queue-resume'){
+      if(active)throw Error('当前任务仍在执行，请等待停止完成');
+      if(typeof this.client.resumeQueue!=='function')throw Error('请更新电脑实时聊天兼容桥以继续队列');
+      if(!(entry.nativeQueue||[]).length||entry.nativeQueue[0].id!==command.messageId)throw Error('队列首条已变化，请刷新');
+      await this.client.resumeQueue(threadId,command.messageId);this.emit('changed');
     } else if(command.op==='queue-remove'){
       if(!(entry.nativeQueue||[]).some(row=>row.id===command.messageId))throw Error('排队消息已变化，请刷新');
       await this.client.removeQueuedMessage(threadId,command.messageId,entry.owner);this.emit('changed');

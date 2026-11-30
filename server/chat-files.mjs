@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const image = /\.(png|jpe?g|webp|gif|bmp)$/i;
-const text = /\.(txt|md|markdown|csv|tsv|json|jsonl|log|xml|ya?ml|toml|ini|tex|bib|py|js|mjs|cjs|ts|tsx|jsx|java|kt|kts|gradle|m|r|c|h|cpp|hpp|rs|go|css|html|svg|sh|ps1|bat|sql|diff|patch)$/i;
+const text = /\.(txt|md|markdown|mmd|mermaid|csv|tsv|json|jsonl|log|xml|ya?ml|toml|ini|tex|bib|py|js|mjs|cjs|ts|tsx|jsx|java|kt|kts|gradle|m|r|c|h|cpp|hpp|rs|go|css|html|svg|sh|ps1|bat|sql|diff|patch)$/i;
 const document = /\.(pdf|docx?|xlsx?|pptx?|odt|ods|odp|rtf|zip|apk|mp4|mp3|wav)$/i;
 const uploaded=new Map();
 const normalized=value=>path.resolve(value).toLowerCase();

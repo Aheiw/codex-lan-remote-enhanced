@@ -6,13 +6,15 @@
 
 **[下载安装包](https://github.com/Aheiw/codex-lan-remote-enhanced/releases/latest)** · [完整安装与配置](docs/CONFIGURATION.md) · [自行编译](docs/BUILD.md) · [来源与组件声明](NOTICE.md)
 
+> 最新手机端 render.3 修复生成时页面跳动；新增 SVG / Mermaid 默认预览、历史缓存和暂停队列继续；电脑插件及兼容桥也请更新。详见 [更新说明](docs/release-render.3.md)。
+
 ## 下载什么
 
 | 文件 | 安装位置与用途 |
 | --- | --- |
-| `Codex-LAN-Enhanced-0.5.0-render.2-arm64.apk` | Android 9+ ARM64，应用名称「Codex LAN 增强版」 |
-| `codex-lan-desktop-0.5.0-render.2.zip` | Windows x64，内含手机连接插件、Node / EasyTier 运行组件、安装器、实时聊天兼容桥和中文指南 |
-| `codex-lan-live-bridge-0.5.0-render.2.zip` | 已安装插件的用户可单独获取兼容桥，完整 Windows 包已包含它 |
+| `Codex-LAN-Enhanced-0.5.0-render.3-arm64.apk` | Android 9+ ARM64，应用名称「Codex LAN 增强版」 |
+| `codex-lan-desktop-0.5.0-render.3.zip` | Windows x64，内含手机连接插件、Node / EasyTier 运行组件、安装器、实时聊天兼容桥和中文指南 |
+| `codex-lan-live-bridge-0.5.0-render.3.zip` | 已安装插件的用户可单独获取兼容桥，完整 Windows 包已包含它 |
 | `SHA256SUMS.txt` | 下载文件的 SHA256 校验值 |
 
 源码可直接克隆本仓库或下载 GitHub 自动生成的 Source code。包内没有可直接连接某个人电脑的默认参数，需要使用者配置自己的电脑地址和聊天权限。
@@ -41,6 +43,7 @@
 | 模型接收 | PNG / JPEG / GIF / WebP 作为原生图片输入；其他文件保持原始字节存到电脑，随消息提供明确文件路径 |
 | Markdown | 标题、列表、任务列表、引用、表格、链接、粗斜体、删除线，宽表格可横向滚动 |
 | LaTeX | 行内与块级公式、矩阵、多行公式、math / latex / tex 围栏；流式半截公式保留原文，完成后渲染 |
+| SVG / Mermaid | 默认图形预览，点击才显示源码；支持全屏查看、复制源码和 SVG / PNG 导出 |
 | 代码 | 多语言高亮、代码复制、横向滚动；代码和普通美元价格不会误识别为公式 |
 | 离线渲染 | KaTeX / Marked / Highlight.js 与字体本地打包，无 CDN；深浅色主题，Markdown 文件同样支持 |
 | 免扫码 | 局域网广播发现与手工 IP 连接；主虚拟组网地址可单独开启，记住证书后自动连接 |
@@ -54,6 +57,8 @@
 | --- | --- |
 | ![深色 Markdown、代码和公式预览](docs/images/render-dark.png) | ![浅色 Markdown、代码和公式预览](docs/images/render-light.png) |
 
+![SVG、Mermaid 与中文公式预览](docs/images/visual-render.3.png)
+
 ## 使用边界与数据
 
 - 免扫码默认关闭。开启后，所选同一子网的设备可自行取得访问凭据，访问当前授权的会话；只对自己信任的网络启用。
@@ -61,7 +66,7 @@
 - 不限制上传扩展名；模型能否解析取决于模型和电脑可用工具。2 GB 总附件存储上限，单文件 32 MB。
 - Android 包名 `dev.codexlan.remote.render`，与原版同时安装；本发行的 render.1 → render.2 可覆盖升级。第三方自行签名构建不能直接覆盖本发行签名。
 - 这是已签名 debug APK，尚未做新版安卓 UI 真机验证。电脑端上传、连接和字节完整性已实际验证，未为了附件测试向真实模型发送消息。
-- 已运行 104 项 Node 测试和 73 项 Android 单元测试；发布流程进一步验证安装包内容与脚本。
+- 已运行 107 项 Node 测试和 79 项 Android 单元测试；发布流程进一步验证安装包内容与脚本。
 - 与 OpenAI 官方无隶属关系，私有桌面接口变化可能需要更新兼容桥。第三方依赖与上游授权说明见 [NOTICE](NOTICE.md)。
 
 ## 开发

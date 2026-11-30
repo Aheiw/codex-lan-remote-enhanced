@@ -29,6 +29,20 @@ public final class SessionService extends Service {
     private volatile long refreshVersion;
     private volatile RemoteApi api;
     private HistoryCache cache;
+    private final ExecutorService cacheWorker=Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.atomic.AtomicBoolean cacheWriting=new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.concurrent.atomic.AtomicReference<String> pendingCache=new java.util.concurrent.atomic.AtomicReference<>();
+    static volatile String cacheFailure="";
+    private void saveHistory(){
+        try{synchronized(stateLock){if(latest==null)return;String snapshot=latest.toString();if(snapshot==null)throw new Exception("历史快照正在变化");pendingCache.set(snapshot);}}
+        catch(Exception error){cacheFailure=error.getClass().getSimpleName();return;}
+        flushHistory();
+    }
+    private void flushHistory(){
+        if(cacheWorker.isShutdown()||!cacheWriting.compareAndSet(false,true))return;
+        cacheWorker.execute(()->{try{String snapshot;while((snapshot=pendingCache.getAndSet(null))!=null){try{cache.save(snapshot);cacheFailure="";if(message.startsWith("已连接，但本地历史保存失败"))message="已连接";}catch(Exception error){cacheFailure=error.getClass().getSimpleName();if(message.startsWith("已连接"))message="已连接，但本地历史保存失败（"+cacheFailure+"）";}if(!stopped)broadcast();}}
+            finally{cacheWriting.set(false);if(pendingCache.get()!=null&&!cacheWorker.isShutdown())flushHistory();}});
+    }
     private final ExecutorService catalogWorker=Executors.newSingleThreadExecutor();
     private final java.util.concurrent.atomic.AtomicBoolean catalogLoading=new java.util.concurrent.atomic.AtomicBoolean();
     private volatile JSONArray catalogRows=new JSONArray();
@@ -124,10 +138,10 @@ public final class SessionService extends Service {
                         JSONObject history=channel.call("GET","/v1/history?threadId="+java.net.URLEncoder.encode(id,"UTF-8"),null,null).getJSONObject("thread");
                         if(stopped||owner!=api||epoch!=refreshVersion)break;
                         synchronized(stateLock){latest=MobileState.mergeHistory(latest,history).put("catalog",rows);}
-                        if(i%5==0){cache.save(latest);broadcast();}
+                        if(i%5==0){saveHistory();broadcast();}
                     }catch(Exception unavailable){if(unavailable.getMessage()!=null&&unavailable.getMessage().contains("不支持"))break;}
                 }
-                if(!stopped&&owner==api){cache.save(latest);broadcast();}
+                if(!stopped&&owner==api){saveHistory();broadcast();}
             }
         }catch(Exception ignored){}finally{if(owner==api&&epoch==refreshVersion)catalogFetchedAt=System.currentTimeMillis();channel.cancel();catalogApi=null;catalogLoading.set(false);}});
     }
@@ -149,7 +163,7 @@ public final class SessionService extends Service {
                         JSONArray available=polling.call("GET","/v1/threads",null,null).getJSONArray("threads");
                         if(MobileState.pollObsolete(epoch,refreshVersion,requestedSelection,selection,owner==api))continue;
                         String replacement=MobileState.replacementSelection(available,desired);catalogRows=available;recoveredSelectionFrom=desired;selection=replacement;
-                        refreshVersion++;synchronized(stateLock){latest=new JSONObject(latest.toString()).put("catalog",available).put("selectedThreadId",replacement).put("recoveredSelectionFrom",desired).put("online",true);}cache.save(latest);broadcast();version="";opened="";continue;
+                        refreshVersion++;synchronized(stateLock){latest=new JSONObject(latest.toString()).put("catalog",available).put("selectedThreadId",replacement).put("recoveredSelectionFrom",desired).put("online",true);}saveHistory();broadcast();version="";opened="";continue;
                     }
                     version = "";
                 }
@@ -164,8 +178,7 @@ public final class SessionService extends Service {
                 JSONArray arrived=incoming.optJSONArray("threads");if(arrived!=null)for(int i=0;i<arrived.length();i++){JSONObject row=arrived.getJSONObject(i);if(selection.equals(row.optString("id"))&&row.optBoolean("historyReady")){if(foregroundSyncedEpoch!=epoch||!selection.equals(foregroundSyncedSelection))catalogFetchedAt=0;foregroundSyncedEpoch=epoch;foregroundSyncedSelection=selection;break;}}
                 notifications.update(previous, merged); message = "已连接";rememberConnectedLan(owner);
                 if (MobileState.alerts(previous, merged).length() > 0 || System.currentTimeMillis() - savedAt > 2000) {
-                    try { cache.save(latest); savedAt = System.currentTimeMillis(); }
-                    catch (Exception cacheError) { message = "已连接，但本地历史保存失败"; }
+                    saveHistory(); savedAt = System.currentTimeMillis();
                 }
                 // One brief success notice per sync session; polling/reconnection never reposts it.
                 if (!connectionAnnounced) { connectionAnnounced = true; notifications.connected(); }
@@ -191,7 +204,7 @@ public final class SessionService extends Service {
     }
     @Override public void onDestroy() {
         stopped = true;cancelPoll(); if (api != null) api.cancel(); if (notifications != null) notifications.disconnected();
-        try { if (latest != null) latest = MobileState.offline(latest); if (cache != null && latest != null) cache.save(latest); } catch (Exception ignored) {}
-        if(usageApi!=null)usageApi.cancel();usageWorker.shutdownNow();if(catalogApi!=null)catalogApi.cancel();catalogWorker.shutdownNow();worker.shutdownNow(); stopForeground(STOP_FOREGROUND_REMOVE); message = "后台同步已停止"; broadcast(); super.onDestroy();
+        try { if (latest != null) latest = MobileState.offline(latest); if (cache != null && latest != null) saveHistory(); } catch (Exception ignored) {}
+        if(usageApi!=null)usageApi.cancel();usageWorker.shutdownNow();if(catalogApi!=null)catalogApi.cancel();catalogWorker.shutdownNow();worker.shutdownNow();cacheWorker.shutdown(); stopForeground(STOP_FOREGROUND_REMOVE); message = "后台同步已停止"; broadcast(); super.onDestroy();
     }
 }

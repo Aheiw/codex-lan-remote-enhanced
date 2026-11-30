@@ -63,6 +63,9 @@ $taskArgs += @('testDebugUnitTest','assembleDebug')
 if ($LASTEXITCODE -ne 0) { throw 'Android 测试或构建失败' }
 $taskOutput = Join-Path $taskRoot '.local\releases'
 New-Item -ItemType Directory -Force -Path $taskOutput | Out-Null
-$taskApk = Join-Path $taskOutput 'Codex-LAN-Enhanced-0.5.0-render.2-arm64.apk'
+$taskAppGradle = [IO.File]::ReadAllText((Join-Path $taskRoot 'android\app\build.gradle'))
+$taskVersion = [regex]::Match($taskAppGradle, "versionName\s+'([0-9A-Za-z.-]+)'").Groups[1].Value
+if (-not $taskVersion) { throw '无法读取 Android 版本号' }
+$taskApk = Join-Path $taskOutput ('Codex-LAN-Enhanced-' + $taskVersion + '-arm64.apk')
 Copy-Item -LiteralPath (Join-Path $BuildRoot 'app\outputs\apk\debug\app-debug.apk') -Destination $taskApk -Force
 Write-Output $taskApk

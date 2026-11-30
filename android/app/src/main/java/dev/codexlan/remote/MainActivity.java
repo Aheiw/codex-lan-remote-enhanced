@@ -17,6 +17,8 @@ import java.util.concurrent.Executors;
 public final class MainActivity extends Activity {
     private final ExecutorService worker = Executors.newFixedThreadPool(3);
     private final ChatFiles chatFiles=new ChatFiles(this);
+    void saveVisual(String name,String base64){chatFiles.saveGenerated(name,base64);}
+    void openRemoteImage(String url){chatFiles.remoteImage(url);}
     private AppUpdates appUpdates;
     private int background,foreground,muted,accent;
     private UiPalette palette;
@@ -435,10 +437,10 @@ public final class MainActivity extends Activity {
         scroll=new TranscriptListView(this);scroll.setItemsCanFocus(true);scroll.setDescendantFocusability(android.view.ViewGroup.FOCUS_AFTER_DESCENDANTS);scroll.onViewportSettled=this::updateLatestJump;scroll.setDivider(null);scroll.setDividerHeight(0);scroll.setCacheColorHint(Color.TRANSPARENT);scroll.setSelector(android.R.color.transparent);scroll.setClipToPadding(false);scroll.setPadding(0,dp(20),0,dp(20));scroll.setVerticalScrollBarEnabled(false);
         chatAdapter=new ChatAdapter();scroll.setAdapter(chatAdapter);
         LinearLayout historyArea=new LinearLayout(this);FrameLayout transcript=new FrameLayout(this);transcript.addView(scroll,new FrameLayout.LayoutParams(-1,-1));
-        latestJump=text("↓ 回到最新",12,foreground);latestJump.setTextIsSelectable(false);latestJump.setGravity(android.view.Gravity.CENTER);latestJump.setPadding(dp(14),0,dp(14),0);latestJump.setBackground(rounded(surface(49,49,49),22));latestJump.setElevation(dp(4));latestJump.setOnClickListener(v->{if(chatAdapter.getCount()>0)scroll.setSelection(chatAdapter.getCount()-1);});FrameLayout.LayoutParams jumpParams=new FrameLayout.LayoutParams(-2,dp(40),android.view.Gravity.BOTTOM|android.view.Gravity.RIGHT);jumpParams.setMargins(0,0,dp(12),dp(10));transcript.addView(latestJump,jumpParams);latestJump.setVisibility(View.GONE);historyArea.addView(transcript,new LinearLayout.LayoutParams(0,-1,1));
+        latestJump=text("↓ 回到最新",12,foreground);latestJump.setTextIsSelectable(false);latestJump.setGravity(android.view.Gravity.CENTER);latestJump.setPadding(dp(14),0,dp(14),0);latestJump.setBackground(rounded(surface(49,49,49),22));latestJump.setElevation(dp(4));latestJump.setOnClickListener(v->{if(chatAdapter.getCount()>0)scroll.showLatest();});FrameLayout.LayoutParams jumpParams=new FrameLayout.LayoutParams(-2,dp(40),android.view.Gravity.BOTTOM|android.view.Gravity.RIGHT);jumpParams.setMargins(0,0,dp(12),dp(10));transcript.addView(latestJump,jumpParams);latestJump.setVisibility(View.GONE);historyArea.addView(transcript,new LinearLayout.LayoutParams(0,-1,1));
         jumpRail=new ConversationRail(this,new ConversationRail.Listener(){public void preview(ConversationRail.Entry entry,int index,int count,float y){showRailPreview(entry,index,count,y);}public void commit(ConversationRail.Entry entry){jumpTo(entry.key);}public void end(){dismissRailPreview();}});
         jumpRail.setOnClickListener(v->jumpDialog());historyArea.addView(jumpRail,new LinearLayout.LayoutParams(dp(30),-1));railChat="";root.addView(historyArea,new LinearLayout.LayoutParams(-1,0,1));
-        scroll.setOnScrollListener(new AbsListView.OnScrollListener(){public void onScroll(AbsListView v,int first,int count,int total){highlightJumpRail(first);updateLatestJump();}public void onScrollStateChanged(AbsListView v,int state){listScrolling=state!=SCROLL_STATE_IDLE;if(!listScrolling&&deferredRows!=null){renderHandler.removeCallbacks(flushRows);java.util.List<ChatRows.Row> rows=deferredRows;deferredRows=null;applyRows(rows);}}});
+        scroll.setOnScrollListener(new AbsListView.OnScrollListener(){public void onScroll(AbsListView v,int first,int count,int total){scroll.viewportMoved();highlightJumpRail(first);updateLatestJump();}public void onScrollStateChanged(AbsListView v,int state){scroll.scrollStateChanged(state);listScrolling=state!=SCROLL_STATE_IDLE;if(!listScrolling&&deferredRows!=null){renderHandler.removeCallbacks(flushRows);java.util.List<ChatRows.Row> rows=deferredRows;deferredRows=null;applyRows(rows);}}});
         questionArea=new InlineQuestionsView(this,()->root.getHeight()-root.getPaddingTop()-root.getPaddingBottom());questionContent=vertical();questionArea.addView(questionContent);questionArea.setVisibility(View.GONE);questionSignature="";questionChat="";root.addView(questionArea,new LinearLayout.LayoutParams(-1,-2));
         LinearLayout dock = vertical(); dock.setPadding(dp(10),dp(4),dp(10),dp(8)); dock.setBackground(rounded(surface(38,38,38),24));
         queueChip=text("",12,accent);queueChip.setPadding(dp(12),dp(8),dp(12),dp(4));queueChip.setTextIsSelectable(false);queueChip.setVisibility(View.GONE);queueChip.setOnClickListener(v->queueDialog());dock.addView(queueChip);
@@ -515,7 +517,7 @@ public final class MainActivity extends Activity {
         send.setBackground(rounded(stop?foreground:(palette.dark?0xff3478f6:0xff2867d7),22));
         UiIcon image=new UiIcon(stop?"stop":voice?"voice":"send",stop?background:Color.WHITE);image.setBounds(0,0,dp(20),dp(20));send.setCompoundDrawables(image,null,null,null);
         send.setContentDescription(dictating&&empty?"正在语音输入，点击结束":isSending()?"正在提交":stop?"停止当前回复，长按语音输入":voice?"语音输入，长按开始":"queue".equals(action)?"排队发送":"steer".equals(action)?"插话发送":"发送消息");
-        JSONArray queued=currentThread==null?null:currentThread.optJSONArray("queuedMessages");if(queueChip!=null){int count=queued==null?0:queued.length();queueChip.setVisibility(count==0?View.GONE:View.VISIBLE);queueChip.setText("已排队 "+count+" 条 · 点击查看");}
+        JSONArray queued=currentThread==null?null:currentThread.optJSONArray("queuedMessages");if(queueChip!=null){int count=queued==null?0:queued.length();queueChip.setVisibility(count==0?View.GONE:View.VISIBLE);queueChip.setText((!active&&currentThread!=null&&currentThread.optBoolean("queueResumeSupported")?"队列待继续 ":"已排队 ")+count+" 条 · "+(!active?"点击继续或查看":"点击查看"));}
         if (sendStatus != null) sendStatus.setText(dictating&&!voiceStatus.isEmpty()?voiceStatus:reason.isEmpty()
             ? active ? (stop?"正在回复 · 点击方形按钮停止":"queue".equals(action)?"排队模式 · 当前任务结束后按顺序发送":"插话模式 · 立即补充到当前任务") : "queue".equals(action)?"消息将加入现有队列，按顺序发送":"消息发送至电脑上的 Codex"
             : reason + " · 点此重新同步");
@@ -523,6 +525,12 @@ public final class MainActivity extends Activity {
     private void queueDialog(){
         if(currentThread==null)return;JSONArray messages=currentThread.optJSONArray("queuedMessages");if(messages==null||messages.length()==0){toast("暂无排队消息");return;}
         android.app.Dialog dialog=new android.app.Dialog(this);LinearLayout page=panel(dialog,"排队消息");ScrollView scroll=new ScrollView(this);LinearLayout items=vertical();scroll.addView(items);page.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        if(MobileState.activeTurnId(currentThread).isEmpty()){
+            Button resume=button("继续执行队列（从第一条开始）");items.addView(resume);resume.setEnabled(currentThread.optBoolean("queueResumeSupported")&&!isSending());
+            if(!currentThread.optBoolean("queueResumeSupported"))items.addView(text("请更新电脑插件与实时聊天兼容桥后继续队列。",12,muted));
+            String firstId=messages.optJSONObject(0)==null?"":messages.optJSONObject(0).optString("id");
+            resume.setOnClickListener(v->{try{resume.setEnabled(false);command(new JSONObject().put("op","queue-resume").put("messageId",firstId),false,dialog::dismiss,()->resume.setEnabled(true));}catch(Exception e){resume.setEnabled(true);toast(error(e));}});
+        }
         for(int i=0;i<messages.length();i++){JSONObject message=messages.optJSONObject(i);if(message==null)continue;LinearLayout card=vertical();card.setPadding(dp(14),dp(12),dp(14),dp(12));card.setBackground(rounded(surface(38,38,38),18));TextView label=text((i+1)+". "+message.optString("text"),14,foreground);label.setMaxLines(5);card.addView(label);Button remove=button("移出队列");String state=message.optString("status");remove.setEnabled(!state.equals("sending")&&!state.equals("outcome-unknown"));remove.setOnClickListener(v->{try{command(new JSONObject().put("op","queue-remove").put("messageId",message.getString("id")),false,dialog::dismiss);}catch(Exception e){toast(error(e));}});card.addView(remove);LinearLayout.LayoutParams space=new LinearLayout.LayoutParams(-1,-2);space.bottomMargin=dp(10);items.addView(card,space);}
         dialog.show();dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);dialog.getWindow().setLayout(Math.min(dp(420),getResources().getDisplayMetrics().widthPixels-dp(24)),(int)(getResources().getDisplayMetrics().heightPixels*.72f));
     }
@@ -635,13 +643,9 @@ public final class MainActivity extends Activity {
         java.util.List<ChatRows.Row> transcript=new java.util.ArrayList<>();for(ChatRows.Row row:rows)if(!"question".equals(row.type))transcript.add(row);rows=transcript;
         String chat=currentThread.optString("id");boolean switched=!chat.equals(displayedChat);
         if(!switched&&chatAdapter.matches(rows))return;
-        int first=scroll.getFirstVisiblePosition();View firstView=scroll.getChildAt(0);int top=firstView==null?scroll.getPaddingTop():firstView.getTop();
-        String anchor=first<chatAdapter.getCount()?chatAdapter.getItem(first).key:"";
-        View last=scroll.getChildAt(scroll.getChildCount()-1);
-        boolean bottom=switched||scroll.followingResize()||chatAdapter.getCount()==0||(scroll.getLastVisiblePosition()>=chatAdapter.getCount()-1&&(last==null||last.getBottom()<=scroll.getHeight()-scroll.getPaddingBottom()+dp(80)));
+        scroll.contentWillChange();
         displayedChat=chat;chatAdapter.replace(rows);updateJumpRail();
-        if(bottom){if(!rows.isEmpty())scroll.setSelection(rows.size()-1);}
-        else{int position=0;for(int i=0;i<rows.size();i++)if(rows.get(i).key.equals(anchor)){position=i;break;}scroll.setSelectionFromTop(position,top-scroll.getPaddingTop());}
+        if(switched)scroll.showLatest();
     }
     private void updateLatestJump(){
         if(latestJump==null||scroll==null||chatAdapter==null)return;View last=scroll.getChildAt(scroll.getChildCount()-1);
@@ -651,8 +655,8 @@ public final class MainActivity extends Activity {
     private void jumpTo(String key){
         dismissRailPreview();
         String lastUser="";for(int i=chatAdapter.getCount()-1;i>=0;i--)if("user".equals(chatAdapter.getItem(i).type)){lastUser=chatAdapter.getItem(i).key;break;}
-        if(key.equals(lastUser)){scroll.setSelection(Math.max(0,chatAdapter.getCount()-1));return;}
-        for(int i=0;i<chatAdapter.getCount();i++)if(chatAdapter.getItem(i).key.equals(key)){scroll.setSelectionFromTop(i,0);return;}
+        if(key.equals(lastUser)){scroll.showLatest();return;}
+        for(int i=0;i<chatAdapter.getCount();i++)if(chatAdapter.getItem(i).key.equals(key)){scroll.showPosition(i,0);return;}
         toast("这条记录已更新，请重新选择");
     }
     private void updateJumpRail(){

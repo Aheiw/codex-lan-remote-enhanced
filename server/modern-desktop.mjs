@@ -53,6 +53,7 @@ export class ModernDesktopClient extends EventEmitter {
     this.endpoint=JSON.parse(await readFile(this.descriptorPath,'utf8'));
     if(!/^http:\/\/127\.0\.0\.1:\d+$/.test(this.endpoint.origin)||typeof this.endpoint.token!=='string')throw Error('本机实时桥地址无效');
     const health=await this.http('/health');if(!health.ready)throw Error('Codex++ 实时聊天兼容桥尚未就绪');
+    this.queueResumeAvailable=Array.isArray(health.methods)&&health.methods.includes('thread/queue/start');
     this.initialized=true;this.closed=false;void this.poll();
   }
   async http(route,body) {
@@ -146,6 +147,15 @@ export class ModernDesktopClient extends EventEmitter {
     await this.rpc('thread/queue/add',{threadId:id,clientUserMessageId:row.id,input:attachmentInput(text,attachments)});await this.refreshQueue(id);
   }
   async removeQueuedMessage(id,messageId){this.guard(id);await this.rpc('thread/queue/delete',{threadId:id,queuedSubmissionId:messageId});await this.refreshQueue(id);}
+  async resumeQueue(id,messageId){
+    this.guard(id);const latest=await this.rpc('thread/turns/list',{threadId:id,limit:1,sortDirection:'desc',itemsView:'full'});
+    if((latest.data||[]).some(turn=>(turn.status?.type||turn.status)==='inProgress'))throw Error('当前仍在执行，请等待停止完成后再继续队列');
+    const result=await this.rpc('thread/queue/list',{threadId:id,limit:100}),first=result.data?.[0];
+    if(!first||first.id!==messageId)throw Error('队列首条已变化，请刷新后重试');
+    // Native start atomically consumes the queued submission, including all attachment inputs.
+    const response=await this.rpc('thread/queue/start',{threadId:id,queuedSubmissionId:messageId});
+    await this.refreshQueue(id);return response;
+  }
   async replyCommandApproval(){throw Error('当前兼容模式请在电脑处理审批');}
   async replyFileApproval(){throw Error('当前兼容模式请在电脑处理审批');}
   async replyUserInput(){throw Error('当前兼容模式请在电脑处理原生问题卡片');}

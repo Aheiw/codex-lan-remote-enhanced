@@ -22,6 +22,12 @@ test('code, escaped money, and ordinary prices are not parsed as formulas',()=>{
   const text='`$x$` and ``\\(x\\)``\n\n```python\nprice = "$x$"\n```\n\nPrices: $5 and $10, or \\$25.';
   const value=scan(text);assert.equal(value.tokens.length,0);assert.equal(value.text,text);
 });
+test('Chinese escaped words in display math become text without changing real LaTeX commands',()=>{
+ const latex=String.raw`\underbrace{a_2,\ a_3,\ \ldots,\ a_n}_{n-1\text{ 个位置}}\quad\对应\quad 2^0`;
+ const normalized=context.CodexMath.normalize(latex);assert.match(normalized,/\\text\{对应\}/);assert.match(normalized,/\\underbrace/);assert.match(normalized,/\\text\{ 个位置\}/);
+ const box=vm.createContext({console});vm.runInContext(fs.readFileSync(new URL('../android/app/src/main/assets/renderer/katex.min.js',import.meta.url),'utf8'),box);
+ assert.match(box.katex.renderToString(normalized,{throwOnError:true,displayMode:true,strict:'ignore'}),/katex-display/);
+});
 test('incomplete expressions and code preserve their exact source during streaming',()=>{
   const raw=String.raw`公式 \[\frac{a_1}{b}`;
   const value=scan(raw);assert.equal(value.tokens.length,1);assert.equal(value.tokens[0].pending,true);assert.equal(value.tokens[0].raw,String.raw`\[\frac{a_1}{b}`);

@@ -38,6 +38,15 @@ test('native FIFO preserves desktop queued messages and removal targets the live
   assert.deepEqual(bridge.snapshot()[0].queuedMessages.map(row=>row.text),['first','second','third']);
   await bridge.command('active',{op:'queue-remove',messageId:'desktop'});assert.deepEqual(removed,['active','desktop','owner']);await assert.rejects(bridge.command('active',{op:'queue-remove',messageId:'unknown'}),/变化/);
 });
+test('paused queues expose explicit resume and preserve the first queued submission identity',async t=>{
+ const {bridge,client}=fixture([{id:'active'}]);t.after(()=>bridge.close());
+ client.refreshQueue=async()=>[{id:'first',prompt:'keep image attachment'},{id:'second',prompt:'next'}];client.resumeQueue=async(id,messageId)=>{assert.equal(id,'active');assert.equal(messageId,'first');};client.queueResumeAvailable=true;
+ await bridge.connect();bridge.entries.get('active').nativeQueue=await client.refreshQueue();
+ assert.equal(bridge.snapshot()[0].queueSupported,true);assert.equal(bridge.snapshot()[0].queueResumeSupported,true);
+ await assert.rejects(bridge.command('active',{op:'queue-resume',messageId:'second'}),/首条已变化/);
+ await bridge.command('active',{op:'queue-resume',messageId:'first'});
+ client.queueResumeAvailable=false;assert.equal(bridge.snapshot()[0].queueResumeSupported,false);
+});
 
 test('new chat uses an authorized project directory without starting a task',async t=>{
   let created,shown;const {bridge}=fixture([],{allowSelectedChats:true,chatCreator:{create:async options=>{created=options;return{id:'new-chat',name:options.name};},show:async id=>{shown=id;}}});t.after(()=>bridge.close());

@@ -45,7 +45,7 @@ export class UploadStore {
       await handle.close();handle=null;
       const prefix=await open(path.join(directory,'content.partial'),'r');let magic=Buffer.alloc(16);try{const read=await prefix.read(magic,0,16,0);magic=magic.subarray(0,read.bytesRead);}finally{await prefix.close();}
       const raster=(/\.png$/i.test(name)&&magic.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])))||(/\.jpe?g$/i.test(name)&&magic[0]===255&&magic[1]===216&&magic[2]===255)||(/\.gif$/i.test(name)&&/^GIF8[79]a/.test(magic.toString('ascii')))||(/\.webp$/i.test(name)&&magic.toString('ascii',0,4)==='RIFF'&&magic.toString('ascii',8,12)==='WEBP');
-      const text=/\.(txt|md|markdown|csv|tsv|json|jsonl|log|xml|ya?ml|toml|ini|tex|bib|py|js|mjs|ts|tsx|jsx|java|kt|c|h|cpp|rs|go|css|html|svg|sh|ps1|bat|sql|diff|patch)$/i.test(name);
+      const text=/\.(txt|md|markdown|mmd|mermaid|csv|tsv|json|jsonl|log|xml|ya?ml|toml|ini|tex|bib|py|js|mjs|ts|tsx|jsx|java|kt|c|h|cpp|rs|go|css|html|svg|sh|ps1|bat|sql|diff|patch)$/i.test(name);
       const value={id,name,size,mime,digest,session,threadId,kind:raster?'image':text?'text':'document',createdAt:Date.now(),committed:false,path:path.join(directory,name)};
       await rename(path.join(directory,'content.partial'),value.path);await writeFile(path.join(directory,'metadata.json'),JSON.stringify(value),{mode:0o600});
       this.records.set(id,value);this.used+=size;registerUploadedFile(value);completed=true;return this.public(value);

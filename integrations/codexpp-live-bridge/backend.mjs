@@ -8,7 +8,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 export const allowedMethods = new Set([
   'thread/read', 'thread/resume', 'thread/turns/list', 'thread/settings/update',
   'turn/start', 'turn/steer', 'turn/interrupt',
-  'thread/queue/list', 'thread/queue/add', 'thread/queue/delete',
+  'thread/queue/start','thread/queue/list', 'thread/queue/add', 'thread/queue/delete',
 ]);
 
 export default async function createBridge({root:overrideRoot}={}) {
@@ -30,7 +30,7 @@ export default async function createBridge({root:overrideRoot}={}) {
       const supplied = Buffer.from(request.headers.authorization || '');
       if (request.headers.origin || supplied.length !== authorization.length || !timingSafeEqual(supplied, authorization)) return reply(403, {error:'本机桥接未授权'});
       const url = new URL(request.url, 'http://127.0.0.1');
-      if (request.method === 'GET' && url.pathname === '/health') return reply(200, {ready:Date.now()-heartbeat<5000,transport:'codexpp-native',reason});
+      if (request.method === 'GET' && url.pathname === '/health') return reply(200, {ready:Date.now()-heartbeat<5000,transport:'codexpp-native',reason,methods:[...allowedMethods]});
       if (request.method === 'GET' && url.pathname === '/events') {
         const after = Number(url.searchParams.get('after') || 0);
         return reply(200, {events:events.filter(event => event.sequence>after),cursor:sequence,gap:events.length>0 && after>0 && after<events[0].sequence-1});

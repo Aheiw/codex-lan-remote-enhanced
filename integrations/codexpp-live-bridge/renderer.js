@@ -3,7 +3,7 @@
 codexPlus.extension((ctx) => {
   let client, subscription, handle, disposed=false, timer, busy=false, atom;
   let outgoing=[], results=[], connecting;
-  const methods=new Set(['thread/read','thread/resume','thread/turns/list','thread/settings/update','turn/start','turn/steer','turn/interrupt','thread/queue/list','thread/queue/add','thread/queue/delete']);
+  const methods=new Set(['thread/read','thread/resume','thread/turns/list','thread/settings/update','turn/start','turn/steer','turn/interrupt','thread/queue/start','thread/queue/list','thread/queue/add','thread/queue/delete']);
   const notifications=['turn/started','turn/completed','item/started','item/completed','item/agentMessage/delta','item/reasoning/summaryTextDelta','item/reasoning/summaryPartAdded','item/commandExecution/outputDelta','thread/settings/updated','thread/status/changed','thread/queue/changed','error'];
   function scope() {
     for(const node of document.querySelectorAll('[data-app-action-sidebar-thread-id], [data-codex-composer-root], main, aside')){

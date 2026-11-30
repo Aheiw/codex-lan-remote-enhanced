@@ -4,6 +4,40 @@ import org.json.*;
 import static org.junit.Assert.*;
 
 public class MobileStateTest {
+    @Test public void encryptedHistoryWrapsOnlySmallKeyAndRoundtripsLargeChineseHistory()throws Exception{
+        byte[] plain=("历史记录与公式、SVG、附件。".repeat(20000)).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        int[] wrapped={0};HistoryEnvelope.KeyCodec codec=value->{wrapped[0]=Math.max(wrapped[0],value.length);return value.clone();};
+        byte[] envelope=HistoryEnvelope.seal(plain,codec);assertTrue(HistoryEnvelope.matches(envelope));assertEquals(32,wrapped[0]);assertArrayEquals(plain,HistoryEnvelope.open(envelope,codec));assertTrue(envelope.length<plain.length/10);
+        envelope[envelope.length-1]^=1;try{HistoryEnvelope.open(envelope,codec);fail("Corrupted history accepted");}catch(javax.crypto.AEADBadTagException expected){}
+    }
+    @Test public void encryptedHistoryRejectsMalformedEnvelopeBeforeUnwrapping()throws Exception{
+        byte[] bad={'C','L','H',2,127,127,127,127};
+        try{HistoryEnvelope.open(bad,value->{fail("Invalid cache reached keystore");return value;});fail("Malformed envelope accepted");}catch(java.io.IOException expected){}
+    }
+    @Test public void streamingHeightChangesCannotTurnBottomFollowingIntoAHistoryJump(){
+        TranscriptAnchor anchor=new TranscriptAnchor();anchor.latest();
+        assertEquals(3,anchor.resolve(new long[]{10,11,12,13}));
+        assertEquals(4,anchor.resolve(new long[]{10,11,12,13,14}));
+        assertTrue(anchor.following);
+    }
+    @Test public void readingHistoryStaysOnItsStableItemWhenEarlierRowsChange(){
+        TranscriptAnchor anchor=new TranscriptAnchor();anchor.read(false,13,3,-420);
+        assertEquals(4,anchor.resolve(new long[]{8,10,11,12,13,14}));
+        assertEquals(1,anchor.resolve(new long[]{12,13,14}));
+        assertEquals(-420,anchor.top);assertFalse(anchor.following);
+    }
+    @Test public void replacedReadingItemUsesItsNearbyPositionInsteadOfFirstRow(){
+        TranscriptAnchor anchor=new TranscriptAnchor();anchor.read(false,999,4,-700);
+        assertEquals(4,anchor.resolve(new long[]{1,2,3,4,5,6}));
+        assertEquals(1,anchor.resolve(new long[]{5,6}));
+        assertEquals(-1,anchor.resolve(new long[]{}));
+    }
+    @Test public void onlyUserNavigationChangesReadingIntent(){
+        TranscriptAnchor anchor=new TranscriptAnchor();anchor.read(false,12,2,-90);
+        for(int i=0;i<20;i++)assertEquals(2,anchor.resolve(new long[]{10,11,12,13,14}));
+        assertFalse(anchor.following);anchor.latest();assertEquals(4,anchor.resolve(new long[]{10,11,12,13,14}));
+        anchor.read(false,11,1,-30);assertEquals(1,anchor.resolve(new long[]{10,11,12,13,14}));
+    }
     @Test public void offlineTranscriptJoinsChineseButPreservesEnglish()throws Exception{
         assertEquals("测试语音输入",VoiceTranscript.text("{\"partial\":\"测试 语音 输入\"}","partial"));
         assertEquals("hello world",VoiceTranscript.text("{\"text\":\"hello world\"}","text"));

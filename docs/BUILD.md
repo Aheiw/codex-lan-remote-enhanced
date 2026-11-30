@@ -51,7 +51,7 @@ npm ci
 .\scripts\build-desktop-plugin.ps1 -ReuseInstalledPlugin 'C:\Path\To\Installed\codex-lan-desktop'
 ```
 
-脚本按 `dependency-hashes.json` 校验被复用的二进制，仅复制明确的源码、脚本、扩展及许可证，不复制电脑配置、证书、日志和上传文件。输出 `.local/releases/codex-lan-desktop-0.5.0-render.2.zip`。
+脚本按 `dependency-hashes.json` 校验被复用的二进制，仅复制明确的源码、脚本、扩展及许可证，不复制电脑配置、证书、日志和上传文件。输出 `.local/releases/codex-lan-desktop-0.5.0-render.3.zip`。
 
 `Packet.dll` 不包含在插件 ZIP；安装器按上游流程从官方固定版本压缩包取得并验证。不需要内置 EasyTier 时仍保留上游安装流程，首次安装可能访问该下载。
 

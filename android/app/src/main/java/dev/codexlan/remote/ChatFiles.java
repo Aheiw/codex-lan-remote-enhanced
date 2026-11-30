@@ -70,7 +70,7 @@ final class ChatFiles {
         String extension=lower.contains(".")?lower.substring(lower.lastIndexOf('.')+1):"";
         if(java.util.Arrays.asList("xlsx","pptx","odt","ods","odp","rtf","csv","tsv","zip").contains(extension)){worker.execute(()->{try{String html=OfficeContent.preview(local,extension);ui(()->office(local,html));}catch(Exception e){ui(()->document(local,"此文件暂时无法预览，可从左上角菜单选择其他应用打开。",false));}});return;}
         if(lower.endsWith(".docx")||lower.endsWith(".doc")){worker.execute(()->{try{String value=WordContent.preview(local);ui(()->office(local,value));}catch(Exception e){ui(()->document(local,"此 Word 文档暂时无法预览，可从左上角菜单选择其他应用打开。",false));}});return;}
-        if(lower.endsWith(".md")||lower.endsWith(".markdown")){worker.execute(()->{try{String value=DocumentContent.text(local);ui(()->markdown(local,value));}catch(Exception e){error(e);}});return;}
+        if(lower.endsWith(".md")||lower.endsWith(".markdown")||lower.endsWith(".svg")||lower.endsWith(".mmd")||lower.endsWith(".mermaid")){worker.execute(()->{try{String value=DocumentContent.text(local);String rendered=lower.endsWith(".svg")?"```svg\n"+value+"\n```":lower.endsWith(".mmd")||lower.endsWith(".mermaid")?"```mermaid\n"+value+"\n```":value;ui(()->markdown(local,rendered));}catch(Exception e){error(e);}});return;}
         if("image".equals(kind)){worker.execute(()->{try{Bitmap bitmap=decode(local,2400);if(bitmap==null)throw new IOException("图片格式暂不支持");ui(()->imagePreview(local,name,bitmap));}catch(Exception e){error(e);}});}
         else if("text".equals(kind))worker.execute(()->{try{String value=DocumentContent.text(local);ui(()->{if(extension.equals("html")||extension.equals("htm"))document(local,android.text.Html.fromHtml(value,android.text.Html.FROM_HTML_MODE_COMPACT).toString(),false);else document(local,value,false);});}catch(Exception e){ui(()->document(local,"文件内容过大，可从左上角菜单保存或使用其他应用打开。",false));}});
         else if(name.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf"))pdf(local,name);
@@ -99,6 +99,26 @@ final class ChatFiles {
         RichMessageView web=new RichMessageView(activity,source,false);
         web.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener(){public void onViewAttachedToWindow(View view){}public void onViewDetachedFromWindow(View view){web.dispose();}});
         previewCard(local,web,previewWidth(),(int)(activity.getResources().getDisplayMetrics().heightPixels*.72f));
+    }
+    void saveGenerated(String name,String base64){worker.execute(()->{try{byte[] bytes=android.util.Base64.decode(base64,android.util.Base64.DEFAULT);if(bytes.length>12*1024*1024)throw new IOException("图形文件过大");File root=new File(activity.getCacheDir(),"previews");root.mkdirs();File target=new File(root,java.util.UUID.randomUUID()+"-"+name);try(FileOutputStream output=new FileOutputStream(target)){output.write(bytes);}ui(()->save(target));}catch(Exception error){error(error);}});}
+    void remoteImage(String address){
+        Toast.makeText(activity,"正在加载图片…",Toast.LENGTH_SHORT).show();
+        worker.execute(()->{try{
+            java.net.URL url=new java.net.URL(address);byte[] bytes=null;String mime="";
+            for(int redirect=0;redirect<4;redirect++){
+                if(!"https".equals(url.getProtocol())||url.getUserInfo()!=null)throw new IOException("图片链接需使用无凭据的 HTTPS 地址");
+                javax.net.ssl.HttpsURLConnection connection=(javax.net.ssl.HttpsURLConnection)url.openConnection();connection.setInstanceFollowRedirects(false);connection.setConnectTimeout(8000);connection.setReadTimeout(15000);
+                try{
+                    int status=connection.getResponseCode();if(status>=300&&status<400){String next=connection.getHeaderField("Location");if(next==null)throw new IOException("图片跳转地址无效");url=new java.net.URL(url,next);continue;}
+                    if(status!=200)throw new IOException("图片加载失败（"+status+"）");mime=connection.getContentType();if(mime==null||!mime.toLowerCase(java.util.Locale.ROOT).startsWith("image/"))throw new IOException("链接未返回图片");if(connection.getContentLengthLong()>12*1024*1024)throw new IOException("图片超过 12 MB");
+                    ByteArrayOutputStream output=new ByteArrayOutputStream();try(InputStream input=connection.getInputStream()){byte[] buffer=new byte[32768];int count;while((count=input.read(buffer))!=-1){if(closed||Thread.currentThread().isInterrupted())throw new InterruptedIOException();if(output.size()+count>12*1024*1024)throw new IOException("图片超过 12 MB");output.write(buffer,0,count);}}bytes=output.toByteArray();break;
+                }finally{connection.disconnect();}
+            }
+            if(bytes==null)throw new IOException("图片链接跳转次数过多");boolean svg=mime.toLowerCase(java.util.Locale.ROOT).contains("svg");String extension=svg?"svg":mime.contains("png")?"png":mime.contains("webp")?"webp":mime.contains("gif")?"gif":"jpg";
+            File root=new File(activity.getCacheDir(),"previews");root.mkdirs();File target=new File(root,java.util.UUID.randomUUID()+"-image."+extension);try(FileOutputStream output=new FileOutputStream(target)){output.write(bytes);}
+            if(svg){String source=new String(bytes,StandardCharsets.UTF_8);ui(()->markdown(target,"```svg\n"+source+"\n```"));}
+            else{Bitmap bitmap=decode(target,2400);if(bitmap==null)throw new IOException("图片格式暂不支持");ui(()->imagePreview(target,"图片",bitmap));}
+        }catch(Exception error){error(error);}});
     }
     private void office(File local,String body){
         UiPalette p=UiPalette.of(activity);android.webkit.WebView web=new android.webkit.WebView(activity);

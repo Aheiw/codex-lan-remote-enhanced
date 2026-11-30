@@ -47,12 +47,13 @@
     }
     return {text,tokens};
   }
-  root.CodexMath={scan:scanMath};
+  function normalizeMath(latex){return latex.replace(/\\([\u3400-\u9fff]+)/g,(_,text)=>'\\text{'+text+'}');}
+  root.CodexMath={scan:scanMath,normalize:normalizeMath};
   if(typeof module==='object'&&module.exports)module.exports={scanMath};
   if(!root.document||!root.marked)return;
   const document=root.document;
   const escape=value=>String(value).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-  root.marked.use({renderer:{html(token){return escape(typeof token==='string'?token:token.text||token.raw||'');}}});
+  root.marked.use({renderer:{html(token){const raw=typeof token==='string'?token:token.text||token.raw||'';return /^\s*<svg[\s>]/i.test(raw)&&/<\/svg>\s*$/i.test(raw)?'<pre><code class="language-svg">'+escape(raw)+'</code></pre>':escape(raw);}}});
   const tags=new Set('P BR HR H1 H2 H3 H4 H5 H6 STRONG B EM I DEL S BLOCKQUOTE UL OL LI PRE CODE A TABLE THEAD TBODY TFOOT TR TH TD SPAN DIV SUP SUB KBD INPUT'.split(' '));
   function safeUrl(value){try{const parsed=new URL(value);return /^(https?:|mailto:)$/.test(parsed.protocol)?parsed.href:null;}catch{return value?.startsWith('#')?value:null;}}
   function sanitize(html) {
@@ -61,7 +62,7 @@
       if(node.nodeType===3)return document.createTextNode(node.textContent);
       if(node.nodeType!==1)return document.createTextNode('');
       if(/^(SCRIPT|STYLE|IFRAME|OBJECT|EMBED|SVG|MATH|FORM|META|LINK|BASE)$/.test(node.tagName))return document.createTextNode('');
-      if(node.tagName==='IMG') {const link=document.createElement('a'),url=safeUrl(node.getAttribute('src'));link.textContent='图片：'+(node.getAttribute('alt')||'点击查看');if(url)link.setAttribute('href',url);return link;}
+      if(node.tagName==='IMG') {const link=document.createElement('a'),url=safeUrl(node.getAttribute('src'));link.textContent='查看图片：'+(node.getAttribute('alt')||'点击加载');if(url){link.setAttribute('href',url);if(url.startsWith('https:'))link.addEventListener('click',event=>{if(root.CodexNative?.openRemoteImage){event.preventDefault();root.CodexNative.openRemoteImage(url);}});}return link;}
       const fragment=document.createDocumentFragment();
       if(!tags.has(node.tagName)){for(const child of node.childNodes)fragment.append(clean(child));return fragment;}
       if(node.tagName==='INPUT'&&node.getAttribute('type')!=='checkbox')return fragment;
@@ -91,12 +92,12 @@
         const parts=node.textContent.split(/(\uE000CODEXMATH\d+\uE001)/g),replacement=document.createDocumentFragment();
         for(const part of parts){const match=/^\uE000CODEXMATH(\d+)\uE001$/.exec(part),token=match?scanned.tokens[Number(match[1])]:null;
           if(!token){replacement.append(document.createTextNode(part));continue;}
-          const math=document.createElement(token.display?'div':'span');math.className=token.display?'math-block':'math-inline';
+          const math=document.createElement(token.display?'div':'span');math.className=token.display?'math-block':'math-inline';math.dataset.latex=token.latex;
           if(token.pending){math.classList.add('math-pending');math.textContent=token.raw;}
           else try {
-            const formula=document.createElement('span');math.append(formula);root.katex.render(token.latex,formula,{displayMode:token.display,throwOnError:true,trust:false,strict:'ignore',maxExpand:1000,maxSize:20});
+            const formula=document.createElement('span');math.append(formula);root.katex.render(normalizeMath(token.latex),formula,{displayMode:token.display,throwOnError:true,trust:false,strict:'ignore',maxExpand:1000,maxSize:20});
             if(token.display)math.append(button('复制公式',token.latex));
-          }catch{math.classList.add('math-error');math.title='公式暂不能排版，已保留源码';math.textContent=token.raw;}
+          }catch(error){math.classList.add('math-error');math.title='部分公式不受支持';math.replaceChildren();const partial=document.createElement('span');try{root.katex.render(normalizeMath(token.latex),partial,{displayMode:token.display,throwOnError:false,trust:false,strict:'ignore',maxExpand:1000,maxSize:20});math.append(partial);}catch{}const details=document.createElement('details'),summary=document.createElement('summary'),source=document.createElement('pre');summary.textContent='公式包含不支持的语法 · 查看源码';source.textContent=token.raw;details.append(summary,source);math.append(details);}
           replacement.append(math);
         }
         node.replaceWith(replacement);
@@ -105,10 +106,12 @@
       for(const pre of [...fragment.querySelectorAll('pre')]){
         const code=pre.querySelector('code');if(!code)continue;
         const raw=code.textContent,language=(/language-([^\s]+)/.exec(code.className)||[])[1]||'';
+        if((language==='svg'||language==='mermaid')&&root.CodexVisual){const slot=document.createComment('diagram');pre.replaceWith(slot);slot.replaceWith(root.CodexVisual.create(raw,language,pre,button('复制源码',raw),notifyHeight));continue;}
         if(raw.length<=30000&&language&&root.hljs?.getLanguage(language))try{code.innerHTML=root.hljs.highlight(raw,{language,ignoreIllegals:true}).value;code.classList.add('hljs');}catch{}
         const wrap=document.createElement('section');wrap.className='code-block';const bar=document.createElement('div');bar.className='code-bar';const label=document.createElement('span');label.textContent=language||'代码';bar.append(label,button('复制',raw));pre.replaceWith(wrap);wrap.append(bar,pre);
       }
       content.replaceChildren(fragment);
+      const tools=document.createElement('div');tools.className='message-copy';const clone=content.cloneNode(true);for(const math of clone.querySelectorAll('[data-latex]'))math.replaceWith(document.createTextNode(math.dataset.latex));for(const bar of clone.querySelectorAll('.code-bar,.visual-block pre[hidden]'))bar.remove();const plain=clone.textContent;tools.append(button('复制正文',plain),button('复制 Markdown',String(source)));content.append(tools);
     }catch {content.textContent=String(source);}
     notifyHeight();requestAnimationFrame(notifyHeight);document.fonts?.ready.then(notifyHeight);
   }
