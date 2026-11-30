@@ -1,12 +1,7 @@
-import test from 'node:test';
-import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import vm from 'node:vm';
-const box=vm.createContext({});vm.runInContext(fs.readFileSync(new URL('../android/app/src/main/assets/renderer/stream-reveal.js',import.meta.url),'utf8'),box);
-const next=box.CodexStreamTiming.nextCount;
-test('short bursts advance fast and never exceed received content',()=>{
- assert.equal(next(10,10,16,120),10);assert.ok(next(10,50,16,120)>=17);assert.equal(next(48,50,16,1),50);
-});
-test('large bursts accelerate to catch up within the bounded smoothing window',()=>{
- for(const total of [30,500,20000]){let shown=0;for(let elapsed=0;elapsed<120;elapsed+=16)shown=next(shown,total,16,120-elapsed);assert.equal(shown,total);}
-});
+import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import vm from 'node:vm';
+const box=vm.createContext({});vm.runInContext(fs.readFileSync(new URL('../android/app/src/main/assets/renderer/stream-reveal.js',import.meta.url),'utf8'),box);const Pacer=box.CodexStreamTiming.Pacer;
+test('a normal batch retains a reserve instead of draining in 120 milliseconds',()=>{const p=new Pacer();p.reset(4,0,true);p.receive(84,400,true);for(let t=416;t<=528;t+=16)p.tick(t);assert.ok(p.shown>4);assert.ok(p.shown<40);assert.equal(p.done(),false);});
+test('regularly spaced packets keep visible progress through the gaps',()=>{const p=new Pacer();p.reset(4,0,true);let total=4,previous=4,empty=0,moving=0;for(let t=16;t<=8000;t+=16){if(t%800===0){total+=40;p.receive(total,t,true);}p.tick(t);if(t>2000){if(p.done())empty++;if(Math.floor(p.shown)>Math.floor(previous))moving++;}previous=p.shown;}assert.equal(empty,0);assert.ok(moving>150);assert.ok(total-p.shown<130);});
+test('bigger backlogs accelerate without truncating Unicode character counts',()=>{const small=new Pacer(),large=new Pacer();small.reset(4,0,true);large.reset(4,0,true);small.receive(44,400,true);large.receive(2004,400,true);for(let t=416;t<1000;t+=16){small.tick(t);large.tick(t);}assert.ok(large.speed>small.speed*2);assert.ok(large.shown<large.total);assert.ok(large.shown>=4);});
+test('completion drains outstanding content within 600 milliseconds and history is immediate',()=>{const p=new Pacer();p.reset(4,0,true);p.receive(504,400,true);p.tick(416);p.receive(504,500,false);for(let t=516;t<=1124;t+=16)p.tick(t);assert.equal(p.done(),true);assert.equal(p.shown,504);p.reset(9000,2000,false,true);assert.equal(p.done(),true);assert.equal(p.shown,9000);});
+test('a long network stall eventually reveals every already received character',()=>{const p=new Pacer();p.reset(4,0,true);p.receive(44,400,true);for(let t=416;t<7000;t+=16)p.tick(t);assert.equal(p.shown,44);assert.equal(p.done(),true);});
