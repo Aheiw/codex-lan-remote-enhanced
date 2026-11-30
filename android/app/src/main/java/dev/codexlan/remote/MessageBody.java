@@ -13,7 +13,10 @@ import java.util.regex.*;
 final class MessageBody {
     private static int dp(Context c,int n){return Math.round(c.getResources().getDisplayMetrics().density*n);}
     static void add(Context context, LinearLayout parent, String body, int foreground, int muted) {
-        if(needsRich(body)){parent.addView(new RichMessageView(context,body));return;}
+        add(context,parent,body,foreground,muted,false);
+    }
+    static void add(Context context, LinearLayout parent, String body, int foreground, int muted,boolean streaming) {
+        if(streaming||needsRich(body)){RichMessageView view=new RichMessageView(context,body);view.setMarkdown(body,streaming);parent.addView(view);return;}
         for(MarkdownContent.Block block:MarkdownContent.blocks(body)) {
             if(block.kind.equals("table"))table(context,parent,block,foreground,muted);
             else if(block.kind.equals("code"))code(context,parent,block.language+"\n"+block.text,foreground,muted);
@@ -21,7 +24,7 @@ final class MessageBody {
         }
     }
     static boolean needsRich(String text){return text.indexOf('$')>=0||text.contains("\\(")||text.contains("\\[")||text.contains("`")||text.contains("*")||text.contains("__")||text.contains("~~")||text.contains("](")||text.contains("|")||Pattern.compile("(?m)^\\s{0,3}(?:#{1,6}\\s|>\\s|[-+*]\\s|\\d+[.)]\\s|---+\\s*$)").matcher(text).find();}
-    static boolean update(android.view.View root,String text){if(root instanceof RichMessageView){((RichMessageView)root).setMarkdown(text);return true;}if(root instanceof android.view.ViewGroup){android.view.ViewGroup group=(android.view.ViewGroup)root;for(int i=0;i<group.getChildCount();i++)if(update(group.getChildAt(i),text))return true;}return false;}
+    static boolean update(android.view.View root,String text,boolean streaming){if(root instanceof RichMessageView){((RichMessageView)root).setMarkdown(text,streaming);return true;}if(root instanceof android.view.ViewGroup){android.view.ViewGroup group=(android.view.ViewGroup)root;for(int i=0;i<group.getChildCount();i++)if(update(group.getChildAt(i),text,streaming))return true;}return false;}
     static void dispose(android.view.View root){if(root instanceof RichMessageView){((RichMessageView)root).dispose();return;}if(root instanceof android.view.ViewGroup){android.view.ViewGroup group=(android.view.ViewGroup)root;for(int i=group.getChildCount()-1;i>=0;i--)dispose(group.getChildAt(i));}}
     private static void table(Context c,LinearLayout parent,MarkdownContent.Block block,int fg,int muted){
         UiPalette palette=UiPalette.of(c);HorizontalScrollView scroll=new HorizontalScrollView(c);scroll.setFillViewport(true);scroll.setHorizontalScrollBarEnabled(true);scroll.setContentDescription("表格，可左右滑动查看全部列");TableLayout table=new TableLayout(c);table.setPadding(0,dp(c,1),0,dp(c,1));

@@ -6,13 +6,13 @@
 
 **[下载安装包](https://github.com/Aheiw/codex-lan-remote-enhanced/releases/latest)** · [完整安装与配置](docs/CONFIGURATION.md) · [自行编译](docs/BUILD.md) · [来源与组件声明](NOTICE.md)
 
-> 最新手机端 render.3 修复生成时页面跳动；新增 SVG / Mermaid 默认预览、历史缓存和暂停队列继续；电脑插件及兼容桥也请更新。详见 [更新说明](docs/release-render.3.md)。
+> 最新手机端 render.4 增加快速逐字显示，历史消息立即显示全文；电脑插件继续使用 render.3。详见 [更新说明](docs/release-render.4.md)。
 
 ## 下载什么
 
 | 文件 | 安装位置与用途 |
 | --- | --- |
-| `Codex-LAN-Enhanced-0.5.0-render.3-arm64.apk` | Android 9+ ARM64，应用名称「Codex LAN 增强版」 |
+| `Codex-LAN-Enhanced-0.5.0-render.4-arm64.apk` | Android 9+ ARM64，应用名称「Codex LAN 增强版」 |
 | `codex-lan-desktop-0.5.0-render.3.zip` | Windows x64，内含手机连接插件、Node / EasyTier 运行组件、安装器、实时聊天兼容桥和中文指南 |
 | `codex-lan-live-bridge-0.5.0-render.3.zip` | 已安装插件的用户可单独获取兼容桥，完整 Windows 包已包含它 |
 | `SHA256SUMS.txt` | 下载文件的 SHA256 校验值 |
@@ -66,7 +66,7 @@
 - 不限制上传扩展名；模型能否解析取决于模型和电脑可用工具。2 GB 总附件存储上限，单文件 32 MB。
 - Android 包名 `dev.codexlan.remote.render`，与原版同时安装；本发行的 render.1 → render.2 可覆盖升级。第三方自行签名构建不能直接覆盖本发行签名。
 - 这是已签名 debug APK，尚未做新版安卓 UI 真机验证。电脑端上传、连接和字节完整性已实际验证，未为了附件测试向真实模型发送消息。
-- 已运行 107 项 Node 测试和 79 项 Android 单元测试；发布流程进一步验证安装包内容与脚本。
+- 已运行 109 项 Node 测试和 80 项 Android 单元测试；发布流程进一步验证安装包内容与脚本。
 - 与 OpenAI 官方无隶属关系，私有桌面接口变化可能需要更新兼容桥。第三方依赖与上游授权说明见 [NOTICE](NOTICE.md)。
 
 ## 开发

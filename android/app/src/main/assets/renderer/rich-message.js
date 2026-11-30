@@ -80,7 +80,7 @@
   function button(label,value){const node=document.createElement('button');node.type='button';node.textContent=label;node.addEventListener('click',()=>{copy(value);node.textContent='已复制';setTimeout(()=>node.textContent=label,1000);});return node;}
   let version=0;
   function notifyHeight(){const height=Math.max(1,Math.ceil(document.getElementById('content').getBoundingClientRect().height));root.CodexNative?.heightChanged(height,version);}
-  function update(source,dark,revision,preview) {
+  function update(source,dark,revision,preview,streaming) {
     version=revision||0;document.documentElement.dataset.theme=dark?'dark':'light';
     document.documentElement.dataset.preview=preview?'true':'false';
     const scanned=scanMath(String(source)),content=document.getElementById('content');
@@ -112,6 +112,7 @@
       }
       content.replaceChildren(fragment);
       const tools=document.createElement('div');tools.className='message-copy';const clone=content.cloneNode(true);for(const math of clone.querySelectorAll('[data-latex]'))math.replaceWith(document.createTextNode(math.dataset.latex));for(const bar of clone.querySelectorAll('.code-bar,.visual-block pre[hidden]'))bar.remove();const plain=clone.textContent;tools.append(button('复制正文',plain),button('复制 Markdown',String(source)));content.append(tools);
+      root.CodexStream?.update(content,String(source),!!streaming,notifyHeight);
     }catch {content.textContent=String(source);}
     notifyHeight();requestAnimationFrame(notifyHeight);document.fonts?.ready.then(notifyHeight);
   }

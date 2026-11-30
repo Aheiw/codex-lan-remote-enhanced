@@ -9,8 +9,8 @@ android {
         applicationIdSuffix '.render'
         minSdk 28
         targetSdk 35
-        versionCode 35
-        versionName '0.5.0-render.3'
+        versionCode 36
+        versionName '0.5.0-render.4'
         ndk { abiFilters 'arm64-v8a' }
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }

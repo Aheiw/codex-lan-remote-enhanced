@@ -4,6 +4,15 @@ import org.json.*;
 import static org.junit.Assert.*;
 
 public class MobileStateTest {
+    @Test public void onlyTheLastAssistantMessageOfAnActiveTurnUsesTypewriterPresentation()throws Exception{
+        JSONArray timeline=new JSONArray().put(new JSONObject().put("id","a").put("type","message").put("text","Earlier"))
+            .put(new JSONObject().put("id","b").put("type","message").put("text","Growing"));
+        JSONObject turn=new JSONObject().put("id","turn").put("status","inProgress").put("timeline",timeline);
+        JSONObject thread=new JSONObject().put("id","chat").put("turns",new JSONArray().put(turn));
+        java.util.List<ChatRows.Row> rows=ChatRows.build(thread);assertFalse(rows.get(0).data.optBoolean("streaming"));assertTrue(rows.get(1).data.optBoolean("streaming"));
+        turn.put("status","completed");rows=ChatRows.build(thread);assertFalse(rows.get(1).data.optBoolean("streaming"));
+        assertFalse(timeline.getJSONObject(1).has("streaming"));
+    }
     @Test public void encryptedHistoryWrapsOnlySmallKeyAndRoundtripsLargeChineseHistory()throws Exception{
         byte[] plain=("历史记录与公式、SVG、附件。".repeat(20000)).getBytes(java.nio.charset.StandardCharsets.UTF_8);
         int[] wrapped={0};HistoryEnvelope.KeyCodec codec=value->{wrapped[0]=Math.max(wrapped[0],value.length);return value.clone();};

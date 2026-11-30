@@ -814,11 +814,11 @@ public final class MainActivity extends Activity {
             String bound=row.key+":"+row.signature+":"+expandedTools.contains(row.key);
             Binding previous=wrapper.getTag() instanceof Binding?(Binding)wrapper.getTag():null;
             if(previous!=null&&bound.equals(previous.signature))return wrapper;
-            if(previous!=null&&"message".equals(row.type)&&row.key.equals(previous.key)&&previous.files.equals(String.valueOf(row.data.optJSONArray("files")))&&previous.delivery.equals(row.data.optString("delivery"))&&MessageBody.update(wrapper,ChatRows.displayText(row.data.optString("text")))){wrapper.setTag(new Binding(row,bound));return wrapper;}
+            if(previous!=null&&"message".equals(row.type)&&row.key.equals(previous.key)&&previous.files.equals(String.valueOf(row.data.optJSONArray("files")))&&previous.delivery.equals(row.data.optString("delivery"))&&MessageBody.update(wrapper,ChatRows.displayText(row.data.optString("text")),row.data.optBoolean("streaming"))){wrapper.setTag(new Binding(row,bound));return wrapper;}
             MessageBody.dispose(wrapper);wrapper.removeAllViews();wrapper.setTag(new Binding(row,bound));wrapper.setPadding(0,0,0,dp(6));
             if("tools".equals(row.type))wrapper.addView(toolGroup(row));
             else if("user".equals(row.type)||"message".equals(row.type)){
-                wrapper.addView(bubble("user".equals(row.type)?(row.data.optString("text").isEmpty()?"":ChatRows.userText(row.data.optString("text"))):ChatRows.displayText(row.data.optString("text")),"user".equals(row.type),row.data.optJSONArray("files"),row.data.optString("delivery")));
+                wrapper.addView(bubble("user".equals(row.type)?(row.data.optString("text").isEmpty()?"":ChatRows.userText(row.data.optString("text"))):ChatRows.displayText(row.data.optString("text")),"user".equals(row.type),row.data.optJSONArray("files"),row.data.optString("delivery"),row.data.optBoolean("streaming")));
             }
             else if("activity".equals(row.type)){
                 LinearLayout activity=vertical();TextView label=text(row.data.optString("label","正在思考…"),13,muted);activity.addView(label);String summary=row.data.optString("summary");if(!summary.isEmpty())activity.addView(text(summary,13,muted));wrapper.addView(activity);
@@ -832,10 +832,10 @@ public final class MainActivity extends Activity {
         }
     }
     private void toolText(LinearLayout parent,String label,String value){parent.addView(text(label,11,muted));TextView body=text(value,12,foreground);body.setTypeface(Typeface.MONOSPACE);body.setHorizontallyScrolling(true);HorizontalScrollView horizontal=new HorizontalScrollView(this);horizontal.addView(body);parent.addView(horizontal);}
-    private View bubble(String content, boolean user,JSONArray files,String delivery) {
+    private View bubble(String content, boolean user,JSONArray files,String delivery,boolean streaming) {
         LinearLayout card = vertical(); card.setPadding(dp(14),dp(8),dp(14),dp(10));
         card.setBackground(rounded(user?surface(43,43,43):surface(27,27,27),20));
-        if(!content.isEmpty()){if(user) card.addView(text(content,16,foreground)); else MessageBody.add(this, card, content, foreground, muted);}
+        if(!content.isEmpty()){if(user) card.addView(text(content,16,foreground)); else MessageBody.add(this, card, content, foreground, muted,streaming);}
         chatFiles.add(card,files,currentThread.optString("id"),api);
         if(!delivery.isEmpty()){TextView state=text(delivery,11,muted);state.setGravity(android.view.Gravity.END);card.addView(state);}
         LinearLayout wrapper=vertical();LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(user ? -2 : -1, -2); params.gravity = user ? android.view.Gravity.END : android.view.Gravity.START; params.setMargins(user ? dp(32) : 0,dp(10),user?0:dp(12),dp(10));wrapper.addView(card,params);return wrapper;

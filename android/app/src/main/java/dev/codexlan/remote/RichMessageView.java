@@ -28,7 +28,15 @@ final class RichMessageView extends WebView {
     private static final String PREFIX="/assets/renderer/";
     private static final Set<RichMessageView> active=Collections.newSetFromMap(new WeakHashMap<>());
     private String source="";
-    private boolean loaded,disposed,dark;
+    private boolean loaded,disposed,dark,streaming;
+    private static final java.util.Map<String,Integer> heights=new java.util.LinkedHashMap<String,Integer>(96,.75f,true){protected boolean removeEldestEntry(java.util.Map.Entry<String,Integer> entry){return size()>96;}};
+    private String heightKey(){return getResources().getDisplayMetrics().widthPixels+":"+dark+":"+source.length()+":"+source.hashCode();}
+    private int initialHeight(String markdown){
+        Integer cached=heights.get(getResources().getDisplayMetrics().widthPixels+":"+dark+":"+markdown.length()+":"+markdown.hashCode());if(cached!=null)return cached;
+        float density=getResources().getDisplayMetrics().density;int columns=Math.max(16,(int)((getResources().getDisplayMetrics().widthPixels/density-88)/9));int lines=0;
+        for(String line:markdown.split("\n",-1))lines+=Math.max(1,(line.codePointCount(0,line.length())+columns-1)/columns);
+        return dp(Math.min(800,Math.max(44,lines*26+24)));
+    }
     private final boolean fitContent;
     private int revision;
 
@@ -67,17 +75,19 @@ final class RichMessageView extends WebView {
             }
             @Override public void onPageFinished(WebView view,String url){if(!disposed&&url.equals(ORIGIN+PREFIX+"index.html")){loaded=true;apply();}}
         });
-        setLayoutParams(new android.widget.LinearLayout.LayoutParams(-1,dp(28)));
+        setLayoutParams(new android.widget.LinearLayout.LayoutParams(-1,fitContent?initialHeight(markdown):dp(28)));
         setMarkdown(markdown);loadUrl(ORIGIN+PREFIX+"index.html");
     }
     private static WebResourceResponse blocked(){return new WebResourceResponse("text/plain","UTF-8",403,"Blocked",Collections.emptyMap(),new ByteArrayInputStream(new byte[0]));}
     private int dp(int value){return Math.round(value*getResources().getDisplayMetrics().density);}
-    void setMarkdown(String markdown){if(disposed||source.equals(markdown)&&revision>0)return;source=markdown;revision++;if(loaded)apply();}
-    private void apply(){if(disposed)return;String quoted=JSONObject.quote(source).replace("\u2028","\\u2028").replace("\u2029","\\u2029");evaluateJavascript("window.CodexRich&&window.CodexRich.update("+quoted+","+dark+","+revision+","+(!fitContent)+")",null);}
+    void setMarkdown(String markdown){setMarkdown(markdown,false);}
+    void setMarkdown(String markdown,boolean streaming){if(disposed||source.equals(markdown)&&revision>0&&this.streaming==streaming)return;source=markdown;this.streaming=streaming;revision++;if(loaded)apply();}
+    private void apply(){if(disposed)return;String quoted=JSONObject.quote(source).replace("\u2028","\\u2028").replace("\u2029","\\u2029");evaluateJavascript("window.CodexRich&&window.CodexRich.update("+quoted+","+dark+","+revision+","+(!fitContent)+","+streaming+")",null);}
     private final class NativeCallbacks {
         @JavascriptInterface public void heightChanged(int cssPixels,int forRevision){post(()->{
             if(disposed||!fitContent||forRevision!=revision||cssPixels<1)return;
             int height=dp(Math.min(cssPixels,32768));ViewGroup.LayoutParams params=getLayoutParams();
+            if(!streaming)heights.put(heightKey(),height);
             if(params!=null&&Math.abs(params.height-height)>dp(1)){
                 android.view.ViewParent parent=getParent();while(parent!=null&&!(parent instanceof TranscriptListView))parent=parent.getParent();
                 if(parent instanceof TranscriptListView)((TranscriptListView)parent).contentWillChange();

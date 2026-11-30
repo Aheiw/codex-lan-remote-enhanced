@@ -81,6 +81,7 @@ final class ChatRows {
                     JSONObject display=item;
                     boolean finalFiles="completed".equals(turn.optString("status"))&&("final_answer".equals(item.optString("phase"))||j==lastMessage&&!"commentary".equals(item.optString("phase")));
                     if("message".equals(type)&&!finalFiles){display=new JSONObject();java.util.Iterator<String> keys=item.keys();while(keys.hasNext()){String key=keys.next();if(!"files".equals(key))display.put(key,item.get(key));}}
+                    if("message".equals(type)){JSONObject copy=new JSONObject(display.toString());copy.put("streaming","inProgress".equals(turn.optString("status"))&&j==lastMessage);display=copy;}
                     rows.add(new Row(prefix+item.optString("id","item-"+j),type,display));
                 }
             }
