@@ -86,20 +86,20 @@ final class RemoteApi {
             return result;
         } finally { connections.remove(connection); connection.disconnect(); }
     }
-    byte[] file(String threadId,String id) throws Exception {
+    void downloadTo(java.io.File target,String threadId,String id) throws Exception {
         String path="/v1/file?threadId="+java.net.URLEncoder.encode(threadId,"UTF-8")+"&id="+java.net.URLEncoder.encode(id,"UTF-8");
         HttpsURLConnection connection=(HttpsURLConnection)new URL(address+path).openConnection();connections.add(connection);
         try{
             connection.setSSLSocketFactory(socketFactory);connection.setHostnameVerifier(verifier);connection.setInstanceFollowRedirects(false);connection.setConnectTimeout(8000);connection.setReadTimeout(60000);connection.setRequestProperty("Authorization","Bearer "+token);
             int status=connection.getResponseCode();
             if(status!=200){try(InputStream input=connection.getErrorStream()){ByteArrayOutputStream bytes=new ByteArrayOutputStream();if(input!=null){byte[] block=new byte[1024];int count;while(bytes.size()<4096&&(count=input.read(block,0,Math.min(block.length,4096-bytes.size())))!=-1)bytes.write(block,0,count);}throw new Exception(new JSONObject(bytes.toString("UTF-8")).optString("error","文件读取失败"));}}
-            if(connection.getContentLengthLong()>32*1024*1024)throw new Exception("文件超过 32 MB");
-            ByteArrayOutputStream bytes=new ByteArrayOutputStream();try(InputStream input=connection.getInputStream()){byte[] block=new byte[16384];int count;while((count=input.read(block))!=-1){if(bytes.size()+count>32*1024*1024)throw new Exception("文件超过 32 MB");bytes.write(block,0,count);}}return bytes.toByteArray();
+            long received=0,expected=connection.getContentLengthLong();
+            try(InputStream input=connection.getInputStream();java.io.OutputStream output=new java.io.FileOutputStream(target)){byte[] block=new byte[65536];int count;while((count=input.read(block))!=-1){if(Thread.currentThread().isInterrupted())throw new java.io.InterruptedIOException();output.write(block,0,count);received+=count;}}
+            if(expected>=0&&received!=expected)throw new Exception("文件下载不完整，请重试");
         }finally{connections.remove(connection);connection.disconnect();}
     }
     void cancel() { for (HttpsURLConnection connection : connections) connection.disconnect(); }
     JSONObject upload(java.io.File file,String thread,String name,String mime,String uploadId,java.util.function.LongConsumer progress)throws Exception{
-        if(file.length()>32L*1024*1024)throw new Exception("单个文件最多 32 MB");
         String path="/v1/upload?threadId="+java.net.URLEncoder.encode(thread,"UTF-8")+"&name="+java.net.URLEncoder.encode(name,"UTF-8")+"&mime="+java.net.URLEncoder.encode(mime,"UTF-8");
         HttpsURLConnection connection=(HttpsURLConnection)new URL(address+path).openConnection();connections.add(connection);
         try{

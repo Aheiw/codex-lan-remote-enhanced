@@ -2,17 +2,18 @@ import https from 'node:https';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { mobileStateWindow,prioritizeThreads } from './state-sync.mjs';
-import { findChatFile, readChatFile } from './chat-files.mjs';
+import { findChatFile, openChatFile } from './chat-files.mjs';
+import { pipeline } from 'node:stream/promises';
 import { lanPeer } from './lan-access.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 function fail(status, message) { return Object.assign(new Error(message), { status }); }
-async function body(request) {
+async function body(request,maxBytes=65536) {
   if (!request.headers['content-type']?.startsWith('application/json')) throw fail(415, '需要 JSON 请求');
   let size = 0; const chunks = [];
   for await (const chunk of request) {
     size += chunk.length;
-    if (size > 65536) throw fail(413, '请求过大');
+    if (size > maxBytes) throw fail(413, '请求过大');
     chunks.push(chunk);
   }
   try { const value = JSON.parse(Buffer.concat(chunks)); if (!value || Array.isArray(value) || typeof value !== 'object') throw 0; return value; }
@@ -70,7 +71,7 @@ export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', d
       const url = new URL(request.url, 'https://localhost');
       if (request.method === 'GET' && url.pathname === '/v1/info') {
         reply(response, 200, { protocol: 1, desktopVersion, deviceName, deviceId, pairingOpen: now() < pairingUntil,
-          lanNoPair: allowsDirect(request), capabilities:{uploads:!!uploadStore,maxUploadBytes:32*1024*1024,maxAttachments:8} }); return;
+          lanNoPair: allowsDirect(request), capabilities:{uploads:!!uploadStore,maxUploadBytes:null,maxAttachments:null,unlimitedUploads:true} }); return;
       }
       if (request.method === 'POST' && ['/v1/pair','/v1/lan-connect'].includes(url.pathname)) {
         const direct = url.pathname === '/v1/lan-connect';
@@ -105,7 +106,6 @@ export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', d
         if(!thread||thread.writable===false)throw fail(403,'此聊天未授权上传附件');
         if(request.method==='DELETE'){reply(response,200,await uploadStore.discard(url.searchParams.get('id'),sessionHash,threadId));return;}
         if(!request.headers['content-type']?.startsWith('application/octet-stream'))throw fail(415,'文件上传需要二进制请求');
-        if(Number(request.headers['content-length']||0)>32*1024*1024)throw fail(413,'单个文件最多 32 MB');
         const file=await uploadStore.receive(request,{session:sessionHash,threadId,name:url.searchParams.get('name'),mime:url.searchParams.get('mime'),key:request.headers['idempotency-key'],authorized:()=>sessions.has(sessionHash)});
         reply(response,200,{file});return;
       }
@@ -116,10 +116,15 @@ export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', d
         if(fileReads>=2)throw fail(429,'文件正在读取，请稍后重试');
         fileReads++;
         try{
-          const bytes=await readChatFile(reference,bridge.fileRoot?.(thread.id));
-          if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');
-          if(response.destroyed)return;
-          response.writeHead(200,{'content-type':'application/octet-stream','cache-control':'no-store','x-content-type-options':'nosniff','content-length':bytes.length});response.end(bytes);return;
+          const {handle,size}=await openChatFile(reference,bridge.fileRoot?.(thread.id));
+          try{
+            if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');
+            if(response.destroyed)return;
+            response.writeHead(200,{'content-type':'application/octet-stream','cache-control':'no-store','x-content-type-options':'nosniff','content-length':size});
+            if(size===0)response.end();
+            else await pipeline(handle.createReadStream({autoClose:false,start:0,end:size-1}),response);
+            return;
+          }finally{await handle.close();}
         }finally{fileReads--;}
       }
       if (request.method === 'DELETE' && url.pathname === '/v1/session') {
@@ -176,11 +181,11 @@ export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', d
         return;
       }
       if (request.method === 'POST' && url.pathname === '/v1/command') {
-        const input = await body(request);
+        const input = await body(request,Infinity);
         if (typeof input.threadId !== 'string' || !['start', 'steer', 'queue', 'queue-remove', 'queue-resume', 'interrupt', 'approve', 'model', 'answer'].includes(input.op)) throw fail(400, '不支持的操作');
         if(input.op==='queue-resume'&&(typeof input.messageId!=='string'||!input.messageId||input.messageId.length>160))throw fail(400,'缺少队列消息编号');
         if (['start', 'steer','queue'].includes(input.op) && (typeof input.text !== 'string' || input.text.length > 16000 || !input.text.trim() && !input.attachments?.length)) throw fail(400, '请输入消息或选择附件，文字最多 16000 字符');
-        if(input.attachments!==undefined&&(!['start','steer','queue'].includes(input.op)||!Array.isArray(input.attachments)||input.attachments.length>8||input.attachments.some(id=>typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id))))throw fail(400,'附件列表无效，每条消息最多 8 个附件');
+        if(input.attachments!==undefined&&(!['start','steer','queue'].includes(input.op)||!Array.isArray(input.attachments)||input.attachments.some(id=>typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id))))throw fail(400,'附件列表无效');
         if (!bridge.snapshot().some(thread => thread.id === input.threadId)) throw fail(403, '聊天不在授权范围内');
         const id = request.headers['idempotency-key'];
         if (typeof id !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(id)) throw fail(400, '缺少有效操作编号');
@@ -211,12 +216,12 @@ export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', d
         return;
       }
       throw fail(404, '接口不存在');
-    } catch (error) { reply(response, error.status || 500, { error: error.status ? error.message : '服务请求失败' }); }
+    } catch (error) { if(response.headersSent){response.destroy(error);return;}reply(response, error.status || 500, { error: error.status ? error.message : '服务请求失败' }); }
   });
-  server.requestTimeout = 180000; server.headersTimeout = 10000; server.maxConnections = 40;
+  server.requestTimeout = 0; server.headersTimeout = 10000; server.maxConnections = 40;
   server.on('close', () => { clearTimeout(publishTimer); bridge.off('changed', changed); for (const wake of [...waiters]) wake(); });
   return {
-    createListener() { return https.createServer({ ...tls, minVersion: 'TLSv1.2', maxHeaderSize: 8192 }, server.listeners('request')[0]); },
+    createListener() { const listener=https.createServer({ ...tls, minVersion: 'TLSv1.2', maxHeaderSize: 8192 }, server.listeners('request')[0]);listener.requestTimeout=0;listener.headersTimeout=10000;listener.maxConnections=40;return listener; },
     server,
     get pairingCode() { return pairingCode; },
     get pairingUntil() { return pairingUntil; },

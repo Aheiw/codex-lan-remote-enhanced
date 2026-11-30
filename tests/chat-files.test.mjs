@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, mkdir, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileReference, messageFiles, findChatFile, readChatFile } from '../server/chat-files.mjs';
+import { fileReference, messageFiles, findChatFile, readChatFile, openChatFile } from '../server/chat-files.mjs';
 import { turnTimeline } from '../server/turn-timeline.mjs';
 
 test('Codex file citations become deduplicated file cards and retain path restrictions',()=>{
@@ -26,13 +26,13 @@ test('only explicit local file links and image attachments become capabilities',
   assert.equal(findChatFile({turns:[{timeline:rows}]},rows[0].files[0].id).name,'photo.png');assert.equal(findChatFile({turns:[]},rows[0].files[0].id),undefined);
 });
 
-test('reads are bounded, scoped to references, and recheck resolved private paths',async t=>{
+test('file handles and reads are scoped to references and recheck resolved private paths',async t=>{
   const root=await mkdtemp(join(tmpdir(),'chat-files-'));t.after(()=>rm(root,{recursive:true,force:true}));
   await writeFile(join(root,'report.txt'),'hello');const ref=fileReference('report.txt');
   assert.equal((await readChatFile(ref,root)).toString(),'hello');
   await assert.rejects(readChatFile(undefined,root),{status:403});
   await assert.rejects(readChatFile(ref,undefined),{status:409});
-  await assert.rejects(readChatFile(ref,root,{maxBytes:2}),{status:413});
+  const opened=await openChatFile(ref,root);assert.equal(opened.size,5);await opened.handle.close();
   await assert.rejects(readChatFile(fileReference('gone.txt'),root),{status:404});
   await mkdir(join(root,'secrets'));await writeFile(join(root,'secrets','private.txt'),'secret');
   try{await symlink(join(root,'secrets'),join(root,'public'),process.platform==='win32'?'junction':'dir');}catch(e){if(['EPERM','EACCES'].includes(e.code))return;throw e;}

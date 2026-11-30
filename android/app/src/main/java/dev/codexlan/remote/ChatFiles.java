@@ -55,8 +55,8 @@ final class ChatFiles {
             try{
                 File root=new File(activity.getCacheDir(),"previews");if(!root.isDirectory()&&!root.mkdirs())throw new IOException("无法建立文件缓存");
                 File local=new File(root,filename);if(local.isFile()&&System.currentTimeMillis()-local.lastModified()<60000)return local;
-                byte[] bytes=channel.file(chat,ref.optString("id"));File temporary=File.createTempFile("preview-",".tmp",root);
-                try{try(FileOutputStream out=new FileOutputStream(temporary)){out.write(bytes);}if(!temporary.renameTo(local))throw new IOException("保存预览失败");}finally{temporary.delete();}
+                File temporary=File.createTempFile("preview-",".tmp",root);
+                try{channel.downloadTo(temporary,chat,ref.optString("id"));if(!temporary.renameTo(local))throw new IOException("保存预览失败");}finally{temporary.delete();}
                 File[] old=root.listFiles();if(old!=null){java.util.Arrays.sort(old,java.util.Comparator.comparingLong(File::lastModified).reversed());long total=0;for(int i=0;i<old.length;i++){total+=old[i].length();if(!old[i].equals(local)&&(i>=48||total>96L*1024*1024))old[i].delete();}}
                 return local;
             }catch(Exception e){throw new CompletionException(e);}finally{channels.remove(channel);channel.cancel();}

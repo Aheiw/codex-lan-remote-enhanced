@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,readFile} from 'node:fs/promises';
+import {mkdtemp,rm,readFile,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {Readable} from 'node:stream';
@@ -25,15 +25,32 @@ test('arbitrary binary uploads are exact, idempotent, scoped, and restorable',as
  await store.commit(resolved);assert.deepEqual(await store.discard(file.id,'device-a','chat-a'),{removed:false});
  const restored=new UploadStore(root);await restored.ready;assert.equal((await restored.resolve([file.id],'device-a','chat-a'))[0].committed,true);
 });
-test('unsubmitted removal, size limits, revocation, and filename normalization',async t=>{
- const {store}=await fixture(t,{maxBytes:8,quotaBytes:64});
- await assert.rejects(store.receive(Readable.from([Buffer.alloc(9)]),options),/32 MB/);
+test('unsubmitted removal, revocation, and filename normalization',async t=>{
+ const {store}=await fixture(t);
  await assert.rejects(store.receive(Readable.from([content]),{...options,authorized:()=>false}),/撤销/);
  const file=await store.receive(Readable.from([content]),{...options,name:'../..\\NUL?.exe'});
  const [resolved]=await store.resolve([file.id],'device-a','chat-a');assert.ok(resolved.path.startsWith(store.root+path.sep));assert.ok(!resolved.name.includes('/'));
  await store.discard(file.id,'device-a','chat-a');await assert.rejects(store.resolve([file.id],'device-a','chat-a'),/不属于/);
  for(const name of ['metadata.json','content.partial','CON','nul.txt'])assert.notEqual(safeFilename(name),name);
  assert.equal(safeFilename('a\nb%20.txt'),'a_b_20.txt');
+});
+
+test('uploads exceed the former size, count, and total quota and restore every attachment',async t=>{
+ const {root,store}=await fixture(t);store.used=3*1024*1024*1024;
+ const block=Buffer.alloc(1024*1024,73);
+ async function* large(){for(let i=0;i<33;i++)yield block;}
+ const first=await store.receive(Readable.from(large()),options);assert.equal(first.size,33*1024*1024);
+ const ids=[first.id];
+ for(let i=1;i<40;i++)ids.push((await store.receive(Readable.from([content]),{...options,key:'many-files-operation-'+String(i).padStart(3,'0'),name:'file-'+i+'.custom'})).id);
+ const resolved=await store.resolve(ids,'device-a','chat-a');assert.equal(resolved.length,40);
+ assert.equal(messageFiles(attachmentText('',resolved)).length,40);
+ await assert.rejects(store.resolve([ids[0],ids[0]],'device-a','chat-a'),/重复/);
+ // Loading metadata must not silently drop files above the former per-file or total quota.
+ const metadataPath=path.join(root,ids[1],'metadata.json');
+ const metadata=JSON.parse(await readFile(metadataPath,'utf8'));metadata.size=3*1024*1024*1024;
+ await writeFile(metadataPath,JSON.stringify(metadata));
+ const restored=new UploadStore(root);await restored.ready;
+ assert.equal((await restored.resolve(ids,'device-a','chat-a')).length,40);assert.ok(restored.used>2*1024*1024*1024);
 });
 test('only real raster files become image input; generic files remain accessible through explicit message links',async t=>{
  const {store}=await fixture(t);const png=Buffer.from('89504e470d0a1a0a0000000049454e44ae426082','hex');

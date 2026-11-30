@@ -28,7 +28,7 @@ export function fileReference(value, label) {
   return {id:createHash('sha256').update(windows?target.toLowerCase():target).digest('hex'),path:target,name,label:String(label||name).slice(0,200),kind:image.test(target)?'image':text.test(target)?'text':'document'};
 }
 export function messageFiles(value='', content=[]) {
-  const found=new Map(),add=(target,label)=>{const ref=fileReference(target,label);if(ref&&!found.has(ref.id)&&found.size<24)found.set(ref.id,ref);};
+  const found=new Map(),add=(target,label)=>{const ref=fileReference(target,label);if(ref&&!found.has(ref.id))found.set(ref.id,ref);};
   for(const part of Array.isArray(content)?content:[])if(part?.type==='localImage')add(part.path);
   // Only explicit message links/attachments grant file access, never tool output.
   for(const match of value.matchAll(/!?\[([^\]\n]*)\]\((<[^>\n]+>|[^)\n]+)\)/g))add(match[2],match[1]);
@@ -43,7 +43,7 @@ export function messageFiles(value='', content=[]) {
 export function findChatFile(thread,id) {
   for(const turn of thread?.turns||[])for(const row of turn.timeline||[])for(const file of row.files||[])if(file.id===id)return file;
 }
-export async function readChatFile(reference,cwd,{maxBytes=32*1024*1024}={}) {
+export async function openChatFile(reference,cwd) {
   if(!reference)throw Object.assign(Error('文件不在此聊天的可查看范围内'),{status:403});
   const target=path.isAbsolute(reference.path)?reference.path:cwd?path.resolve(cwd,reference.path):null;
   if(!target)throw Object.assign(Error('聊天工作目录尚未就绪'),{status:409});
@@ -53,10 +53,11 @@ export async function readChatFile(reference,cwd,{maxBytes=32*1024*1024}={}) {
   const handle=await open(resolved,'r');
   try{
     const stat=await handle.stat();if(!stat.isFile())throw Object.assign(Error('仅支持普通文件'),{status:400});
-    if(stat.size>maxBytes)throw Object.assign(Error('文件超过 32 MB，请在电脑查看'),{status:413});
-    const bytes=Buffer.alloc(Math.min(stat.size+1,maxBytes+1));let used=0;
-    while(used<bytes.length){const {bytesRead}=await handle.read(bytes,used,bytes.length-used,null);if(!bytesRead)break;used+=bytesRead;}
-    if(used>stat.size||used>maxBytes)throw Object.assign(Error('文件正在变化，请稍后重试'),{status:409});
-    return bytes.subarray(0,used);
-  }finally{await handle.close();}
+    return {handle,size:stat.size};
+  }catch(error){await handle.close();throw error;}
+}
+// Convenience reader for small internal fixtures. Production downloads use the handle stream.
+export async function readChatFile(reference,cwd) {
+  const {handle}=await openChatFile(reference,cwd);
+  try{return await handle.readFile();}finally{await handle.close();}
 }

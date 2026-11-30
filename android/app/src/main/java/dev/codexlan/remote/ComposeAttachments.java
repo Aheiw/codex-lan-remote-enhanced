@@ -15,8 +15,7 @@ import java.util.concurrent.*;
 
 /** Draft files are local immutable copies; uploading never sends a chat message. */
 final class ComposeAttachments {
-    static final int PICK=2412,MAX_FILES=8;
-    private static final long MAX_BYTES=32L*1024*1024;
+    static final int PICK=2412;
     private final Activity activity;
     private final java.util.function.Supplier<RemoteApi> connection;
     private final java.util.function.Supplier<String> selectedChat;
@@ -39,7 +38,7 @@ final class ComposeAttachments {
     private boolean current(Item item){RemoteApi api=connection.get();return api!=null&&api.fingerprint.equals(item.computer)&&selectedChat.get().equals(item.chat);}
     private void load(){
         try{JSONObject manifest=new JSONObject(new String(java.nio.file.Files.readAllBytes(new File(directory,"manifest.json").toPath()),java.nio.charset.StandardCharsets.UTF_8));JSONArray rows=manifest.optJSONArray("items");if(rows==null)return;
-            for(int i=0;i<rows.length();i++){JSONObject row=rows.getJSONObject(i);String id=row.getString("id");if(!id.matches("[a-f0-9-]{36}"))continue;File file=new File(directory,id+".bin");if(!file.isFile()||file.length()>MAX_BYTES)continue;Item item=new Item();item.id=id;item.file=file;item.computer=row.getString("computer");item.chat=row.getString("chat");item.name=row.getString("name");item.mime=row.optString("mime","application/octet-stream");item.size=file.length();item.serverId=row.optString("serverId");item.state=item.serverId.isEmpty()?"点击重试上传":"已上传";items.add(item);}
+            for(int i=0;i<rows.length();i++){JSONObject row=rows.getJSONObject(i);String id=row.getString("id");if(!id.matches("[a-f0-9-]{36}"))continue;File file=new File(directory,id+".bin");if(!file.isFile())continue;Item item=new Item();item.id=id;item.file=file;item.computer=row.getString("computer");item.chat=row.getString("chat");item.name=row.getString("name");item.mime=row.optString("mime","application/octet-stream");item.size=file.length();item.serverId=row.optString("serverId");item.state=item.serverId.isEmpty()?"点击重试上传":"已上传";items.add(item);}
         }catch(Exception ignored){}
     }
     private void save(){
@@ -50,10 +49,8 @@ final class ComposeAttachments {
     boolean hasFiles(){for(Item item:items)if(!item.removed&&current(item))return true;return false;}
     boolean ready(){for(Item item:items)if(!item.removed&&current(item)&&(item.working||item.serverId.isEmpty()))return false;return true;}
     JSONArray ids(){JSONArray result=new JSONArray();for(Item item:items)if(!item.removed&&current(item)&&!item.serverId.isEmpty())result.put(item.serverId);return result;}
-    private int count(String computer,String chat){int count=0;for(Item item:items)if(!item.removed&&item.computer.equals(computer)&&item.chat.equals(chat))count++;return count;}
     void choose(){
         RemoteApi api=connection.get();String chat=selectedChat.get();if(api==null||chat.isEmpty()){Toast.makeText(activity,"请先选择会话",Toast.LENGTH_LONG).show();return;}
-        if(count(api.fingerprint,chat)>=MAX_FILES){Toast.makeText(activity,"每条消息最多 8 个附件",Toast.LENGTH_LONG).show();return;}
         new AlertDialog.Builder(activity).setTitle("添加附件").setItems(new String[]{"选择照片或图片","选择任意文件"},(dialog,index)->{
             activity.getPreferences(Context.MODE_PRIVATE).edit().putString("attachmentPickerComputer",api.fingerprint).putString("attachmentPickerChat",chat).apply();
             Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(index==0?"image/*":"*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
@@ -64,7 +61,7 @@ final class ComposeAttachments {
         if(request!=PICK)return false;if(result!=Activity.RESULT_OK||data==null)return true;
         String computer=activity.getPreferences(Context.MODE_PRIVATE).getString("attachmentPickerComputer",""),chat=activity.getPreferences(Context.MODE_PRIVATE).getString("attachmentPickerChat","");
         ArrayList<Uri> uris=new ArrayList<>();if(data.getClipData()!=null){for(int i=0;i<data.getClipData().getItemCount();i++)uris.add(data.getClipData().getItemAt(i).getUri());}else if(data.getData()!=null)uris.add(data.getData());
-        for(Uri uri:uris){if(count(computer,chat)>=MAX_FILES){Toast.makeText(activity,"每条消息最多 8 个附件",Toast.LENGTH_LONG).show();break;}
+        for(Uri uri:uris){
             try{activity.getContentResolver().takePersistableUriPermission(uri,data.getFlags()&Intent.FLAG_GRANT_READ_URI_PERMISSION);}catch(Exception ignored){}
             Item item=new Item();item.id=UUID.randomUUID().toString();item.computer=computer;item.chat=chat;item.name="文件";item.mime="application/octet-stream";item.state="正在读取文件…";item.working=true;items.add(item);refresh();
             worker.execute(()->prepare(item,uri));
@@ -74,10 +71,10 @@ final class ComposeAttachments {
     private void prepare(Item item,Uri uri){
         File file=new File(directory,item.id+".bin");
         try{
-            String name="文件",mime=activity.getContentResolver().getType(uri);long declared=-1;
-            try(Cursor cursor=activity.getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE},null,null,null)){if(cursor!=null&&cursor.moveToFirst()){int n=cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME),s=cursor.getColumnIndex(OpenableColumns.SIZE);if(n>=0&&!cursor.isNull(n))name=cursor.getString(n);if(s>=0&&!cursor.isNull(s))declared=cursor.getLong(s);}}
-            if(declared>MAX_BYTES)throw new IOException("单个文件最多 32 MB");long size=0;
-            try(InputStream input=activity.getContentResolver().openInputStream(uri);OutputStream output=new FileOutputStream(file)){if(input==null)throw new IOException("无法读取所选文件");byte[] block=new byte[65536];int n;while((n=input.read(block))!=-1){if(closed||item.removed||Thread.currentThread().isInterrupted())throw new InterruptedIOException();size+=n;if(size>MAX_BYTES)throw new IOException("单个文件最多 32 MB");output.write(block,0,n);}}
+            String name="文件",mime=activity.getContentResolver().getType(uri);
+            try(Cursor cursor=activity.getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){if(cursor!=null&&cursor.moveToFirst()){int n=cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);if(n>=0&&!cursor.isNull(n))name=cursor.getString(n);}}
+            long size=0;
+            try(InputStream input=activity.getContentResolver().openInputStream(uri);OutputStream output=new FileOutputStream(file)){if(input==null)throw new IOException("无法读取所选文件");byte[] block=new byte[65536];int n;while((n=input.read(block))!=-1){if(closed||item.removed||Thread.currentThread().isInterrupted())throw new InterruptedIOException();size+=n;output.write(block,0,n);}}
             final String selectedName=name,selectedMime=mime==null?"application/octet-stream":mime;final long selectedSize=size;Bitmap thumbnail=thumbnail(file,selectedMime);
             activity.runOnUiThread(()->{if(closed||activity.isDestroyed()||item.removed){file.delete();return;}item.file=file;item.size=selectedSize;item.name=selectedName;item.mime=selectedMime;item.thumbnail=thumbnail;item.working=false;save();upload(item);});
         }catch(Exception error){file.delete();ui(()->{item.working=false;item.state="读取失败";item.error=error.getMessage();refresh();});}
@@ -90,7 +87,8 @@ final class ComposeAttachments {
         if(api==null||!api.fingerprint.equals(item.computer)){item.state="等待连接原电脑";refresh();return;}
         item.working=true;item.error="";item.state="上传中 0%";refresh();RemoteApi channel=api.readChannel();channels.add(channel);
         worker.execute(()->{try{
-            JSONObject result=channel.upload(item.file,item.chat,item.name,item.mime,item.id,new java.util.function.LongConsumer(){long last;public void accept(long bytes){long now=System.currentTimeMillis();if(now-last<200)return;last=now;ui(()->{item.state="上传中 "+(item.size==0?100:Math.min(99,bytes*100/item.size))+"%";refresh();});}});
+            if(closed||item.removed)throw new InterruptedIOException();
+            JSONObject result=channel.upload(item.file,item.chat,item.name,item.mime,item.id,new java.util.function.LongConsumer(){long last;public void accept(long bytes){long now=System.currentTimeMillis();if(now-last<200)return;last=now;ui(()->{item.state="上传中 "+(item.size==0?100:Math.min(99,(long)(100.0*bytes/item.size)))+"%";refresh();});}});
             ui(()->{item.working=false;item.serverId=result.optString("id");item.name=result.optString("name",item.name);item.state="已上传";if(item.removed){item.file.delete();discardRemote(item);return;}save();refresh();});
         }catch(Exception error){ui(()->{item.working=false;if(item.removed){item.file.delete();return;}item.state="上传失败 · 点击重试";item.error=error.getMessage()==null?"连接中断":error.getMessage();save();refresh();});}
         finally{channel.cancel();channels.remove(channel);}});

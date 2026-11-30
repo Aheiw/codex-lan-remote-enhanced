@@ -133,6 +133,31 @@ test('uploads require session and chat authorization and resolve server-owned pa
   assert.equal((await f.request('DELETE',route+'&id='+uploaded.data.file.id,undefined,{authorization:'Bearer '+token})).data.removed,false);
 });
 
+test('large upload and streaming download have no former 32 MB ceiling or total request deadline',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'gateway-large-'));t.after(()=>rm(root,{recursive:true,force:true}));
+  const store=new UploadStore(root);await store.ready;const f=await fixture(t,{uploadStore:store});
+  assert.equal(f.gateway.server.requestTimeout,0);const listener=f.gateway.createListener();assert.equal(listener.requestTimeout,0);
+  const info=(await f.request('GET','/v1/info')).data;assert.equal(info.capabilities.maxUploadBytes,null);assert.equal(info.capabilities.maxAttachments,null);
+  const token=await f.pair(),headers={authorization:'Bearer '+token};
+  const payload=Buffer.alloc(33*1024*1024,77);
+  const result=await f.request('POST','/v1/upload?threadId=allowed-chat&name=large.bin',payload,{...headers,'content-type':'application/octet-stream','idempotency-key':'large-upload-operation-001'});
+  assert.equal(result.status,200);assert.equal(result.data.file.size,payload.length);
+  const [file]=await store.resolve([result.data.file.id],f.saved.at(-1)[0].tokenHash,'allowed-chat');
+  const ref=fileReference(file.path);f.bridge.snapshot=()=>[{id:'allowed-chat',turns:[{timeline:[{files:[ref]}]}]}];
+  const downloaded=await f.request('GET','/v1/file?threadId=allowed-chat&id='+ref.id,undefined,headers);
+  assert.equal(downloaded.status,200);assert.deepEqual(downloaded.data,payload);
+});
+
+test('authorized commands retain attachment lists beyond the old JSON and item limits',async t=>{
+  let receivedIds,receivedCommand;
+  const f=await fixture(t,{uploadStore:{resolve:async ids=>{receivedIds=ids;return ids.map(id=>({id,name:id+'.bin',path:id}));},commit:async()=>{}}});
+  const token=await f.pair();f.bridge.command=async(id,input)=>{receivedCommand=input;return{accepted:true};};
+  const ids=Array.from({length:1200},(_,i)=>i.toString(16).padStart(64,'0'));
+  const result=await f.request('POST','/v1/command',{threadId:'allowed-chat',op:'start',text:'',attachments:ids},{authorization:'Bearer '+token,'idempotency-key':'many-files-command-001'});
+  assert.equal(result.status,200);assert.deepEqual(receivedIds,ids);assert.equal(receivedCommand.attachments.length,1200);
+  assert.equal((await f.request('POST','/v1/pair',{code:'test-pairing-code',name:'x'.repeat(70000)})).status,413);
+});
+
 test('LAN direct admission is opt-in, subnet restricted, TLS encrypted and revocable',async t=>{
   const disabled=await fixture(t);
   assert.equal((await disabled.request('POST','/v1/lan-connect',{name:'phone'})).status,403);
