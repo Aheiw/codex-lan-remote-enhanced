@@ -30,7 +30,7 @@ export function validateConfig(value) {
   if (!threads.length && !value.allowSelectedChats) throw Error('请选择至少一个允许控制的聊天，或允许手机主动选择本机聊天');
   const et = value.easytier || {};
   const safe = { mode: value.mode, host, port, lanHost, name: String(value.name || 'Codex 电脑').slice(0, 60),
-    autoStart: value.autoStart === true,
+    autoStart: value.autoStart === true, lanNoPair: value.lanNoPair === true, overlayNoPair: value.overlayNoPair === true,
     codexBinary: String(value.codexBinary || ''), allowSelectedChats: value.allowSelectedChats === true,
     threads: threads.map(row => ({ id: row.id, name: String(row.name || '桌面聊天').slice(0, 80) })),
     easytier: { name: String(et.name || '').trim(), cidr: String(et.cidr || '').trim(), peers: Array.isArray(et.peers) ? et.peers : [],
@@ -92,7 +92,7 @@ export class ConfigStore {
   async save(input) {
     const prior = await this.load();
     // LAN/external edits cannot overwrite the separately owned bundled ET profile.
-    const next = validateConfig({ ...input, easytier: input.mode === 'bundled' ? input.easytier : prior?.easytier, lanHost: '' });
+    const next = validateConfig({ ...input, easytier: input.mode === 'bundled' ? input.easytier : prior?.easytier, lanHost: input.lanHost ?? prior?.lanHost ?? '' });
     next.profiles = { ...networkProfiles(prior), [next.mode]: { host: next.host, port: next.port } };
     const supplied = next.mode === 'bundled' ? input.networkSecret : undefined;
     if (supplied !== undefined && (typeof supplied !== 'string' || supplied.length > 512)) throw Error('组网密钥最多 512 字符');

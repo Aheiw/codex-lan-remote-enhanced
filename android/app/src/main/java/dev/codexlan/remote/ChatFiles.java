@@ -70,7 +70,7 @@ final class ChatFiles {
         String extension=lower.contains(".")?lower.substring(lower.lastIndexOf('.')+1):"";
         if(java.util.Arrays.asList("xlsx","pptx","odt","ods","odp","rtf","csv","tsv","zip").contains(extension)){worker.execute(()->{try{String html=OfficeContent.preview(local,extension);ui(()->office(local,html));}catch(Exception e){ui(()->document(local,"此文件暂时无法预览，可从左上角菜单选择其他应用打开。",false));}});return;}
         if(lower.endsWith(".docx")||lower.endsWith(".doc")){worker.execute(()->{try{String value=WordContent.preview(local);ui(()->office(local,value));}catch(Exception e){ui(()->document(local,"此 Word 文档暂时无法预览，可从左上角菜单选择其他应用打开。",false));}});return;}
-        if(lower.endsWith(".md")||lower.endsWith(".markdown")){worker.execute(()->{try{String value=MarkdownContent.html(DocumentContent.text(local));ui(()->office(local,value));}catch(Exception e){error(e);}});return;}
+        if(lower.endsWith(".md")||lower.endsWith(".markdown")){worker.execute(()->{try{String value=DocumentContent.text(local);ui(()->markdown(local,value));}catch(Exception e){error(e);}});return;}
         if("image".equals(kind)){worker.execute(()->{try{Bitmap bitmap=decode(local,2400);if(bitmap==null)throw new IOException("图片格式暂不支持");ui(()->imagePreview(local,name,bitmap));}catch(Exception e){error(e);}});}
         else if("text".equals(kind))worker.execute(()->{try{String value=DocumentContent.text(local);ui(()->{if(extension.equals("html")||extension.equals("htm"))document(local,android.text.Html.fromHtml(value,android.text.Html.FROM_HTML_MODE_COMPACT).toString(),false);else document(local,value,false);});}catch(Exception e){ui(()->document(local,"文件内容过大，可从左上角菜单保存或使用其他应用打开。",false));}});
         else if(name.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf"))pdf(local,name);
@@ -94,6 +94,11 @@ final class ChatFiles {
         UiPalette palette=UiPalette.of(activity);TextView content=label("",15);content.setLineSpacing(dp(4),1.12f);content.setTextIsSelectable(true);content.setPadding(dp(20),dp(56),dp(20),dp(24));
         content.setText(rich?DocumentStyle.render(value,palette.accent,palette.muted):value);
         ScrollView scroll=new ScrollView(activity);scroll.setFillViewport(true);scroll.addView(content,new ScrollView.LayoutParams(-1,-2));previewCard(local,scroll,previewWidth(),(int)(activity.getResources().getDisplayMetrics().heightPixels*.72f));
+    }
+    private void markdown(File local,String source){
+        RichMessageView web=new RichMessageView(activity,source,false);
+        web.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener(){public void onViewAttachedToWindow(View view){}public void onViewDetachedFromWindow(View view){web.dispose();}});
+        previewCard(local,web,previewWidth(),(int)(activity.getResources().getDisplayMetrics().heightPixels*.72f));
     }
     private void office(File local,String body){
         UiPalette p=UiPalette.of(activity);android.webkit.WebView web=new android.webkit.WebView(activity);

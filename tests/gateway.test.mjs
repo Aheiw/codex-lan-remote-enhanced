@@ -12,6 +12,9 @@ import { createGateway } from '../server/gateway.mjs';
 import { DesktopBridge } from '../server/desktop-bridge.mjs';
 import { gunzipSync } from 'node:zlib';
 import { fileReference } from '../server/chat-files.mjs';
+import { networkInterfaces } from 'node:os';
+import { privateV4 } from '../server/lan-access.mjs';
+import { UploadStore } from '../server/upload-store.mjs';
 
 
 
@@ -75,11 +78,13 @@ test('account quota is available only to paired clients',async t=>{
 async function fixture(t, options = {}) {
   const bridge = new FakeBridge(); const saved = [];
   const gateway = createGateway({ tls, bridge, deviceId: 'test-device', pairingCode: 'test-pairing-code', saveDevices: async value => saved.push(structuredClone(value)), ...options });
-  gateway.server.listen(0, '127.0.0.1'); await once(gateway.server, 'listening');
+  const testHost=options.testHost || '127.0.0.1';
+  gateway.server.listen(0, testHost); await once(gateway.server, 'listening');
   t.after(async () => { gateway.server.closeAllConnections(); await new Promise(resolve => gateway.server.close(resolve)); });
   const request = (method, path, value, headers = {}, trust = true) => new Promise((resolve, reject) => {
-    const payload = value === undefined ? null : Buffer.from(JSON.stringify(value));
-    const req = https.request({ hostname: '127.0.0.1', port: gateway.server.address().port, path, method,
+    const payload = value === undefined ? null : Buffer.isBuffer(value)?value:Buffer.from(JSON.stringify(value));
+    const req = https.request({ hostname: testHost, port: gateway.server.address().port, path, method,
+      checkServerIdentity:()=>undefined,
       ca: trust ? certificate.toString() : undefined,
       headers: { ...(payload ? { 'content-type': 'application/json', 'content-length': payload.length } : {}), ...headers } }, response => {
       const chunks = []; response.on('data', chunk => chunks.push(chunk)); response.on('end', () => {
@@ -105,6 +110,49 @@ test('negotiated compression and sparse snapshots retain order, repairs and sess
   const repair=await f.request('GET','/v1/state?delta=1&after=-1',undefined,headers);assert.equal(repair.data.sync,'full');assert.equal(repair.data.threads[0].turns.length,2);
   const plain=await f.request('GET','/v1/state',undefined,{...headers,'accept-encoding':'gzip;q=0'});assert.equal(plain.encoding,undefined);assert.equal(plain.data.threads[0].turns.length,2);
   await f.gateway.revokeDevice(f.gateway.listDevices()[0].id);assert.equal((await f.request('GET','/v1/state?delta=1&after=-1',undefined,headers)).status,401);
+});
+
+test('uploads require session and chat authorization and resolve server-owned paths before commands',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'gateway-uploads-'));t.after(()=>rm(root,{recursive:true,force:true}));
+  const uploadStore=new UploadStore(root);await uploadStore.ready;const f=await fixture(t,{uploadStore});
+  const route='/v1/upload?threadId=allowed-chat&name=arbitrary.custom-binary&mime=application%2Foctet-stream';
+  const payload=Buffer.from([0,255,19,200,127,8]);const raw={'content-type':'application/octet-stream','idempotency-key':'upload-request-unique-001'};
+  assert.equal((await f.request('POST',route,payload,raw)).status,401);
+  const token=await f.pair(),headers={...raw,authorization:'Bearer '+token};
+  assert.equal((await f.request('POST',route.replace('allowed-chat','private-chat'),payload,headers)).status,403);
+  assert.equal((await f.request('POST',route,payload,{...headers,origin:'https://example.com'})).status,403);
+  const uploaded=await f.request('POST',route,payload,headers);assert.equal(uploaded.status,200);assert.equal(uploaded.data.file.size,payload.length);assert.equal(uploaded.data.file.path,undefined);
+  assert.deepEqual((await f.request('POST',route,payload,headers)).data,uploaded.data);
+  const other=await f.pair();const command={threadId:'allowed-chat',op:'start',text:'',attachments:[uploaded.data.file.id]};
+  assert.equal((await f.request('POST','/v1/command',command,{authorization:'Bearer '+other,'idempotency-key':'other-device-command-001'})).status,403);
+  let received;f.bridge.command=async(id,input)=>{received=input;return{accepted:true};};
+  assert.equal((await f.request('POST','/v1/command',command,{authorization:'Bearer '+token,'idempotency-key':'file-only-command-001'})).status,200);
+  assert.equal(received.attachments[0].name,'arbitrary.custom-binary');assert.deepEqual(await readFile(received.attachments[0].path),payload);
+  const ref=fileReference(received.attachments[0].path);f.bridge.snapshot=()=>[{id:'allowed-chat',turns:[{timeline:[{files:[ref]}]}]}];
+  const downloaded=await f.request('GET','/v1/file?threadId=allowed-chat&id='+ref.id,undefined,{authorization:'Bearer '+token});assert.equal(downloaded.status,200);assert.deepEqual(downloaded.data,payload);
+  assert.equal((await f.request('DELETE',route+'&id='+uploaded.data.file.id,undefined,{authorization:'Bearer '+token})).data.removed,false);
+});
+
+test('LAN direct admission is opt-in, subnet restricted, TLS encrypted and revocable',async t=>{
+  const disabled=await fixture(t);
+  assert.equal((await disabled.request('POST','/v1/lan-connect',{name:'phone'})).status,403);
+  const host=Object.values(networkInterfaces()).flat().find(row=>privateV4(row.address))?.address;
+  if(!host){t.skip('No private LAN interface');return;}
+  const f=await fixture(t,{testHost:host,lanHost:host,lanNoPair:true,pairingTtlMs:0});
+  assert.equal((await f.request('GET','/v1/info')).data.lanNoPair,true);
+  assert.equal((await f.request('POST','/v1/lan-connect',{name:'phone'},{origin:'https://example.com'})).status,403);
+  const direct=await f.request('POST','/v1/lan-connect',{name:'phone'});
+  assert.equal(direct.status,200);assert.equal(direct.data.token.length,64);
+  const headers={authorization:'Bearer '+direct.data.token};
+  assert.equal((await f.request('GET','/v1/state',undefined,headers)).status,200);
+  assert.equal(JSON.stringify(f.saved).includes(direct.data.token),false);
+  await f.gateway.revokeDevice(f.gateway.listDevices()[0].id);
+  assert.equal((await f.request('GET','/v1/state',undefined,headers)).status,401);
+  const overlay=await fixture(t,{testHost:host,lanHost:'192.168.199.1',lanNoPair:true});
+  assert.equal((await overlay.request('POST','/v1/lan-connect',{name:'phone'})).status,403);
+  const optedIn=await fixture(t,{testHost:host,lanHost:'192.168.199.1',directHosts:[host],lanNoPair:true});
+  assert.equal((await optedIn.request('GET','/v1/info')).data.lanNoPair,true);
+  assert.equal((await optedIn.request('POST','/v1/lan-connect',{name:'overlay-phone'})).status,200);
 });
 
 test('TLS and pairing protect private chat state; persisted credentials contain hashes only', async t => {

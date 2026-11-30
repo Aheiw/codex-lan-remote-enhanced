@@ -1,0 +1,30 @@
+name: Verify enhanced source
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  node-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Test source and validate PowerShell
+        shell: pwsh
+        run: |
+          $env:CODEX_LAN_TEST_KEYTOOL = Join-Path $env:JAVA_HOME 'bin/keytool.exe'
+          npm test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $failures = @()
+          Get-ChildItem scripts -Filter '*.ps1' | ForEach-Object {
+            $tokens = $null
+            $errors = $null
+            [Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+            $failures += $errors
+          }
+          if ($failures.Count) { throw 'PowerShell source parsing failed' }

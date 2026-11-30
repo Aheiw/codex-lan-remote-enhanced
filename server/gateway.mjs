@@ -3,6 +3,7 @@ import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { mobileStateWindow,prioritizeThreads } from './state-sync.mjs';
 import { findChatFile, readChatFile } from './chat-files.mjs';
+import { lanPeer } from './lan-access.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 function fail(status, message) { return Object.assign(new Error(message), { status }); }
@@ -32,7 +33,8 @@ function reply(response, status, value) {
 }
 
 // No generic RPC proxy. Only explicitly configured chats and supported operations.
-export function createGateway({ tls, bridge, desktopVersion = '', deviceName = 'Codex 电脑', deviceId, connectionAddresses = {}, devices = [], saveDevices = async () => {}, pairingCode = randomBytes(16).toString('hex'), pairingTtlMs = 600000, now = Date.now }) {
+export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', deviceName = 'Codex 电脑', deviceId, connectionAddresses = {}, lanNoPair = false, lanHost = '', directHosts = [], devices = [], saveDevices = async () => {}, pairingCode = randomBytes(16).toString('hex'), pairingTtlMs = 600000, now = Date.now }) {
+  const allowsDirect = request => lanNoPair && [lanHost,...directHosts].some(host => lanPeer(request.socket.remoteAddress,request.socket.localAddress,host));
   const sessions = new Map(devices.map(device => [device.tokenHash, device]));
   const syncWindows = new Map();
   const selections=new Map();
@@ -67,10 +69,13 @@ export function createGateway({ tls, bridge, desktopVersion = '', deviceName = '
       if (request.headers.origin || request.headers['sec-fetch-site']) throw fail(403, '仅允许已配对客户端');
       const url = new URL(request.url, 'https://localhost');
       if (request.method === 'GET' && url.pathname === '/v1/info') {
-        reply(response, 200, { protocol: 1, desktopVersion, deviceName, deviceId, pairingOpen: now() < pairingUntil }); return;
+        reply(response, 200, { protocol: 1, desktopVersion, deviceName, deviceId, pairingOpen: now() < pairingUntil,
+          lanNoPair: allowsDirect(request), capabilities:{uploads:!!uploadStore,maxUploadBytes:32*1024*1024,maxAttachments:8} }); return;
       }
-      if (request.method === 'POST' && url.pathname === '/v1/pair') {
-        if (now() >= pairingUntil) throw fail(403, '配对码已过期，请重启连接服务生成新码');
+      if (request.method === 'POST' && ['/v1/pair','/v1/lan-connect'].includes(url.pathname)) {
+        const direct = url.pathname === '/v1/lan-connect';
+        if (direct && !allowsDirect(request)) throw fail(403, '电脑未开放此网络的免扫码连接');
+        if (!direct && now() >= pairingUntil) throw fail(403, '配对码已过期，请重启连接服务生成新码');
         const ip = request.socket.remoteAddress;
         let rate = attempts.get(ip);
         if (!rate || now() - rate.start > 60000) {
@@ -80,7 +85,7 @@ export function createGateway({ tls, bridge, desktopVersion = '', deviceName = '
         }
         if (++rate.count > 5) throw fail(429, '配对尝试过多，请一分钟后重试');
         const input = await body(request);
-        if (typeof input.code !== 'string' || !timingSafeEqual(Buffer.from(hash(input.code)), Buffer.from(hash(pairingCode)))) throw fail(403, '配对码不正确');
+        if (!direct && (typeof input.code !== 'string' || !timingSafeEqual(Buffer.from(hash(input.code)), Buffer.from(hash(pairingCode))))) throw fail(403, '配对码不正确');
         const token = randomBytes(32).toString('hex');
         const device = { tokenHash: hash(token), name: String(input.name || 'Android').slice(0, 60), createdAt: now() };
         // Persist hashes only. Never log tokens or put them in URLs.
@@ -94,6 +99,16 @@ export function createGateway({ tls, bridge, desktopVersion = '', deviceName = '
       const sessionHash = token && hash(token);
       if (!sessionHash || !sessions.has(sessionHash)) throw fail(401, '请先配对');
       sessions.get(sessionHash).lastSeen = now();
+      if (url.pathname === '/v1/upload' && ['POST','DELETE'].includes(request.method)) {
+        if(!uploadStore)throw fail(503,'电脑端尚未启用附件上传');
+        const threadId=url.searchParams.get('threadId'),thread=bridge.snapshot().find(row=>row.id===threadId);
+        if(!thread||thread.writable===false)throw fail(403,'此聊天未授权上传附件');
+        if(request.method==='DELETE'){reply(response,200,await uploadStore.discard(url.searchParams.get('id'),sessionHash,threadId));return;}
+        if(!request.headers['content-type']?.startsWith('application/octet-stream'))throw fail(415,'文件上传需要二进制请求');
+        if(Number(request.headers['content-length']||0)>32*1024*1024)throw fail(413,'单个文件最多 32 MB');
+        const file=await uploadStore.receive(request,{session:sessionHash,threadId,name:url.searchParams.get('name'),mime:url.searchParams.get('mime'),key:request.headers['idempotency-key'],authorized:()=>sessions.has(sessionHash)});
+        reply(response,200,{file});return;
+      }
       if (request.method === 'GET' && url.pathname === '/v1/file') {
         const thread=bridge.snapshot().find(thread=>thread.id===url.searchParams.get('threadId'));
         if(!thread)throw fail(403,'聊天不在授权范围内');
@@ -163,7 +178,8 @@ export function createGateway({ tls, bridge, desktopVersion = '', deviceName = '
       if (request.method === 'POST' && url.pathname === '/v1/command') {
         const input = await body(request);
         if (typeof input.threadId !== 'string' || !['start', 'steer', 'queue', 'queue-remove', 'interrupt', 'approve', 'model', 'answer'].includes(input.op)) throw fail(400, '不支持的操作');
-        if (['start', 'steer','queue'].includes(input.op) && (typeof input.text !== 'string' || !input.text.trim() || input.text.length > 16000)) throw fail(400, '消息应为 1–16000 字符');
+        if (['start', 'steer','queue'].includes(input.op) && (typeof input.text !== 'string' || input.text.length > 16000 || !input.text.trim() && !input.attachments?.length)) throw fail(400, '请输入消息或选择附件，文字最多 16000 字符');
+        if(input.attachments!==undefined&&(!['start','steer','queue'].includes(input.op)||!Array.isArray(input.attachments)||input.attachments.length>8||input.attachments.some(id=>typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id))))throw fail(400,'附件列表无效，每条消息最多 8 个附件');
         if (!bridge.snapshot().some(thread => thread.id === input.threadId)) throw fail(403, '聊天不在授权范围内');
         const id = request.headers['idempotency-key'];
         if (typeof id !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(id)) throw fail(400, '缺少有效操作编号');
@@ -179,7 +195,9 @@ export function createGateway({ tls, bridge, desktopVersion = '', deviceName = '
             const action = { at: new Date().toISOString(), deviceName: sessions.get(sessionHash)?.name,
               threadId: input.threadId, op: input.op, requestId: input.requestId, decision: input.decision };
             try {
-              const result = await bridge.command(input.threadId, input);
+              let command=input;
+              if(input.attachments?.length){if(!uploadStore)throw fail(503,'电脑端尚未启用附件上传');const files=await uploadStore.resolve(input.attachments,sessionHash,input.threadId);await uploadStore.commit(files);command={...input,attachments:files};}
+              const result = await bridge.command(input.threadId, command);
               server.emit('controlAction', { ...action, ok: true }); return result;
             } catch (error) { server.emit('controlAction', { ...action, ok: false }); throw error; }
           }) };
@@ -194,7 +212,7 @@ export function createGateway({ tls, bridge, desktopVersion = '', deviceName = '
       throw fail(404, '接口不存在');
     } catch (error) { reply(response, error.status || 500, { error: error.status ? error.message : '服务请求失败' }); }
   });
-  server.requestTimeout = 30000; server.headersTimeout = 10000; server.maxConnections = 40;
+  server.requestTimeout = 180000; server.headersTimeout = 10000; server.maxConnections = 40;
   server.on('close', () => { clearTimeout(publishTimer); bridge.off('changed', changed); for (const wake of [...waiters]) wake(); });
   return {
     createListener() { return https.createServer({ ...tls, minVersion: 'TLSv1.2', maxHeaderSize: 8192 }, server.listeners('request')[0]); },

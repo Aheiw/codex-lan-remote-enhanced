@@ -9,6 +9,8 @@ import { ChatCreator } from '../server/chat-creator.mjs';
 import { createGateway } from '../server/gateway.mjs';
 import { atomicJson, readJson, addresses } from './config.mjs';
 import { desktopVersion } from './version.mjs';
+import { startLanDiscovery } from '../server/lan-access.mjs';
+import { UploadStore } from '../server/upload-store.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 async function createCertificate(input) {
   return new Promise((resolve, reject) => {
@@ -47,15 +49,23 @@ export class GatewayRuntime {
     const historyReader = config.codexBinary ? new HistoryReader(config.codexBinary) : undefined;
     const bridge = new DesktopBridge(config.threads, { historyReader,backgroundHistoryReader:config.codexBinary?new HistoryReader(config.codexBinary):undefined, allowSelectedChats: config.allowSelectedChats,chatCreator:config.codexBinary?new ChatCreator(config.codexBinary):undefined });
     const connectionAddresses={ primary:`https://${config.host}:${config.port}`, ...(config.lanHost ? {lan:`https://${config.lanHost}:${config.port}`} : {}) };
-    const gateway = createGateway({ tls: this.tls, bridge, desktopVersion, deviceId: this.identity.deviceId, deviceName: config.name, connectionAddresses, devices, saveDevices: value => atomicJson(devicesPath, value) });
+    const lanHost = config.lanHost || (config.mode === 'existing' ? config.host : '');
+    const directHosts=[lanHost,...(config.overlayNoPair?[config.host]:[])].filter(Boolean);
+    const uploadStore=new UploadStore(join(this.root,'uploads'));await uploadStore.ready;
+    const gateway = createGateway({ tls: this.tls, bridge, uploadStore, desktopVersion, deviceId: this.identity.deviceId, deviceName: config.name, connectionAddresses, lanNoPair: config.lanNoPair, lanHost, directHosts, devices, saveDevices: value => atomicJson(devicesPath, value) });
     const servers=[gateway.server];
     gateway.server.on('controlAction', event => { void appendFile(join(this.root, 'actions.local.jsonl'), JSON.stringify(event) + '\n', { mode: 0o600 }).catch(() => {}); });
     try {
       await new Promise((resolve, reject) => { gateway.server.once('error', reject); gateway.server.listen(config.port, config.host, resolve); });
       if(config.lanHost && config.lanHost!==config.host){const lan=gateway.createListener();servers.push(lan);await new Promise((resolve,reject)=>{lan.once('error',reject);lan.listen(config.port,config.lanHost,resolve);});}
     } catch { bridge.close(); for(const server of servers){server.closeAllConnections();server.close();} throw Error('无法监听远控地址，请检查端口占用和网卡状态'); }
+    let discovery = null, discoveryError = '';
+    if (config.lanNoPair && lanHost) {
+      try { discovery = await startLanDiscovery({ host:lanHost, hosts:directHosts, port:config.port, fingerprint:this.identity.fingerprint, deviceId:this.identity.deviceId, deviceName:config.name }); }
+      catch { discoveryError = '局域网发现端口不可用，可手动输入电脑地址直连'; }
+    }
     void bridge.connect();
-    return { config, gateway, bridge, servers };
+    return { config, gateway, bridge, servers, discovery, discoveryError };
   }
   async start(config) {
     if (!this.identity) await this.prepareIdentity();
@@ -75,6 +85,7 @@ export class GatewayRuntime {
     return { running: !!active, mode: active?.config.mode || null, address: active ? `https://${active.config.host}:${active.config.port}` : null,
       lanAddress: active?.config.lanHost ? `https://${active.config.lanHost}:${active.config.port}` : null,
       fingerprint: this.identity?.fingerprint, deviceId: this.identity?.deviceId,
+      lanNoPair: active?.config.lanNoPair === true, overlayNoPair: active?.config.overlayNoPair === true, discovery: !!active?.discovery, discoveryError: active?.discoveryError || '',
       chats: active?.bridge.snapshot().map(row => ({ id: row.id, name: row.name, ready: row.ready, writable: row.writable })) || [],
       devices: active?.gateway.listDevices() || [] };
   }
@@ -85,7 +96,7 @@ export class GatewayRuntime {
   }
   async stop() {
     const active = this.active; if (!active) return;
-    this.active = null; active.bridge.close();
+    this.active = null; active.bridge.close(); if(active.discovery) active.discovery.close();
     await Promise.all(active.servers.map(server=>{server.closeAllConnections();return new Promise(resolve=>server.close(resolve));}));
   }
 }

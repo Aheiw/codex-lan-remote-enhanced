@@ -32,6 +32,11 @@ public class MobileStateTest {
         assertEquals(1,sent.project(before).getJSONArray("confirmedMessages").length());assertEquals(2,ChatRows.build(sent.project(before)).size());
         assertEquals(0,sent.project(echoThread("old","new")).getJSONArray("confirmedMessages").length());assertEquals(2,ChatRows.build(sent.project(echoThread("old","new"))).size());
     }
+    @Test public void fileWrappedUserMessagesReconcileAcknowledgedSends()throws Exception{
+        SentMessages sent=new SentMessages();sent.accepted("chat","upload-op","看附件",SentMessages.users(echoThread("old")).keySet());
+        JSONObject thread=echoThread("old","new");thread.getJSONArray("turns").getJSONObject(0).getJSONArray("timeline").getJSONObject(1).put("text","# Files mentioned by the user:\n\n## data.bin: /uploaded/data.bin\n\n## My request:\n看附件");
+        assertEquals(0,sent.project(thread).getJSONArray("confirmedMessages").length());
+    }
     @Test public void repeatedIdenticalSendsAreReconciledByDistinctStableClientIdentities()throws Exception{
         SentMessages sent=new SentMessages();java.util.Set<String> baseline=SentMessages.users(echoThread("old")).keySet();sent.accepted("chat","one","same",baseline);sent.accepted("chat","two","same",baseline);
         assertEquals(1,sent.project(echoThread("old","first")).getJSONArray("confirmedMessages").length());

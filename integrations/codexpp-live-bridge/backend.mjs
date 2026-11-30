@@ -1,0 +1,85 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+
+// This endpoint stays on loopback. Phone authentication remains in CodexLAN's
+// existing HTTPS gateway; neither this token nor arbitrary RPC is sent to it.
+export const allowedMethods = new Set([
+  'thread/read', 'thread/resume', 'thread/turns/list', 'thread/settings/update',
+  'turn/start', 'turn/steer', 'turn/interrupt',
+  'thread/queue/list', 'thread/queue/add', 'thread/queue/delete',
+]);
+
+export default async function createBridge({root:overrideRoot}={}) {
+  const root = overrideRoot || path.join(process.env.LOCALAPPDATA, 'CodexLAN');
+  const descriptor = path.join(root, 'secrets', 'live-bridge.local.json');
+  const token = randomBytes(32).toString('hex');
+  const authorization = Buffer.from('Bearer ' + token);
+  const watched = new Set(), watchers = new Map(), pending = new Map();
+  let events = [], sequence = 0, commandId = 0, heartbeat = 0, reason='等待桌面接口';
+  const config = () => JSON.parse(fs.readFileSync(path.join(root, 'config.local.json'), 'utf8').replace(/^\uFEFF/, ''));
+  function authorizeThread(id) {
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw Error('聊天标识无效');
+    const saved = config();
+    if (!saved.allowSelectedChats && !saved.threads?.some(row => row.id === id)) throw Error('聊天未经手机访问授权');
+  }
+  const server = http.createServer(async (request, response) => {
+    const reply = (status, value) => { response.writeHead(status, {'content-type':'application/json; charset=utf-8','cache-control':'no-store'}); response.end(JSON.stringify(value)); };
+    try {
+      const supplied = Buffer.from(request.headers.authorization || '');
+      if (request.headers.origin || supplied.length !== authorization.length || !timingSafeEqual(supplied, authorization)) return reply(403, {error:'本机桥接未授权'});
+      const url = new URL(request.url, 'http://127.0.0.1');
+      if (request.method === 'GET' && url.pathname === '/health') return reply(200, {ready:Date.now()-heartbeat<5000,transport:'codexpp-native',reason});
+      if (request.method === 'GET' && url.pathname === '/events') {
+        const after = Number(url.searchParams.get('after') || 0);
+        return reply(200, {events:events.filter(event => event.sequence>after),cursor:sequence,gap:events.length>0 && after>0 && after<events[0].sequence-1});
+      }
+      let bytes = 0, chunks = [];
+      for await (const chunk of request) { bytes += chunk.length; if (bytes>8*1024*1024) return reply(413,{error:'请求过大'}); chunks.push(chunk); }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (request.method === 'POST' && url.pathname === '/watch') {
+        authorizeThread(body.threadId);
+        const owner=String(body.clientId||'legacy').slice(0,128);
+        const owners=watchers.get(body.threadId)||new Set();
+        if (body.following === false) {owners.delete(owner);if(!owners.size){watched.delete(body.threadId);watchers.delete(body.threadId);}}
+        else { if (!watched.has(body.threadId) && watched.size>=24) throw Error('跟随聊天过多');owners.add(owner);watchers.set(body.threadId,owners);watched.add(body.threadId); }
+        return reply(200,{accepted:true});
+      }
+      if (request.method !== 'POST' || url.pathname !== '/rpc' || !allowedMethods.has(body.method)) return reply(400,{error:'不支持的桥接操作'});
+      authorizeThread(body.params?.threadId);
+      if (!watched.has(body.params.threadId)) throw Error('请先跟随已授权聊天');
+      if (Date.now()-heartbeat>=5000) throw Error('Codex 实时接口尚未就绪');
+      const id = ++commandId;
+      const result = await new Promise((resolve,reject) => {
+        const timer = setTimeout(() => { pending.delete(id); reject(Error('桌面操作超时；请确认结果后再重试')); },30000);
+        pending.set(id,{id,method:body.method,params:body.params,resolve,reject,timer,delivered:false});
+      });
+      reply(200,{result});
+    } catch (error) { if (!response.headersSent) reply(409,{error:error.message}); }
+  });
+  await new Promise((resolve,reject) => {server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
+  fs.mkdirSync(path.dirname(descriptor),{recursive:true});
+  fs.writeFileSync(descriptor,JSON.stringify({origin:`http://127.0.0.1:${server.address().port}`,token,pid:process.pid}),{mode:0o600});
+  process.on('exit',() => {try{if(JSON.parse(fs.readFileSync(descriptor)).pid===process.pid)fs.unlinkSync(descriptor);}catch{}});
+  return {
+    exchange(input={}) {
+      if(input.ready) heartbeat=Date.now(); else heartbeat=0;
+      reason=input.ready?'':String(input.reason||'等待桌面接口').slice(0,300);
+      for(const result of input.results||[]) {
+        const entry=pending.get(result.id);if(!entry)continue;
+        pending.delete(result.id);clearTimeout(entry.timer);
+        if(result.error)entry.reject(Error(String(result.error)));else entry.resolve(result.result);
+      }
+      for(const event of input.events||[]) {
+        const id=event.params?.threadId;
+        if(watched.has(id))events.push({sequence:++sequence,method:event.method,params:event.params});
+      }
+      if(events.length>2048)events=events.slice(-2048);
+      const commands=[];
+      for(const entry of pending.values())if(!entry.delivered){entry.delivered=true;commands.push({id:entry.id,method:entry.method,params:entry.params});}
+      return {commands,watched:[...watched]};
+    },
+    async dispose(){for(const entry of pending.values()){clearTimeout(entry.timer);entry.reject(Error('实时桥已停止'));}pending.clear();await new Promise(resolve=>server.close(resolve));try{if(JSON.parse(fs.readFileSync(descriptor)).pid===process.pid)fs.unlinkSync(descriptor);}catch{}},
+  };
+}

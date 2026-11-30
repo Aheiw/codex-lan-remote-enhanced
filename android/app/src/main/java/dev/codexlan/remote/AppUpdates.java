@@ -32,7 +32,8 @@ final class AppUpdates {
     private String installed(){try{return activity.getPackageManager().getPackageInfo(activity.getPackageName(),0).versionName;}catch(Exception e){return "";}}
     private void ui(Runnable action){activity.runOnUiThread(()->{if(!closed&&!activity.isDestroyed())action.run();});}
     private void toast(String value){Toast.makeText(activity,value,Toast.LENGTH_LONG).show();}
-    void launch(){if(prompt!=null&&prompt.isShowing())return;prompted.clear();handler.removeCallbacks(startup);handler.postDelayed(startup,2200);}
+    private boolean customBuild(){return activity.getPackageName().endsWith(".render");}
+    void launch(){if(customBuild())return;if(prompt!=null&&prompt.isShowing())return;prompted.clear();handler.removeCallbacks(startup);handler.postDelayed(startup,2200);}
     void resume(){if(!started){started=true;return;}if(skipResume){skipResume=false;return;}launch();}
     void external(){skipResume=true;}
     void navigationFailed(){skipResume=false;}
@@ -67,6 +68,7 @@ final class AppUpdates {
         dialog.setContentView(page);dialog.setOnDismissListener(d->{if(settings==dialog){settings=null;status=null;versions=null;checkButton=null;progress=null;installPermissionState=null;}});dialog.show();if(dialog.getWindow()!=null){dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);dialog.getWindow().setLayout(-1,-1);}check(true);
     }
     void check(boolean manual){
+        if(customBuild()){if(manual){String note="当前为局域网与渲染增强版，请使用增强版 APK 更新。原作者发布版使用独立包名。";if(status!=null)status.setText(note);else toast(note);}return;}
         manualWanted|=manual;checkingUi(true);if(checking){if(manual&&status!=null)status.setText("正在检查…");return;}checking=true;if(status!=null)status.setText("正在检查 GitHub Release…");
         String current=installed();RemoteApi api=connection.get();
         worker.execute(()->{
@@ -79,6 +81,7 @@ final class AppUpdates {
     }
     void focus(){if(permissionPending&&offerInstallPermission())return;maybePrompt(false);}
     private boolean maybePrompt(boolean manual){
+        if(customBuild())return false;
         if(closed||permissionPageOpen||permissionPrompt!=null&&permissionPrompt.isShowing()||!manual&&!preferences.getBoolean("installPermissionAsked",false)&&!installAllowed()||available==null||!available.has("tag")||activity.isFinishing()||!manual&&!activity.hasWindowFocus()||prompt!=null&&prompt.isShowing())return false;
         String tag=available.optString("tag");
         boolean phone=available.has("android")&&UpdatePolicy.notify(tag,installed(),preferences.getString("ignoredAndroid",""),manual);

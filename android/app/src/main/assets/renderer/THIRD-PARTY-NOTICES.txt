@@ -1,0 +1,16 @@
+This renderer bundles these open-source libraries for offline use:
+
+KaTeX 0.16.11, Copyright Khan Academy and other contributors, MIT License.
+https://github.com/KaTeX/KaTeX
+See LICENSE-KATEX.txt (including the bundled KaTeX fonts).
+
+Marked, Copyright Christopher Jeffrey and contributors, MIT License.
+https://github.com/markedjs/marked
+See LICENSE-MARKED.txt.
+
+Highlight.js 11.11.1 and language definitions, Copyright Ivan Sagalaev,
+Josh Goebel and contributors, BSD 3-Clause License.
+https://github.com/highlightjs/highlight.js
+See LICENSE-HIGHLIGHT.txt.
+
+All scripts, styles and fonts are packaged locally. No CDN is used.

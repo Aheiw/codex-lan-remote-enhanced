@@ -1,56 +1,68 @@
-param(
-    [string]$SdkPath,
-    [string]$JavaPath,
-    [string]$GradlePath
+﻿param(
+    [string]$SdkPath = $env:ANDROID_HOME,
+    [string]$JavaPath = $env:JAVA_HOME,
+    [string]$GradlePath,
+    [string]$GradleUserHome = $env:GRADLE_USER_HOME,
+    [string]$BuildRoot,
+    [string]$SigningKey,
+    [string]$MavenRepository,
+    [switch]$Offline
 )
 $ErrorActionPreference = 'Stop'
 $taskRoot = Split-Path -Parent $PSScriptRoot
+if (-not $SdkPath) { $SdkPath = $env:ANDROID_SDK_ROOT }
+if (-not $GradlePath) { $GradlePath = (Get-Command gradle.bat -ErrorAction Stop).Source }
+if (-not $JavaPath -or -not (Test-Path -LiteralPath (Join-Path $JavaPath 'bin\java.exe'))) { throw '请用 -JavaPath 指定已有 JDK 17 或更新版本' }
+if (-not $SdkPath -or -not (Test-Path -LiteralPath (Join-Path $SdkPath 'platforms\android-36\android.jar'))) { throw '请用 -SdkPath 指定已有 Android SDK（需要 platform 36）' }
+if (-not (Test-Path -LiteralPath (Join-Path $SdkPath 'build-tools\36.0.0\aapt2.exe'))) { throw '需要已有 Android build-tools 36.0.0' }
+if (-not (Test-Path -LiteralPath $GradlePath)) { throw '请用 -GradlePath 指定已有 Gradle 9.5 的 bin\gradle.bat' }
 & (Join-Path $PSScriptRoot 'prepare-easytier.ps1')
-if (-not $SdkPath) { $SdkPath = Join-Path $taskRoot '.local\toolchain\android-sdk' }
-if (-not $JavaPath) {
-    $taskJdks = @(Get-ChildItem -LiteralPath (Join-Path $taskRoot '.local\toolchain\jdk17') -Directory)
-    if ($taskJdks.Count -ne 1) { throw '请用 -JavaPath 指定 JDK 17 目录' }
-    $JavaPath = $taskJdks[0].FullName
+if (-not $BuildRoot) { $BuildRoot = Join-Path $taskRoot '.local\android-build' }
+if (-not $GradleUserHome) { $GradleUserHome = Join-Path $taskRoot '.local\gradle-home' }
+if (-not $SigningKey) { $SigningKey = Join-Path $taskRoot '.local\secrets\android-debug.keystore' }
+$BuildRoot = [IO.Path]::GetFullPath($BuildRoot)
+New-Item -ItemType Directory -Force -Path $BuildRoot,(Join-Path $BuildRoot 'tmp'),(Join-Path $BuildRoot 'android-user'),(Split-Path -Parent $SigningKey) | Out-Null
+if (-not (Test-Path -LiteralPath $SigningKey)) {
+    & (Join-Path $JavaPath 'bin\keytool.exe') -genkeypair -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Codex LAN Enhanced Local Build' -keystore $SigningKey -storepass android -keypass android -noprompt
+    if ($LASTEXITCODE -ne 0) { throw '无法创建本地构建签名' }
 }
-if (-not $GradlePath) { $GradlePath = Join-Path $taskRoot '.local\toolchain\gradle-8.9\bin\gradle.bat' }
-$taskSigningDirectory = Join-Path $taskRoot '.local\secrets'
-New-Item -ItemType Directory -Force -Path $taskSigningDirectory | Out-Null
-$taskSigningKey = Join-Path $taskSigningDirectory 'android-debug.keystore'
-if (-not (Test-Path -LiteralPath $taskSigningKey)) {
-    & (Join-Path $JavaPath 'bin\keytool.exe') -genkeypair -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Codex LAN Debug' -keystore $taskSigningKey -storepass android -keypass android
-    if ($LASTEXITCODE -ne 0) { throw '无法创建本地调试签名' }
-}
-if (-not (Test-Path -LiteralPath (Join-Path $SdkPath 'platforms\android-35\android.jar'))) { throw '缺少 Android SDK platform 35' }
 $env:JAVA_HOME = $JavaPath
-# Some host PATH entries contain literal quotes; AGP forwards PATH into a JVM property.
-# Normalize only this build process so a quoted entry cannot split the test worker command.
-$env:PATH = $env:PATH.Replace('"', '')
 $env:ANDROID_HOME = $SdkPath
-$env:GRADLE_USER_HOME = Join-Path $taskRoot '.local\toolchain\gradle-home'
-$taskAndroidBuild = Join-Path $taskRoot '.local\android-build\app'
-$env:ANDROID_USER_HOME = Join-Path $taskRoot '.local\toolchain\android-user'
-New-Item -ItemType Directory -Force -Path $env:ANDROID_USER_HOME | Out-Null
-$taskTemporary = Join-Path $taskRoot '.local\toolchain\tmp'
-New-Item -ItemType Directory -Force -Path $taskTemporary | Out-Null
-$env:TEMP = $taskTemporary
-$env:TMP = $taskTemporary
-$taskProperties = 'sdk.dir=' + $SdkPath.Replace('\', '/')
-$taskProperties = -join ($taskProperties.ToCharArray() | ForEach-Object { if ([int]$_ -gt 127) { '\u{0:x4}' -f [int]$_ } else { [string]$_ } })
-Set-Content -LiteralPath (Join-Path $taskRoot 'android\local.properties') -Value $taskProperties -Encoding ascii
-$taskResolvedBuild = [System.IO.Path]::GetFullPath($taskAndroidBuild)
-if (-not $taskResolvedBuild.StartsWith([System.IO.Path]::GetFullPath($taskRoot) + '\', [StringComparison]::OrdinalIgnoreCase)) { throw '构建清理目标不在项目内' }
-& $GradlePath -p (Join-Path $taskRoot 'android') "-PcodexBuildDir=$taskAndroidBuild" --no-daemon --console=plain clean compileDebugUnitTestJavaWithJavac assembleDebug
-if ($LASTEXITCODE -ne 0) { throw 'Android 构建失败' }
-# Run the compiled JVM tests directly: Gradle 8.9's worker argfile cannot resolve
-# this Windows workspace's non-ASCII classpaths. This still runs real JUnit tests.
-$taskJsonJar = Get-ChildItem (Join-Path $env:GRADLE_USER_HOME 'caches\modules-2\files-2.1\com.vaadin.external.google\android-json\0.0.20131108.vaadin1') -Recurse -Filter '*.jar' | Select-Object -First 1
-$taskJunitJar = Get-ChildItem (Join-Path $env:GRADLE_USER_HOME 'caches\modules-2\files-2.1\junit\junit\4.13.2') -Recurse -Filter '*.jar' | Select-Object -First 1
-$taskHamcrestJar = Get-ChildItem (Join-Path $env:GRADLE_USER_HOME 'caches\modules-2\files-2.1\org.hamcrest\hamcrest-core\1.3') -Recurse -Filter '*.jar' | Select-Object -First 1
-$taskQrJar = Get-ChildItem (Join-Path $env:GRADLE_USER_HOME 'caches\modules-2\files-2.1\com.google.zxing\core\3.5.4') -Recurse -Filter '*.jar' | Select-Object -First 1
-$taskClasspath = @((Join-Path $taskAndroidBuild 'intermediates\javac\debug\compileDebugJavaWithJavac\classes'), (Join-Path $taskAndroidBuild 'intermediates\javac\debugUnitTest\compileDebugUnitTestJavaWithJavac\classes'), $taskJsonJar.FullName, $taskJunitJar.FullName, $taskHamcrestJar.FullName, $taskQrJar.FullName) -join ';'
-& (Join-Path $JavaPath 'bin\java.exe') -cp $taskClasspath org.junit.runner.JUnitCore dev.codexlan.remote.MobileStateTest
-if ($LASTEXITCODE -ne 0) { throw 'Android 状态逻辑测试失败' }
+$env:ANDROID_SDK_ROOT = $SdkPath
+$env:ANDROID_USER_HOME = Join-Path $BuildRoot 'android-user'
+Remove-Item Env:ANDROID_PREFS_ROOT -ErrorAction SilentlyContinue
+$env:GRADLE_USER_HOME = $GradleUserHome
+$env:PATH = $env:PATH.Replace('"','')
+$env:TEMP = Join-Path $BuildRoot 'tmp'
+$env:TMP = $env:TEMP
+$taskTmpJava = $env:TEMP.Replace('\','/')
+$taskArgs = @('-p',(Join-Path $taskRoot 'android'),'--project-cache-dir',(Join-Path $BuildRoot 'project-cache'),'--no-daemon','--max-workers=2','--console=plain',
+    ('-Dorg.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8 -Djava.io.tmpdir=' + $taskTmpJava),
+    ('-PcodexRootBuildDir=' + (Join-Path $BuildRoot 'root').Replace('\','/')),
+    ('-PcodexBuildDir=' + (Join-Path $BuildRoot 'app').Replace('\','/')),
+    ('-PcodexSigningKey=' + [IO.Path]::GetFullPath($SigningKey).Replace('\','/')),
+    ('-Pandroid.aapt2FromMavenOverride=' + (Join-Path $SdkPath 'build-tools\36.0.0\aapt2.exe').Replace('\','/')))
+if ($Offline) { $taskArgs += '--offline' }
+if ($MavenRepository) {
+    $taskInit = Join-Path $BuildRoot 'reuse-repository.init.gradle'
+    $taskRepositoryUri = ([Uri]([IO.Path]::GetFullPath($MavenRepository) + '\')).AbsoluteUri.Replace("'","%27")
+    $taskInitText = @"
+settingsEvaluated { settings ->
+    settings.pluginManagement.resolutionStrategy.eachPlugin {
+        if (requested.id.id == 'com.android.application' && requested.version != null) useModule('com.android.tools.build:gradle:' + requested.version)
+    }
+    settings.pluginManagement.repositories.maven { url = uri('$taskRepositoryUri') }
+    settings.dependencyResolutionManagement.repositories.maven { url = uri('$taskRepositoryUri') }
+}
+"@
+    [IO.File]::WriteAllText($taskInit,$taskInitText,[Text.UTF8Encoding]::new($false))
+    $taskArgs += @('-I',$taskInit)
+}
+$taskArgs += @('testDebugUnitTest','assembleDebug')
+& $GradlePath @taskArgs
+if ($LASTEXITCODE -ne 0) { throw 'Android 测试或构建失败' }
 $taskOutput = Join-Path $taskRoot '.local\releases'
 New-Item -ItemType Directory -Force -Path $taskOutput | Out-Null
-Copy-Item -LiteralPath (Join-Path $taskAndroidBuild 'outputs\apk\debug\app-debug.apk') -Destination (Join-Path $taskOutput 'codex-lan-0.5.0.apk') -Force
-Write-Output (Join-Path $taskOutput 'codex-lan-0.5.0.apk')
+$taskApk = Join-Path $taskOutput 'Codex-LAN-Enhanced-0.5.0-render.2-arm64.apk'
+Copy-Item -LiteralPath (Join-Path $BuildRoot 'app\outputs\apk\debug\app-debug.apk') -Destination $taskApk -Force
+Write-Output $taskApk

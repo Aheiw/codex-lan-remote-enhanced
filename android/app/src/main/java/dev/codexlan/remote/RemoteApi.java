@@ -98,4 +98,19 @@ final class RemoteApi {
         }finally{connections.remove(connection);connection.disconnect();}
     }
     void cancel() { for (HttpsURLConnection connection : connections) connection.disconnect(); }
+    JSONObject upload(java.io.File file,String thread,String name,String mime,String uploadId,java.util.function.LongConsumer progress)throws Exception{
+        if(file.length()>32L*1024*1024)throw new Exception("单个文件最多 32 MB");
+        String path="/v1/upload?threadId="+java.net.URLEncoder.encode(thread,"UTF-8")+"&name="+java.net.URLEncoder.encode(name,"UTF-8")+"&mime="+java.net.URLEncoder.encode(mime,"UTF-8");
+        HttpsURLConnection connection=(HttpsURLConnection)new URL(address+path).openConnection();connections.add(connection);
+        try{
+            connection.setSSLSocketFactory(socketFactory);connection.setHostnameVerifier(verifier);connection.setInstanceFollowRedirects(false);connection.setConnectTimeout(8000);connection.setReadTimeout(180000);
+            connection.setRequestMethod("POST");connection.setRequestProperty("Authorization","Bearer "+token);connection.setRequestProperty("Content-Type","application/octet-stream");connection.setRequestProperty("Idempotency-Key",uploadId);connection.setDoOutput(true);connection.setFixedLengthStreamingMode(file.length());
+            try(java.io.InputStream input=new java.io.FileInputStream(file);java.io.OutputStream output=connection.getOutputStream()){
+                byte[] block=new byte[65536];int count;long sent=0;while((count=input.read(block))!=-1){if(Thread.currentThread().isInterrupted())throw new java.io.InterruptedIOException();output.write(block,0,count);sent+=count;progress.accept(sent);}
+            }
+            int status=connection.getResponseCode();InputStream input=status>=400?connection.getErrorStream():connection.getInputStream();if(input==null)throw new Exception("电脑未返回上传结果");ByteArrayOutputStream bytes=new ByteArrayOutputStream();
+            try(input){byte[] block=new byte[4096];int count;while((count=input.read(block))!=-1){if(bytes.size()+count>65536)throw new Exception("上传回执过大");bytes.write(block,0,count);}}
+            JSONObject result=new JSONObject(bytes.toString("UTF-8"));if(status!=200)throw new ApiException(status,result.optString("error","上传失败（"+status+"）"));return result.getJSONObject("file");
+        }finally{connections.remove(connection);connection.disconnect();}
+    }
 }

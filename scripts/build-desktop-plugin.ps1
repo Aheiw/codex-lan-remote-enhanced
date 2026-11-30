@@ -1,10 +1,12 @@
-param([string]$NodePath)
+param([string]$NodePath, [string]$ReuseInstalledPlugin, [string]$Version = '0.5.0-render.2')
 $ErrorActionPreference = 'Stop'
 $taskRoot = Split-Path -Parent $PSScriptRoot
+if ($Version -notmatch '^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$') { throw '无效的发布版本号' }
+if ($ReuseInstalledPlugin -and -not $NodePath) { $NodePath = Join-Path $ReuseInstalledPlugin 'runtime\node.exe' }
 if (-not $NodePath) { $NodePath = (Get-Command node.exe -ErrorAction Stop).Source }
 $taskVersion = (& $NodePath --version).Trim()
 if ($taskVersion -notmatch '^v24\.') { throw '桌面插件需要 Node.js 24 运行时' }
-$taskOutput = Join-Path $taskRoot '.local\releases\codex-lan-desktop-0.5.0'
+$taskOutput = Join-Path $taskRoot ('.local\releases\codex-lan-desktop-' + $Version)
 $taskPlugin = Join-Path $taskOutput 'plugins\codex-lan-desktop'
 New-Item -ItemType Directory -Force -Path $taskPlugin | Out-Null
 Copy-Item -LiteralPath (Join-Path $taskRoot 'plugins\codex-lan-desktop\.codex-plugin') -Destination $taskPlugin -Recurse -Force
@@ -12,7 +14,8 @@ Copy-Item -LiteralPath (Join-Path $taskRoot 'plugins\codex-lan-desktop\.mcp.json
 Copy-Item -LiteralPath (Join-Path $taskRoot 'plugins\codex-lan-desktop\launch.cmd') -Destination $taskPlugin -Force
 Copy-Item -LiteralPath (Join-Path $taskRoot 'plugins\codex-lan-desktop\skills') -Destination $taskPlugin -Recurse -Force
 foreach ($taskDirectory in @('desktop','server')) { Copy-Item -LiteralPath (Join-Path $taskRoot $taskDirectory) -Destination $taskPlugin -Recurse -Force }
-Copy-Item -LiteralPath (Join-Path $taskRoot 'node_modules\qrcode-generator\dist\qrcode.js') -Destination (Join-Path $taskPlugin 'desktop\web\qrcode.js') -Force
+$taskQrSource = if ($ReuseInstalledPlugin) { Join-Path $ReuseInstalledPlugin 'desktop\web\qrcode.js' } else { Join-Path $taskRoot 'node_modules\qrcode-generator\dist\qrcode.js' }
+Copy-Item -LiteralPath $taskQrSource -Destination (Join-Path $taskPlugin 'desktop\web\qrcode.js') -Force
 $taskRuntime = Join-Path $taskPlugin 'runtime'
 $taskVendor = Join-Path $taskPlugin 'vendor\easytier'
 $taskScripts = Join-Path $taskPlugin 'scripts'
@@ -25,7 +28,14 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-settings-shortcuts.ps1'
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'configure-desktop-autostart.ps1') -Destination $taskScripts -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'run-desktop-background.ps1') -Destination $taskScripts -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-desktop-plugin.ps1') -Destination $taskOutput -Force
+New-Item -ItemType Directory -Force -Path (Join-Path $taskOutput 'scripts'),(Join-Path $taskOutput 'integrations') | Out-Null
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-live-bridge.ps1') -Destination (Join-Path $taskOutput 'scripts') -Force
+Copy-Item -LiteralPath (Join-Path $taskRoot 'integrations\codexpp-live-bridge') -Destination (Join-Path $taskOutput 'integrations') -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $taskRoot 'docs\电脑端插件使用指南.md') -Destination (Join-Path $taskOutput 'README.md') -Force
+Copy-Item -LiteralPath (Join-Path $taskRoot 'docs\CONFIGURATION.md') -Destination (Join-Path $taskOutput 'README.md') -Force
+New-Item -ItemType Directory -Force -Path (Join-Path $taskOutput 'docs') | Out-Null
+foreach ($taskDoc in @('CONFIGURATION.md','BUILD.md','电脑端插件使用指南.md')) { Copy-Item -LiteralPath (Join-Path $taskRoot ('docs\' + $taskDoc)) -Destination (Join-Path $taskOutput 'docs') -Force }
+Copy-Item -LiteralPath (Join-Path $taskRoot 'NOTICE.md') -Destination $taskOutput -Force
 $taskMarketplace = Join-Path $taskOutput '.agents\plugins'
 New-Item -ItemType Directory -Force -Path $taskMarketplace | Out-Null
 Copy-Item -LiteralPath (Join-Path $taskRoot 'desktop\marketplace.json') -Destination (Join-Path $taskMarketplace 'marketplace.json') -Force
@@ -38,6 +48,16 @@ function Get-TaskDownload([string]$Url, [string]$Target) {
         Move-Item -LiteralPath ($Target + '.part') -Destination $Target
     }
 }
+if ($ReuseInstalledPlugin) {
+    $taskExpectedHashes = Get-Content -LiteralPath (Join-Path $ReuseInstalledPlugin 'dependency-hashes.json') -Raw | ConvertFrom-Json
+    foreach ($taskName in @('easytier-core.exe','easytier-cli.exe','wintun.dll')) {
+        $taskCached = Join-Path $ReuseInstalledPlugin ('vendor\easytier\' + $taskName)
+        if ((Get-FileHash -LiteralPath $taskCached -Algorithm SHA256).Hash.ToLowerInvariant() -ne $taskExpectedHashes.$taskName) { throw ('已有运行库校验失败：' + $taskName) }
+        Copy-Item -LiteralPath $taskCached -Destination (Join-Path $taskVendor $taskName) -Force
+    }
+    if ((Get-FileHash -LiteralPath $NodePath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $taskExpectedHashes.'node.exe') { throw '已有 Node 运行时校验失败' }
+    Get-ChildItem -LiteralPath (Join-Path $ReuseInstalledPlugin 'licenses') -File | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $taskLicenses $_.Name) -Force }
+} else {
 $taskEtArchive = Join-Path $taskRoot '.local\toolchain\easytier-desktop-2.6.4\easytier-windows-x86_64-v2.6.4.zip'
 Get-TaskDownload 'https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-windows-x86_64-v2.6.4.zip' $taskEtArchive
 if ((Get-FileHash -LiteralPath $taskEtArchive -Algorithm SHA256).Hash -ne '27AF91E270E554709B048BD32327FEFD2DFCE5062AE1E8701AF7550C6F525F84') { throw 'EasyTier 固定版本摘要不匹配' }
@@ -94,6 +114,7 @@ the official EasyTier archive for the local user's installation (see prepare-des
 Unofficial project; third-party components retain their respective licenses.
 "@
 Set-Content -LiteralPath (Join-Path $taskLicenses 'SOURCES.txt') -Value $taskNotice -Encoding utf8
+}
 $taskHashes = @{}
 foreach ($taskFile in @(Get-ChildItem -LiteralPath $taskRuntime,$taskVendor -File)) { $taskHashes[$taskFile.Name] = (Get-FileHash -LiteralPath $taskFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
 $taskHashes | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $taskPlugin 'dependency-hashes.json') -Encoding utf8
@@ -105,7 +126,7 @@ foreach ($taskPsFile in @(Get-ChildItem -LiteralPath $taskOutput -Recurse -File 
 $taskParseCheck = '$ProgressPreference="SilentlyContinue";$failures=@();$count=0;Get-ChildItem -LiteralPath ''' + $taskOutput.Replace("'","''") + ''' -Recurse -Filter *.ps1 | ForEach-Object {$count++;$t=$null;$e=$null;[Management.Automation.Language.Parser]::ParseFile($_.FullName,[ref]$t,[ref]$e)|Out-Null;foreach($problem in $e){$failures+=$problem.ErrorId}};[pscustomobject]@{WindowsPowerShellScripts=$count;Errors=$failures.Count}|ConvertTo-Json -Compress;if($failures.Count){exit 1}'
 & powershell.exe -NoProfile -NonInteractive -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($taskParseCheck)))
 if ($LASTEXITCODE -ne 0) { throw '发布包中的脚本无法由 Windows PowerShell 正确解析' }
-$taskZip = Join-Path $taskRoot '.local\releases\codex-lan-desktop-0.5.0.zip'
+$taskZip = Join-Path $taskRoot ('.local\releases\codex-lan-desktop-' + $Version + '.zip')
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $taskZipStream = [IO.File]::Open($taskZip, [IO.FileMode]::Create)
 $taskZipWriter = [IO.Compression.ZipArchive]::new($taskZipStream, [IO.Compression.ZipArchiveMode]::Create)

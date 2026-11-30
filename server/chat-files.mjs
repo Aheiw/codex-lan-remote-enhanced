@@ -6,6 +6,10 @@ import { fileURLToPath } from 'node:url';
 const image = /\.(png|jpe?g|webp|gif|bmp)$/i;
 const text = /\.(txt|md|markdown|csv|tsv|json|jsonl|log|xml|ya?ml|toml|ini|tex|bib|py|js|mjs|cjs|ts|tsx|jsx|java|kt|kts|gradle|m|r|c|h|cpp|hpp|rs|go|css|html|svg|sh|ps1|bat|sql|diff|patch)$/i;
 const document = /\.(pdf|docx?|xlsx?|pptx?|odt|ods|odp|rtf|zip|apk|mp4|mp3|wav)$/i;
+const uploaded=new Map();
+const normalized=value=>path.resolve(value).toLowerCase();
+export function registerUploadedFile(file){uploaded.set(normalized(file.path),{...file});}
+export function unregisterUploadedFile(file){uploaded.delete(normalized(file.path));}
 const forbidden = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.git|\.ssh|\.aws|\.codex(?![\\/](?:attachments|visualizations)(?:[\\/]|$))|secrets?|credentials?|[^\\/]*\.local\.(?:json|toml)|[^\\/]*\.(?:pem|key|p12|pfx|keystore))(?=[\\/]|$)/i;
 export function fileReference(value, label) {
   if (typeof value !== 'string' || value.length > 4096) return null;
@@ -13,6 +17,8 @@ export function fileReference(value, label) {
   try { target=decodeURIComponent(target); } catch { return null; }
   if(target.startsWith('file://'))try{target=fileURLToPath(target);}catch{return null;}
   target=target.replace(/:(?:\d+)(?::\d+)?$/,'');
+  const registered=uploaded.get(normalized(target));
+  if(registered)return{id:createHash('sha256').update(registered.path.toLowerCase()).digest('hex'),path:registered.path,name:registered.name,label:registered.name,kind:registered.kind,uploadId:registered.id};
   if(target.replace(/^[a-z]:/i,'').includes(':'))return null;
   if(!target || /[\x00-\x1f]/.test(target) || /^(?:[a-z]+:)?\/\//i.test(target) || /^\\\\/.test(target) || /^[a-z]+:/i.test(target)&&! /^[a-z]:[\\/]/i.test(target))return null;
   if(forbidden.test(target)||!(image.test(target)||text.test(target)||document.test(target)))return null;
@@ -42,7 +48,8 @@ export async function readChatFile(reference,cwd,{maxBytes=32*1024*1024}={}) {
   const target=path.isAbsolute(reference.path)?reference.path:cwd?path.resolve(cwd,reference.path):null;
   if(!target)throw Object.assign(Error('聊天工作目录尚未就绪'),{status:409});
   const resolved=await realpath(target).catch(()=>{throw Object.assign(Error('文件不存在或已移动'),{status:404});});
-  if(forbidden.test(resolved)||resolved.startsWith('\\\\'))throw Object.assign(Error('此文件不允许通过手机读取'),{status:403});
+  const registered=uploaded.get(normalized(resolved));
+  if((forbidden.test(resolved)&&(!registered||reference.uploadId!==registered.id))||resolved.startsWith('\\\\'))throw Object.assign(Error('此文件不允许通过手机读取'),{status:403});
   const handle=await open(resolved,'r');
   try{
     const stat=await handle.stat();if(!stat.isFile())throw Object.assign(Error('仅支持普通文件'),{status:400});

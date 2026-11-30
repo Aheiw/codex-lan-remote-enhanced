@@ -29,7 +29,8 @@ function populate(config, state) {
   $('lanIp').value = lan.host || suggested?.address || ''; $('lanPort').value = lan.port || 9443;
   $('etPort').value = bundled.port || 9443;
   for (const id of ['name','codexBinary']) $(id).value = value[id] || '';
-  for (const id of ['allowSelectedChats','autoStart']) $(id).checked = !!value[id];
+  for (const id of ['allowSelectedChats','autoStart','lanNoPair','overlayNoPair']) $(id).checked = !!value[id];
+  $('directLanIp').value = value.lanHost || '';
   $('threadIds').value = (value.threads || []).map(row => row.id).join('\n');
   document.querySelector(`input[name=network][value=${value.mode === 'bundled' ? 'easytier' : 'lan'}]`).checked = true;
   const et = value.easytier || {}; $('etName').value = et.name || ''; $('cidr').value = et.cidr || '';
@@ -72,6 +73,8 @@ function config() {
   const port = +$(selected === 'existing' ? 'lanPort' : 'etPort').value;
   return { mode:selected, name:$('name').value, host, port, codexBinary:$('codexBinary').value,
     allowSelectedChats:$('allowSelectedChats').checked, autoStart:$('autoStart').checked,
+    lanNoPair:$('lanNoPair').checked, lanHost:$('directLanIp').value.trim(),
+    overlayNoPair:$('overlayNoPair').checked,
     threads:$('threadIds').value.split(/\r?\n/).map(id=>id.trim()).filter(Boolean).map(id=>({id,name:prior?.threads.find(row=>row.id === id)?.name || '桌面聊天'})),
     ...(selected === 'bundled' ? { networkSecret:$('networkSecret').value, clearSecret:$('clearSecret').checked,
       easytier:{name:$('etName').value,cidr:$('cidr').value,peers:$('peers').value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean),listenPort:+$('listenPort').value,rpcPort:+$('rpcPort').value} } : {}) };
