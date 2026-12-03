@@ -65,6 +65,10 @@ settingsEvaluated { settings ->
     $taskArgs += @('-I',$taskInit)
 }
 $taskArgs += @('testDebugUnitTest','assembleDebug')
+# Recreate the archive when switching full/light variants. Incremental ZIP updates
+# can leave removed asset bytes in unused regions even when no ZIP entry remains.
+$taskPreviousApk = Join-Path $BuildRoot 'app\outputs\apk\debug\app-debug.apk'
+if (Test-Path -LiteralPath $taskPreviousApk -PathType Leaf) { Remove-Item -LiteralPath $taskPreviousApk -Force }
 & $GradlePath @taskArgs
 if ($LASTEXITCODE -ne 0) { throw 'Android 测试或构建失败' }
 $taskOutput = Join-Path $taskRoot '.local\releases'
