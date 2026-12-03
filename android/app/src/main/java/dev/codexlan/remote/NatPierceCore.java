@@ -44,8 +44,9 @@ final class NatPierceCore {
         // Always extract from the hash-verified APK, never trust a stale extracted library.
         if (nativeFile.exists() && !nativeFile.delete()) throw new IOException("无法刷新原生库");
         try (ZipFile archive = new ZipFile(apk)) {
-            var entry = archive.getEntry("lib/arm64-v8a/libgojni.so");
-            if (entry == null || entry.getSize()<1 || entry.getSize()>32*1024*1024) throw new IOException("官方内核缺少 ARM64 原生库");
+            java.util.zip.ZipEntry entry=null;
+            for(String abi:android.os.Build.SUPPORTED_ABIS){entry=archive.getEntry("lib/"+abi+"/libgojni.so");if(entry!=null)break;}
+            if (entry == null || entry.getSize()<1 || entry.getSize()>32*1024*1024) throw new IOException("官方内核缺少此设备架构的原生库");
             try (InputStream input=archive.getInputStream(entry);FileOutputStream out=new FileOutputStream(nativeFile)) {
                 if (!nativeFile.setReadOnly()) throw new IOException("无法保护原生库文件");
                 copy(input,out); out.getFD().sync();

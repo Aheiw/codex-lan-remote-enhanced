@@ -7,6 +7,9 @@ import java.util.Iterator;
 
 /** Merge wire snapshots without erasing locally retained history on a reconnect. */
 final class MobileState {
+    static boolean catalogContains(JSONArray catalog,String id){
+        if(catalog!=null)for(int i=0;i<catalog.length();i++){JSONObject row=catalog.optJSONObject(i);if(row!=null&&id.equals(row.optString("id")))return true;}return false;
+    }
     static String replacementSelection(JSONArray catalog,String missing){
         if(catalog!=null)for(int i=0;i<catalog.length();i++){JSONObject row=catalog.optJSONObject(i);if(row!=null&&!row.optString("id").isEmpty()&&!row.optString("id").equals(missing))return row.optString("id");}return "";
     }

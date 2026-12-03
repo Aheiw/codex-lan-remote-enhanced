@@ -74,12 +74,14 @@ public final class SessionService extends Service {
         if (intent == null || "stop".equals(intent.getAction())) { stopSelf(); return START_NOT_STICKY; }
         try {
             long beforeRefresh=refreshVersion;
-            if(started && "switch-address".equals(intent.getAction())) {
+            if(started) {
                 JSONObject saved=new SecureSession(this).load();
                 if(saved==null || !api.fingerprint.equals(saved.optString("fingerprint")))throw new Exception("切换地址需要相同电脑身份");
-                RemoteApi replacement=new RemoteApi(saved.getString("address"),saved.getString("fingerprint"),saved.getString("token"));
-                api=replacement;refreshVersion++;
-                if("lan".equals(intent.getStringExtra("networkMode"))){EasyTierVpnService.disconnect(this);NatPierceVpnService.disconnect(this);}
+                if(!ConnectionProfile.matches(saved,api.address,api.fingerprint,api.token)){
+                    RemoteApi replacement=new RemoteApi(saved.getString("address"),saved.getString("fingerprint"),saved.getString("token"));
+                    api=replacement;refreshVersion++;message="正在同步电脑会话…";
+                }
+                if("switch-address".equals(intent.getAction())&&"lan".equals(intent.getStringExtra("networkMode"))){EasyTierVpnService.disconnect(this);NatPierceVpnService.disconnect(this);}
             }
             if (!started) {
                 JSONObject connection = new SecureSession(this).load(); if (connection == null) { stopSelf(); return START_NOT_STICKY; }
@@ -108,7 +110,7 @@ public final class SessionService extends Service {
                     broadcast();
                 });
             }
-        } catch (Exception error) { message = "无法启动后台同步，请打开 App 重新连接"; stopSelf(); }
+        } catch (Exception error) { message = "后台同步启动失败："+ConnectionFailure.describe(error);broadcast();stopSelf(); }
         return START_NOT_STICKY;
     }
     private void broadcast() { sendBroadcast(new Intent(UPDATE).setPackage(getPackageName())); }
@@ -116,7 +118,7 @@ public final class SessionService extends Service {
     private RemoteApi pollApi;
     private RemoteApi rememberedLanApi;
     private void rememberConnectedLan(RemoteApi owner){
-        if(rememberedLanApi==owner||!"lan".equals(getSharedPreferences("MainActivity",MODE_PRIVATE).getString("networkMode","lan")))return;
+        if(rememberedLanApi==owner||!"lan".equals(NetworkSettings.preferences(this).getString("networkMode","lan")))return;
         try{SecureSession storage=new SecureSession(this);JSONObject saved=storage.load();if(saved!=null&&owner.fingerprint.equals(saved.optString("fingerprint"))&&owner.address.equals(saved.optString("address"))){storage.save(ConnectionHistory.remember(saved,owner.address,"lan"));rememberedLanApi=owner;}}catch(Exception ignored){}
     }
     private void cancelPoll(){synchronized(pollLock){if(pollApi!=null)pollApi.cancel();}}
@@ -126,7 +128,7 @@ public final class SessionService extends Service {
         for(int i=0;i<threads.length();i++){JSONObject row=threads.optJSONObject(i);if(row!=null&&selection.equals(row.optString("id")))return row.optBoolean("historyReady");}return false;
     }
     private boolean tryRememberedAddress(RemoteApi owner){
-        if(!"lan".equals(getSharedPreferences("MainActivity",MODE_PRIVATE).getString("networkMode","lan"))||System.currentTimeMillis()-lastFailover<10000)return false;
+        if(!"lan".equals(NetworkSettings.preferences(this).getString("networkMode","lan"))||System.currentTimeMillis()-lastFailover<10000)return false;
         lastFailover=System.currentTimeMillis();try{SecureSession session=new SecureSession(this);JSONObject saved=session.load();if(saved==null||!owner.fingerprint.equals(saved.optString("fingerprint")))return false;
             ConnectionHistory.remember(saved,owner.address,"lan");
             for(String address:ConnectionHistory.addresses(saved)){if(address.equals(owner.address)||stopped||owner!=api)continue;RemoteApi candidate=new RemoteApi(address,owner.fingerprint,owner.token);
@@ -174,9 +176,12 @@ public final class SessionService extends Service {
                 if (!desired.isEmpty() && !desired.equals(opened)) {
                     try{polling.call("POST", "/v1/select", new JSONObject().put("threadId", desired), null);opened=desired;}
                     catch(RemoteApi.ApiException error){
-                        if(error.status!=404)throw error;
+                        if(error.status!=404&&error.status!=403)throw error;
                         JSONArray available=polling.call("GET","/v1/threads",null,null).getJSONArray("threads");
                         if(MobileState.pollObsolete(epoch,refreshVersion,requestedSelection,selection,owner==api))continue;
+                        // Older plugins may report a deleted/out-of-scope saved chat as 403.
+                        // Only recover when the server's authorized catalog no longer contains it.
+                        if(MobileState.catalogContains(available,desired))throw error;
                         String replacement=MobileState.replacementSelection(available,desired);catalogRows=available;recoveredSelectionFrom=desired;selection=replacement;
                         refreshVersion++;synchronized(stateLock){latest=new JSONObject(latest.toString()).put("catalog",available).put("selectedThreadId",replacement).put("recoveredSelectionFrom",desired).put("online",true);}saveHistory();broadcast();version="";opened="";continue;
                     }
@@ -192,6 +197,7 @@ public final class SessionService extends Service {
                     merged.put("selectedThreadId",selection).put("recoveredSelectionFrom",recoveredSelectionFrom).put("catalog",catalogRows).put("online",true).put("computer",api.fingerprint);latest=merged;}
                 JSONArray arrived=incoming.optJSONArray("threads");if(arrived!=null)for(int i=0;i<arrived.length();i++){JSONObject row=arrived.getJSONObject(i);if(selection.equals(row.optString("id"))&&row.optBoolean("historyReady")){if(foregroundSyncedEpoch!=epoch||!selection.equals(foregroundSyncedSelection))catalogFetchedAt=0;foregroundSyncedEpoch=epoch;foregroundSyncedSelection=selection;break;}}
                 notifications.update(previous, merged); message = "已连接";rememberConnectedLan(owner);
+                NatPierceVpnService.syncState(owner.address,true,"");
                 if (MobileState.alerts(previous, merged).length() > 0 || System.currentTimeMillis() - savedAt > 2000) {
                     saveHistory(); savedAt = System.currentTimeMillis();
                 }
@@ -203,7 +209,7 @@ public final class SessionService extends Service {
                 if(MobileState.pollObsolete(epoch,refreshVersion,requestedSelection,selection,owner==api)){version="";opened="";continue;}
                 if(tryRememberedAddress(owner)){version="";opened="";continue;}
                 try { synchronized(stateLock){latest=MobileState.offline(latest);}notifications.disconnected(); } catch (Exception ignored) {}
-                message = "连接中断，正在重连"; broadcast();
+                message = ConnectionFailure.describe(error);NatPierceVpnService.syncState(owner.address,false,message); broadcast();
                 try { Thread.sleep(2000); } catch (InterruptedException ignored) { break; }
                 version = ""; opened = "";
             } finally { synchronized(pollLock){if(pollApi==polling)pollApi=null;}if(polling!=null)polling.cancel(); }

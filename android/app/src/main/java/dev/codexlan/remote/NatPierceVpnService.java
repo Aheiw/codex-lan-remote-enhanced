@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class NatPierceVpnService extends VpnService {
     static final String UPDATE="dev.codexlan.remote.NATPIERCE_CHANGED";
     static volatile String state="未连接";
-    static volatile boolean running,ready;
+    static volatile boolean running,ready,connecting;
     private static volatile String peerAddress="";
     private static volatile NatPierceVpnService instance;
     private final AtomicBoolean stopping=new AtomicBoolean();
@@ -30,13 +30,18 @@ public final class NatPierceVpnService extends VpnService {
     private byte[] key,hello,bye;
     private int startId;
     private boolean started;
+    private volatile boolean tunnelConfirmed;
+    private int peerPort;
+    private String peerName="皎月连";
+    private final AtomicBoolean checkingChat=new AtomicBoolean();
 
     @Override public void onCreate(){super.onCreate();instance=this;}
     @Override public int onStartCommand(Intent intent,int flags,int id){
         startId=id;
         if(intent==null||"stop".equals(intent.getAction())){getSharedPreferences("natpierce-runtime",MODE_PRIVATE).edit().putBoolean("autoConnect",false).apply();stopNetwork("已断开");return START_NOT_STICKY;}
-        if(started||stopping.get())return START_NOT_STICKY;
-        started=true;running=true;ready=false;state="正在启动皎月连…";
+        if(stopping.get())return START_NOT_STICKY;
+        if(started){if(!ready)connectChat();return START_NOT_STICKY;}
+        started=true;running=true;ready=false;connecting=true;state="正在启动皎月连…";
         getSharedPreferences("natpierce-runtime",MODE_PRIVATE).edit().putBoolean("autoConnect",true).apply();
         NotificationChannel channel=new NotificationChannel("natpierce","皎月连连接状态",NotificationManager.IMPORTANCE_LOW);
         channel.setSound(null,null);channel.setShowBadge(false);getSystemService(NotificationManager.class).createNotificationChannel(channel);
@@ -67,16 +72,24 @@ public final class NatPierceVpnService extends VpnService {
                 establish(client,server,(int)localPort,endpoint);
                 if(stopping.get())return;
                 io.execute(this::sendPackets);io.execute(this::receivePackets);
-                status("组网已接通，正在验证电脑插件…");
+                status("隧道已创建，正在验证电脑聊天服务…");
                 int port=config.optInt("port",9443);if(port<1024||port>65535)throw new Exception("电脑插件端口应为 1024–65535");
-                io.execute(()->{
-                    try{NatPierceConnection.connect(this,server,port,()->!stopping.get());if(!stopping.get()){ready=true;status("已连接电脑 · "+config.optString("targetName","皎月连"));}}
-                    catch(Exception unavailable){if(!ready)status("组网已接通；"+safe(unavailable));}
-                });
+                peerPort=port;peerName=config.optString("targetName","皎月连");connectChat();
             }catch(Exception failure){stopNetwork(safe(failure));}
             catch(Throwable failure){stopNetwork("皎月连内核无法运行，请重启应用或使用外部皎月连");}
         });
         return START_NOT_STICKY;
+    }
+    private void connectChat(){
+        if(stopping.get()||tun==null||peerPort==0||!checkingChat.compareAndSet(false,true))return;
+        connecting=true;status(tunnelConfirmed?"组网在线，正在验证电脑聊天服务…":"正在等待电脑回应并验证聊天服务…");
+        io.execute(()->{
+            try{
+                NatPierceConnection.connect(this,peerAddress,peerPort,()->!stopping.get());
+                if(!stopping.get()&&!ready)status("电脑验证通过，正在同步会话…");
+            }catch(Exception unavailable){if(!stopping.get()&&!ready)status((tunnelConfirmed?"组网在线；":"尚未连通电脑聊天服务；")+safe(unavailable));}
+            finally{checkingChat.set(false);connecting=false;changed();}
+        });
     }
     private synchronized void establish(String client,String server,int localPort,InetSocketAddress endpoint)throws Exception{
         if(stopping.get())return;
@@ -117,6 +130,7 @@ public final class NatPierceVpnService extends VpnService {
                 int length=packet.getLength();NatPierceProtocol.xor(bytes,length,key);
                 int kind=NatPierceProtocol.kind(bytes,length);
                 if(kind==1){stopNetwork("电脑已断开皎月连，请点击重新连接");return;}
+                if(kind>=0&&!tunnelConfirmed){tunnelConfirmed=true;if(!ready)status("组网在线，正在验证电脑聊天服务…");}
                 if(kind!=2)continue;
                 // A TUN write is one complete packet; never split a short write into new packets.
                 while(!stopping.get()){
@@ -128,11 +142,18 @@ public final class NatPierceVpnService extends VpnService {
     }
     static void disconnect(Context context){context.getSharedPreferences("natpierce-runtime",MODE_PRIVATE).edit().putBoolean("autoConnect",false).apply();NatPierceVpnService service=instance;if(service!=null)service.stopNetwork("已断开");else context.stopService(new Intent(context,NatPierceVpnService.class));}
     static boolean ownsAddress(String address){try{return running&&!peerAddress.isEmpty()&&peerAddress.equals(new java.net.URI(address).getHost());}catch(Exception invalid){return false;}}
-    static void computerConnected(String address){NatPierceVpnService service=instance;if(service!=null&&!service.stopping.get()&&ownsAddress(address)){ready=true;service.status("已连接电脑 · 皎月连");}}
+    static void computerConnected(String address){NatPierceVpnService service=instance;if(service!=null&&!service.stopping.get()&&ownsAddress(address)){ready=false;service.status("电脑验证通过，正在同步会话…");}}
+    static void syncState(String address,boolean online,String reason){
+        NatPierceVpnService service=instance;
+        if(service==null||service.stopping.get()||!ownsAddress(address))return;
+        boolean changed=ready!=online;ready=online;
+        String next=online?"会话同步已连接 · "+service.peerName:"组网连接保留；"+reason;
+        if(changed||!next.equals(state))service.status(next);
+    }
     private synchronized void stopNetwork(String reason){
         if(!stopping.compareAndSet(false,true))return;
         getSharedPreferences("natpierce-runtime",MODE_PRIVATE).edit().putBoolean("autoConnect",false).apply();
-        ready=false;peerAddress="";state=reason;
+        ready=false;connecting=false;peerAddress="";state=reason;
         try{if(socket!=null&&!socket.isClosed()&&bye!=null)socket.send(new DatagramPacket(bye,bye.length));}catch(Exception ignored){}
         if(socket!=null)socket.close();try{if(tun!=null)tun.close();}catch(Exception ignored){}io.shutdownNow();
         changed();

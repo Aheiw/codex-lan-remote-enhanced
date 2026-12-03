@@ -7,6 +7,7 @@
     [string]$SigningKey,
     [string]$MavenRepository,
     [string]$NatPierceApk,
+    [ValidateSet('arm64-v8a','x86_64')][string]$Abi = 'arm64-v8a',
     [switch]$Offline
 )
 $ErrorActionPreference = 'Stop'
@@ -42,6 +43,7 @@ $taskArgs = @('-p',(Join-Path $taskRoot 'android'),'--project-cache-dir',(Join-P
     ('-PcodexRootBuildDir=' + (Join-Path $BuildRoot 'root').Replace('\','/')),
     ('-PcodexBuildDir=' + (Join-Path $BuildRoot 'app').Replace('\','/')),
     ('-PcodexSigningKey=' + [IO.Path]::GetFullPath($SigningKey).Replace('\','/')),
+    ('-PcodexTestAbi=' + $Abi),
     ('-Pandroid.aapt2FromMavenOverride=' + (Join-Path $SdkPath 'build-tools\36.0.0\aapt2.exe').Replace('\','/')))
 if ($Offline) { $taskArgs += '--offline' }
 if ($NatPierceApk) {
@@ -77,6 +79,7 @@ $taskAppGradle = [IO.File]::ReadAllText((Join-Path $taskRoot 'android\app\build.
 $taskVersion = [regex]::Match($taskAppGradle, "versionName\s+'([0-9A-Za-z.-]+)'").Groups[1].Value
 if (-not $taskVersion) { throw '无法读取 Android 版本号' }
 $taskVariant = if ($NatPierceApk) { '-full' } else { '' }
-$taskApk = Join-Path $taskOutput ('Codex-LAN-Enhanced-' + $taskVersion + $taskVariant + '-arm64.apk')
+$taskArchitecture = if ($Abi -eq 'arm64-v8a') { 'arm64' } else { $Abi }
+$taskApk = Join-Path $taskOutput ('Codex-LAN-Enhanced-' + $taskVersion + $taskVariant + '-' + $taskArchitecture + '.apk')
 Copy-Item -LiteralPath (Join-Path $BuildRoot 'app\outputs\apk\debug\app-debug.apk') -Destination $taskApk -Force
 Write-Output $taskApk

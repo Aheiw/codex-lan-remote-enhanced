@@ -49,7 +49,7 @@ final class PairingCoordinator {
                         });
                     String token=result.getString("token");if(token.isEmpty())throw new Exception("电脑未返回有效配对凭据");
                     new SecureSession(context).save(new JSONObject().put("address",info.address).put("fingerprint",info.fingerprint).put("token",token).put("addresses",new JSONObject().put("easytier",info.address)));
-                    context.getSharedPreferences("MainActivity",Context.MODE_PRIVATE).edit().putString("networkMode","easytier").apply();
+                    NetworkSettings.preferences(context).edit().putString("networkMode","easytier").apply();
                     new SecureSession(context,"pending-pairing").clear();failed=false;announce(context,"配对成功，正在进入对话…");
                 }catch(Exception error){failed=true;announce(context,error.getMessage()==null?"配对未完成，请重试或重新扫码":error.getMessage());}
                 finally{busy.set(false);context.sendBroadcast(new Intent(UPDATE).setPackage(context.getPackageName()));}

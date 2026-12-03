@@ -112,7 +112,11 @@ public final class NatPierceActivity extends Activity {
     }
     private void connect(){
         if(busy)return;
-        if(NatPierceVpnService.running){if(NatPierceVpnService.ready)openChat();else progress("正在连接或断开，请稍候；连接失败时可先断开再重连");return;}
+        if(NatPierceVpnService.running){
+            if(NatPierceVpnService.ready)openChat();
+            else if(!NatPierceVpnService.connecting){openWhenReady=true;feedback="";startConnection();}
+            else progress("正在验证电脑聊天服务，请稍候");return;
+        }
         try{
             JSONObject next=credentials();
             if(next.optString("target").isEmpty())throw new Exception("请先登录并选择电脑，或输入识别码");
@@ -133,7 +137,7 @@ public final class NatPierceActivity extends Activity {
         if(status==null)return;
         boolean editable=!busy&&!NatPierceVpnService.running;
         for(View view:new View[]{login,refresh,manual,logout,user,password,code,accessPassword,port})view.setEnabled(editable);
-        connect.setEnabled(!busy&&(!NatPierceVpnService.running||NatPierceVpnService.ready));connect.setText(NatPierceVpnService.ready?"返回聊天":"一键连接并进入聊天");
+        connect.setEnabled(!busy&&(!NatPierceVpnService.running||!NatPierceVpnService.connecting||NatPierceVpnService.ready));connect.setText(NatPierceVpnService.ready?"返回聊天":NatPierceVpnService.running?NatPierceVpnService.connecting?"正在验证聊天连接…":"重试聊天连接":"一键连接并进入聊天");
         targetLabel.setText(config.optString("target").isEmpty()?"尚未选择电脑":"已选择："+config.optString("targetName",config.optString("target")));
         status.setText((feedback.isEmpty()?"":feedback+"\n")+NatPierceVpnService.state);
         if(visible&&openWhenReady&&NatPierceVpnService.ready)openChat();

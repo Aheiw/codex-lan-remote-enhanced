@@ -6,13 +6,13 @@
 
 **[下载安装包](https://github.com/Aheiw/codex-lan-remote-enhanced/releases/latest)** · [完整安装与配置](docs/CONFIGURATION.md) · [自行编译](docs/BUILD.md) · [来源与组件声明](NOTICE.md)
 
-> [render.7 测试版](https://github.com/Aheiw/codex-lan-remote-enhanced/releases/tag/v0.5.0-render.7) 新增应用内皎月连：登录、选择电脑、启动 VPN，并直连电脑虚拟 IP。已编译并通过单元测试，尚未完成 Android 真机网络验收。详见 [更新说明](docs/release-render.7.md) 与 [皎月连配置](docs/NATPIERCE.md)。render.6 的无限附件与自适应逐字显示继续保留。
+> [render.8 测试版](https://github.com/Aheiw/codex-lan-remote-enhanced/releases/tag/v0.5.0-render.8) 修复皎月连连接后仍显示离线、返回页面时连接设置不一致的问题。已在 Android 15 官方模拟器中完成真实账号登录、VPN 连接、会话显示、后台返回及重新启动测试。详见 [更新说明](docs/release-render.8.md)、[皎月连配置](docs/NATPIERCE.md) 与 [Android 测试环境](docs/ANDROID-TESTING.md)。
 
 ## 下载什么
 
 | 文件 | 安装位置与用途 |
 | --- | --- |
-| `Codex-LAN-Enhanced-0.5.0-render.7-arm64.apk` | Android 9+ ARM64 测试版；公开轻量包首次使用皎月连时从官网下载内核 |
+| `Codex-LAN-Enhanced-0.5.0-render.8-arm64.apk` | Android 9+ ARM64 测试版；公开轻量包首次使用皎月连时从官网下载内核 |
 | `codex-lan-desktop-0.5.0-render.6.zip` | Windows x64，内含手机连接插件、Node / EasyTier 运行组件、安装器、实时聊天兼容桥和中文指南 |
 | `codex-lan-live-bridge-0.5.0-render.3.zip` | 已安装插件的用户可单独获取兼容桥，完整 Windows 包已包含它 |
 | `SHA256SUMS.txt` | 下载文件的 SHA256 校验值 |
@@ -69,7 +69,7 @@ render.7 也可在手机连接引导或「设置 → 皎月连」中直接登录
 - 不限制上传扩展名、数量或容量；实际传输受手机和电脑可用存储、网络、系统与桌面协议能力影响，模型能否解析取决于模型和电脑可用工具。大文件可下载后交给其他应用打开，内置预览仍按格式控制解析资源。
 - Android 包名 `dev.codexlan.remote.render`，与原版同时安装；本发行的 render.1 → render.2 可覆盖升级。第三方自行签名构建不能直接覆盖本发行签名。
 - 这是已签名 debug APK，尚未做新版安卓 UI 真机验证。电脑端上传、连接和字节完整性已实际验证，未为了附件测试向真实模型发送消息。
-- render.7 已通过 91 项 Android 单元测试，覆盖隧道报文、账号隔离和配对变更保护。原电脑端 render.6 已通过 115 项 Node 测试；本次不改电脑协议。
+- render.8 已通过 96 项 Android 单元测试，并在 Android 15 官方模拟器验证真实皎月连 VPN、会话显示和重连。不同手机和异地网络仍需继续验证；原电脑端 render.6 已通过 115 项 Node 测试，本次不改电脑协议。
 - 与 OpenAI 官方无隶属关系，私有桌面接口变化可能需要更新兼容桥。第三方依赖与上游授权说明见 [NOTICE](NOTICE.md)。
 
 ## 开发
