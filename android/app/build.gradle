@@ -9,8 +9,8 @@ android {
         applicationIdSuffix '.render'
         minSdk 28
         targetSdk 35
-        versionCode 38
-        versionName '0.5.0-render.6'
+        versionCode 39
+        versionName '0.5.0-render.7'
         ndk { abiFilters 'arm64-v8a' }
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
@@ -24,6 +24,18 @@ android {
     }
     sourceSets.main.jniLibs.srcDirs = ['../../.local/native/easytier']
     packagingOptions { jniLibs { useLegacyPackaging = true } }
+}
+
+// Optional private/offline build: supply an official APK obtained from its publisher.
+// The original APK is not checked into this repository or repackaged as source.
+def natPierceApk = providers.gradleProperty('codexNatPierceApk')
+if (natPierceApk.isPresent()) {
+    def bundledCore = tasks.register('bundleNatPierceCore', Copy) {
+        from(natPierceApk.get()) { rename { 'official-v1.06.apk' } }
+        into(layout.buildDirectory.dir('generated/natpierceAssets/natpierce'))
+    }
+    android.sourceSets.main.assets.srcDir(layout.buildDirectory.dir('generated/natpierceAssets').get().asFile)
+    tasks.named('preBuild').configure { dependsOn(bundledCore) }
 }
 dependencies {
     implementation 'com.alphacephei:vosk-android:0.3.75@aar'

@@ -54,6 +54,21 @@ public final class SessionService extends Service {
     private ChatNotifications notifications;
     private boolean connectionAnnounced;
     private final ExecutorService worker = Executors.newFixedThreadPool(2);
+    private final android.os.Handler networkHandler=new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable networkChanged=()->{if(started&&!stopped){refreshVersion++;cancelPoll();}};
+    private android.net.ConnectivityManager.NetworkCallback networkCallback;
+    @Override public void onCreate(){
+        super.onCreate();
+        try{
+            networkCallback=new android.net.ConnectivityManager.NetworkCallback(){
+                private void wake(){networkHandler.removeCallbacks(networkChanged);networkHandler.postDelayed(networkChanged,350);}
+                @Override public void onAvailable(android.net.Network network){wake();}
+                @Override public void onLost(android.net.Network network){wake();}
+                @Override public void onLinkPropertiesChanged(android.net.Network network,android.net.LinkProperties properties){wake();}
+            };
+            getSystemService(android.net.ConnectivityManager.class).registerDefaultNetworkCallback(networkCallback);
+        }catch(Exception unavailable){networkCallback=null;}
+    }
     @Override public IBinder onBind(Intent intent) { return null; }
     @Override public int onStartCommand(Intent intent, int flags, int id) {
         if (intent == null || "stop".equals(intent.getAction())) { stopSelf(); return START_NOT_STICKY; }
@@ -64,7 +79,7 @@ public final class SessionService extends Service {
                 if(saved==null || !api.fingerprint.equals(saved.optString("fingerprint")))throw new Exception("切换地址需要相同电脑身份");
                 RemoteApi replacement=new RemoteApi(saved.getString("address"),saved.getString("fingerprint"),saved.getString("token"));
                 api=replacement;refreshVersion++;
-                if("lan".equals(intent.getStringExtra("networkMode")))EasyTierVpnService.disconnect(this);
+                if("lan".equals(intent.getStringExtra("networkMode"))){EasyTierVpnService.disconnect(this);NatPierceVpnService.disconnect(this);}
             }
             if (!started) {
                 JSONObject connection = new SecureSession(this).load(); if (connection == null) { stopSelf(); return START_NOT_STICKY; }
@@ -203,6 +218,8 @@ public final class SessionService extends Service {
         finally{if(owner==api)usageFetchedAt=System.currentTimeMillis();channel.cancel();usageApi=null;usageLoading.set(false);}});
     }
     @Override public void onDestroy() {
+        networkHandler.removeCallbacks(networkChanged);
+        try{if(networkCallback!=null)getSystemService(android.net.ConnectivityManager.class).unregisterNetworkCallback(networkCallback);}catch(Exception ignored){}
         stopped = true;cancelPoll(); if (api != null) api.cancel(); if (notifications != null) notifications.disconnected();
         try { if (latest != null) latest = MobileState.offline(latest); if (cache != null && latest != null) saveHistory(); } catch (Exception ignored) {}
         if(usageApi!=null)usageApi.cancel();usageWorker.shutdownNow();if(catalogApi!=null)catalogApi.cancel();catalogWorker.shutdownNow();worker.shutdownNow();cacheWorker.shutdown(); stopForeground(STOP_FOREGROUND_REMOVE); message = "后台同步已停止"; broadcast(); super.onDestroy();

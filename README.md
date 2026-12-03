@@ -1,18 +1,18 @@
 # Codex LAN 增强版
 
-在 Android 手机继续操作电脑里的 Codex，增加 **图片与任意文件上传、离线 Markdown / LaTeX / 代码高亮、局域网与皎月等已有组网免扫码连接**。
+在 Android 手机继续操作电脑里的 Codex，增加 **图片与任意文件上传、离线 Markdown / LaTeX / 代码高亮、局域网免扫码，以及应用内皎月连登录和组网**。
 
 基于 [fabulouszcc/codex-lan-remote v0.5.0](https://github.com/fabulouszcc/codex-lan-remote) 的非官方增强版本，保留原项目出处与历史。Android 与 Windows 必须配套使用本增强版；新版桌面还需要 Codex++ 实时聊天兼容桥。
 
 **[下载安装包](https://github.com/Aheiw/codex-lan-remote-enhanced/releases/latest)** · [完整安装与配置](docs/CONFIGURATION.md) · [自行编译](docs/BUILD.md) · [来源与组件声明](NOTICE.md)
 
-> 最新 render.6 取消附件数量、单文件大小和累计上传空间的固定上限，手机与电脑流式传输大文件。保留 render.5 的自适应逐字显示。详见 [更新说明](docs/release-render.6.md)。
+> [render.7 测试版](https://github.com/Aheiw/codex-lan-remote-enhanced/releases/tag/v0.5.0-render.7) 新增应用内皎月连：登录、选择电脑、启动 VPN，并直连电脑虚拟 IP。已编译并通过单元测试，尚未完成 Android 真机网络验收。详见 [更新说明](docs/release-render.7.md) 与 [皎月连配置](docs/NATPIERCE.md)。render.6 的无限附件与自适应逐字显示继续保留。
 
 ## 下载什么
 
 | 文件 | 安装位置与用途 |
 | --- | --- |
-| `Codex-LAN-Enhanced-0.5.0-render.6-arm64.apk` | Android 9+ ARM64，应用名称「Codex LAN 增强版」 |
+| `Codex-LAN-Enhanced-0.5.0-render.7-arm64.apk` | Android 9+ ARM64 测试版；公开轻量包首次使用皎月连时从官网下载内核 |
 | `codex-lan-desktop-0.5.0-render.6.zip` | Windows x64，内含手机连接插件、Node / EasyTier 运行组件、安装器、实时聊天兼容桥和中文指南 |
 | `codex-lan-live-bridge-0.5.0-render.3.zip` | 已安装插件的用户可单独获取兼容桥，完整 Windows 包已包含它 |
 | `SHA256SUMS.txt` | 下载文件的 SHA256 校验值 |
@@ -32,6 +32,8 @@
 4. 打开电脑桌面 / 开始菜单的「手机连接设置」。选择本机网卡、默认端口 `9443`，设置允许访问的会话，**保存并启用**。
 5. 手机安装 APK。真实局域网可开启「局域网免扫码连接」，手机点击「查找局域网电脑」；皎月等虚拟网络同时开启「允许当前组网地址免扫码」，在手机直接输入自己的电脑虚拟 `IP:9443`。
 
+render.7 也可在手机连接引导或「设置 → 皎月连」中直接登录皎月连账号、选择电脑并点击「一键连接并进入聊天」。电脑端仍需运行皎月连、开启虚拟组网，并让插件监听电脑虚拟 IP。完整步骤见 [应用内皎月连](docs/NATPIERCE.md)。
+
 虚拟网络可能不转发搜索广播，搜不到时使用手动地址。需要显式核对身份时保留原版扫码配对。详细网络配置、字段含义、首次安装依赖和排错请看 [配置指南](docs/CONFIGURATION.md)。
 
 ## 增强内容
@@ -47,6 +49,7 @@
 | 代码 | 多语言高亮、代码复制、横向滚动；代码和普通美元价格不会误识别为公式 |
 | 离线渲染 | KaTeX / Marked / Highlight.js 与字体本地打包，无 CDN；深浅色主题，Markdown 文件同样支持 |
 | 免扫码 | 局域网广播发现与手工 IP 连接；主虚拟组网地址可单独开启，记住证书后自动连接 |
+| 内置皎月连接入 | 独立登录界面、电脑列表和识别码、记住目标、应用内 VPN；直接读取选中电脑的虚拟 IP，保留已配对证书 |
 | 桌面兼容 | 自动选择旧 IPC 或独立 Codex++ 实时聊天桥，保留已有会话和实时回复 |
 
 原版的聊天列表、离线语音、文件预览、后台同步等功能继续保留；不同 Codex 版本的审批等私有接口能力可能不同，兼容模式未支持的操作会提示在电脑处理。
@@ -66,7 +69,7 @@
 - 不限制上传扩展名、数量或容量；实际传输受手机和电脑可用存储、网络、系统与桌面协议能力影响，模型能否解析取决于模型和电脑可用工具。大文件可下载后交给其他应用打开，内置预览仍按格式控制解析资源。
 - Android 包名 `dev.codexlan.remote.render`，与原版同时安装；本发行的 render.1 → render.2 可覆盖升级。第三方自行签名构建不能直接覆盖本发行签名。
 - 这是已签名 debug APK，尚未做新版安卓 UI 真机验证。电脑端上传、连接和字节完整性已实际验证，未为了附件测试向真实模型发送消息。
-- 已运行 112 项 Node 测试和 80 项 Android 单元测试；发布流程进一步验证安装包内容与脚本。
+- render.7 已通过 91 项 Android 单元测试，覆盖隧道报文、账号隔离和配对变更保护。原电脑端 render.6 已通过 115 项 Node 测试；本次不改电脑协议。
 - 与 OpenAI 官方无隶属关系，私有桌面接口变化可能需要更新兼容桥。第三方依赖与上游授权说明见 [NOTICE](NOTICE.md)。
 
 ## 开发

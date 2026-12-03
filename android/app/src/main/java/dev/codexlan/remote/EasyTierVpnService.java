@@ -39,6 +39,7 @@ public final class EasyTierVpnService extends VpnService {
             worker=Executors.newSingleThreadScheduledExecutor();stopping=false;cleanupComplete=false;
         }
         if (running) return START_NOT_STICKY;
+        NatPierceVpnService.disconnect(this);
         running = true; state = "正在启动 EasyTier…";
         NotificationManager notifications = getSystemService(NotificationManager.class);
         NotificationChannel channel = new NotificationChannel("easytier", "EasyTier 运行提示（可关闭）", NotificationManager.IMPORTANCE_LOW);

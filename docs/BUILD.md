@@ -33,8 +33,11 @@ npm test
 | `-SigningKey` | 自己持续使用的本地调试签名，脚本使用默认 Android debug alias/password |
 | `-MavenRepository` | 复用已有 Maven 格式本地仓库 |
 | `-Offline` | 禁止 Gradle 网络解析；要求 Maven 依赖已完整缓存 |
+| `-NatPierceApk` | 提供已下载的、匹配固定 SHA256 的官方 v1.06 APK，构建包含皎月连组件的完整版；不提供则构建首次从官网下载的轻量版 |
 
 默认生成自己的本地 debug 签名；本仓库不公开 keystore、私钥或发行账号凭据。自行编译的 APK 使用自己的签名，通常不能覆盖已安装的发行 APK。当前提供的发行 APK 是签名的 debug 构建，保留了调试能力，不应视为加固的正式企业发行包。
+
+完整版的组件来源、哈希、使用方式与许可边界见 [皎月连接入](NATPIERCE.md)。两种构建均复用已有编译工具，不会重复下载 JDK / SDK / Gradle。
 
 ## Windows 插件
 

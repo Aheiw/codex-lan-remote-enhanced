@@ -13,3 +13,4 @@
 - Windows 插件运行包包含 Node.js、qrcode-generator、EasyTier、Wintun 的许可证和对应来源说明（`licenses/`）；组件未修改。
 - Codex++ 单独由用户从 [BigPizzaV3/CodexPlusPlus](https://github.com/BigPizzaV3/CodexPlusPlus) 安装。本仓库只附加独立兼容桥，能力发现方法参考其扩展运行时；未将 Codex++ 本体打包。
 - APK 使用的第三方代码及运行库按其各自条款提供；发布源码不包含个人签名密钥。
+- render.7 的皎月连接入代码独立编写，公开源码未包含 Moonlight 合体版或官方皎月连的反编译界面。运行时使用用户获取的官方 v1.06 APK 中的 Go / JNI 组件，固定版本与 SHA256 见 `docs/NATPIERCE.md`。官方公开的 Web 管理前端许可证不等于原生内核的再分发许可；公开 Release 提供首次从官网下载的轻量版。可选完整包构建供用户使用自己获取的 APK，向第三方分发前应核实官方授权。

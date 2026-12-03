@@ -6,6 +6,7 @@
     [string]$BuildRoot,
     [string]$SigningKey,
     [string]$MavenRepository,
+    [string]$NatPierceApk,
     [switch]$Offline
 )
 $ErrorActionPreference = 'Stop'
@@ -43,6 +44,11 @@ $taskArgs = @('-p',(Join-Path $taskRoot 'android'),'--project-cache-dir',(Join-P
     ('-PcodexSigningKey=' + [IO.Path]::GetFullPath($SigningKey).Replace('\','/')),
     ('-Pandroid.aapt2FromMavenOverride=' + (Join-Path $SdkPath 'build-tools\36.0.0\aapt2.exe').Replace('\','/')))
 if ($Offline) { $taskArgs += '--offline' }
+if ($NatPierceApk) {
+    if (-not (Test-Path -LiteralPath $NatPierceApk -PathType Leaf)) { throw '请用 -NatPierceApk 指定已下载的皎月连官方 v1.06 APK' }
+    if ((Get-FileHash -LiteralPath $NatPierceApk -Algorithm SHA256).Hash -ne 'CB59EE0A67E1866CE4C2F09559AF1AFDA7848754363F7131FE3650DF4AC6FF39') { throw '皎月连 APK 不符合已核验的官方 v1.06 哈希' }
+    $taskArgs += ('-PcodexNatPierceApk=' + [IO.Path]::GetFullPath($NatPierceApk).Replace('\','/'))
+}
 if ($MavenRepository) {
     $taskInit = Join-Path $BuildRoot 'reuse-repository.init.gradle'
     $taskRepositoryUri = ([Uri]([IO.Path]::GetFullPath($MavenRepository) + '\')).AbsoluteUri.Replace("'","%27")
@@ -66,6 +72,7 @@ New-Item -ItemType Directory -Force -Path $taskOutput | Out-Null
 $taskAppGradle = [IO.File]::ReadAllText((Join-Path $taskRoot 'android\app\build.gradle'))
 $taskVersion = [regex]::Match($taskAppGradle, "versionName\s+'([0-9A-Za-z.-]+)'").Groups[1].Value
 if (-not $taskVersion) { throw '无法读取 Android 版本号' }
-$taskApk = Join-Path $taskOutput ('Codex-LAN-Enhanced-' + $taskVersion + '-arm64.apk')
+$taskVariant = if ($NatPierceApk) { '-full' } else { '' }
+$taskApk = Join-Path $taskOutput ('Codex-LAN-Enhanced-' + $taskVersion + $taskVariant + '-arm64.apk')
 Copy-Item -LiteralPath (Join-Path $BuildRoot 'app\outputs\apk\debug\app-debug.apk') -Destination $taskApk -Force
 Write-Output $taskApk
