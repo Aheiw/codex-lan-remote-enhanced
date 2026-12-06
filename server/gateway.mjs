@@ -34,13 +34,51 @@ function reply(response, status, value) {
 }
 
 // No generic RPC proxy. Only explicitly configured chats and supported operations.
-export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', deviceName = 'Codex 电脑', deviceId, connectionAddresses = {}, lanNoPair = false, lanHost = '', directHosts = [], devices = [], saveDevices = async () => {}, pairingCode = randomBytes(16).toString('hex'), pairingTtlMs = 600000, now = Date.now }) {
+export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', deviceName = 'Codex 电脑', deviceId, connectionAddresses = {}, lanNoPair = false, lanHost = '', directHosts = [], devices = [], saveDevices = async () => {}, pairingCode = randomBytes(16).toString('hex'), pairingTtlMs = 600000, maxIdempotencyEntries = 2000, idempotencyTtlMs = 86400000, maxCommandBytes = 16 * 1024 * 1024, now = Date.now }) {
   const allowsDirect = request => lanNoPair && [lanHost,...directHosts].some(host => lanPeer(request.socket.remoteAddress,request.socket.localAddress,host));
   const sessions = new Map(devices.map(device => [device.tokenHash, device]));
   const syncWindows = new Map();
   const selections=new Map();
   let pairingUntil = now() + pairingTtlMs;
   const attempts = new Map(); const idempotency = new Map(); const locks = new Map();
+  const pruneIdempotency = current => {
+    for (const [entryKey, entry] of idempotency) {
+      if (entry.settled && current - entry.settledAt >= idempotencyTtlMs) idempotency.delete(entryKey);
+    }
+    if (idempotency.size < maxIdempotencyEntries) return;
+    for (const [entryKey, entry] of idempotency) {
+      if (entry.settled) {
+        idempotency.delete(entryKey);
+        if (idempotency.size < maxIdempotencyEntries) return;
+      }
+    }
+  };
+  const runIdempotent = (key, payloadHash, execute) => {
+    const current = now();
+    let operation = idempotency.get(key);
+    if (operation && operation.settled && current - operation.settledAt >= idempotencyTtlMs) {
+      idempotency.delete(key);
+      operation = undefined;
+    }
+    if (operation) {
+      if (operation.payloadHash !== payloadHash) throw fail(409, '操作编号已被其他请求使用');
+      idempotency.delete(key);
+      idempotency.set(key, operation);
+      return operation.promise;
+    }
+    pruneIdempotency(current);
+    if (idempotency.size >= maxIdempotencyEntries) throw fail(429, '并发操作过多，请稍后重试');
+    const entry = { payloadHash, settled: false, settledAt: 0, promise: null };
+    let pending;
+    try { pending = Promise.resolve(execute()); }
+    catch (error) { pending = Promise.reject(error); }
+    entry.promise = pending.finally(() => {
+      entry.settled = true;
+      entry.settledAt = now();
+    });
+    idempotency.set(key, entry);
+    return entry.promise;
+  };
   let persistence = Promise.resolve();
   const mutateSessions = change => {
     const operation = persistence.catch(() => {}).then(async () => {
@@ -102,7 +140,7 @@ export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', d
       sessions.get(sessionHash).lastSeen = now();
       if (url.pathname === '/v1/upload' && ['POST','DELETE'].includes(request.method)) {
         if(!uploadStore)throw fail(503,'电脑端尚未启用附件上传');
-        const threadId=url.searchParams.get('threadId'),thread=bridge.snapshot().find(row=>row.id===threadId);
+        const threadId=url.searchParams.get('threadId'),thread=bridge.thread?bridge.thread(threadId):bridge.snapshot().find(row=>row.id===threadId);
         if(!thread||thread.writable===false)throw fail(403,'此聊天未授权上传附件');
         if(request.method==='DELETE'){reply(response,200,await uploadStore.discard(url.searchParams.get('id'),sessionHash,threadId));return;}
         if(!request.headers['content-type']?.startsWith('application/octet-stream'))throw fail(415,'文件上传需要二进制请求');
@@ -110,7 +148,8 @@ export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', d
         reply(response,200,{file});return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/file') {
-        const thread=bridge.snapshot().find(thread=>thread.id===url.searchParams.get('threadId'));
+        const threadId=url.searchParams.get('threadId');
+        const thread=bridge.thread?bridge.thread(threadId):bridge.snapshot().find(thread=>thread.id===threadId);
         if(!thread)throw fail(403,'聊天不在授权范围内');
         const reference=findChatFile(thread,url.searchParams.get('id'));
         if(fileReads>=2)throw fail(429,'文件正在读取，请稍后重试');
@@ -139,10 +178,14 @@ export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', d
         const input=await body(request),id=request.headers['idempotency-key'];
         if(typeof input.baseThreadId!=='string'||input.name!==undefined&&(typeof input.name!=='string'||input.name.length>80))throw fail(400,'请选择项目，会话名称最多 80 字符');
         if(typeof id!=='string'||!/^[a-zA-Z0-9-]{16,80}$/.test(id))throw fail(400,'缺少有效操作编号');
-        const key=`${sessionHash}:${id}`,payloadHash=hash(JSON.stringify({operation:'new-thread',...input}));let operation=idempotency.get(key);
-        if(operation&&operation.payloadHash!==payloadHash)throw fail(409,'操作编号已被其他请求使用');
-        if(!operation){if(idempotency.size>=2000)throw fail(429,'操作缓存已满，请重启服务');operation={payloadHash,promise:Promise.resolve().then(()=>{if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');return bridge.createThread(input);})};idempotency.set(key,operation);}
-        try{const created=await operation.promise;selections.set(sessionHash,created.id);reply(response,200,created);}catch(error){throw fail(error.status||409,error.message);}return;
+        const key=`${sessionHash}:${id}`,payloadHash=hash(JSON.stringify({operation:'new-thread',...input}));
+        try{
+          const created=await runIdempotent(key,payloadHash,async()=>{
+            if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');
+            return bridge.createThread(input);
+          });
+          selections.set(sessionHash,created.id);reply(response,200,created);
+        }catch(error){throw fail(error.status||409,error.message);}return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/history') {
         if(historyReads>=2)throw fail(429,'历史正在同步，请稍后重试');historyReads++;
@@ -154,7 +197,8 @@ export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', d
       }
       if (request.method === 'GET' && url.pathname === '/v1/models') {
         const threadId=url.searchParams.get('threadId');
-        if(!bridge.snapshot().some(thread=>thread.id===threadId))throw fail(403,'聊天不在授权范围内');
+        const known = bridge.hasThread ? bridge.hasThread(threadId) : bridge.snapshot().some(thread=>thread.id===threadId);
+        if(!known)throw fail(403,'聊天不在授权范围内');
         try{reply(response,200,await bridge.modelOptions(threadId));}catch(error){throw fail(400,error.message);}return;
       }
       if (request.method === 'POST' && url.pathname === '/v1/select') {
@@ -181,37 +225,39 @@ export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', d
         return;
       }
       if (request.method === 'POST' && url.pathname === '/v1/command') {
-        const input = await body(request,Infinity);
+        const input = await body(request, maxCommandBytes);
         if (typeof input.threadId !== 'string' || !['start', 'steer', 'queue', 'queue-remove', 'queue-resume', 'interrupt', 'approve', 'model', 'answer'].includes(input.op)) throw fail(400, '不支持的操作');
         if(input.op==='queue-resume'&&(typeof input.messageId!=='string'||!input.messageId||input.messageId.length>160))throw fail(400,'缺少队列消息编号');
         if (['start', 'steer','queue'].includes(input.op) && (typeof input.text !== 'string' || input.text.length > 16000 || !input.text.trim() && !input.attachments?.length)) throw fail(400, '请输入消息或选择附件，文字最多 16000 字符');
         if(input.attachments!==undefined&&(!['start','steer','queue'].includes(input.op)||!Array.isArray(input.attachments)||input.attachments.some(id=>typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id))))throw fail(400,'附件列表无效');
-        if (!bridge.snapshot().some(thread => thread.id === input.threadId)) throw fail(403, '聊天不在授权范围内');
+        const known = bridge.hasThread ? bridge.hasThread(input.threadId) : bridge.snapshot().some(thread => thread.id === input.threadId);
+        if (!known) throw fail(403, '聊天不在授权范围内');
         const id = request.headers['idempotency-key'];
         if (typeof id !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(id)) throw fail(400, '缺少有效操作编号');
         const key = `${sessionHash}:${id}`;
         const payloadHash = hash(JSON.stringify(input));
-        let operation = idempotency.get(key);
-        if (operation && operation.payloadHash !== payloadHash) throw fail(409, '操作编号已被其他请求使用');
-        if (!operation) {
-          if (idempotency.size >= 2000) throw fail(429, '操作缓存已满，请重启服务');
-          const prior = locks.get(input.threadId) || Promise.resolve();
-          operation = { payloadHash, promise: prior.catch(() => {}).then(async () => {
-            if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
-            const action = { at: new Date().toISOString(), deviceName: sessions.get(sessionHash)?.name,
-              threadId: input.threadId, op: input.op, requestId: input.requestId, decision: input.decision };
-            try {
-              let command=input;
-              if(input.attachments?.length){if(!uploadStore)throw fail(503,'电脑端尚未启用附件上传');const files=await uploadStore.resolve(input.attachments,sessionHash,input.threadId);await uploadStore.commit(files);command={...input,attachments:files};}
-              const result = await bridge.command(input.threadId, command);
-              server.emit('controlAction', { ...action, ok: true }); return result;
-            } catch (error) { server.emit('controlAction', { ...action, ok: false }); throw error; }
-          }) };
-          idempotency.set(key, operation);
-          locks.set(input.threadId, operation.promise);
-          // Both success and failure stay cached: an uncertain mutation is not replayed.
+        try {
+          // Both success and failure stay cached until TTL or LRU eviction: an uncertain mutation is not replayed.
+          const result = await runIdempotent(key, payloadHash, () => {
+            const prior = locks.get(input.threadId) || Promise.resolve();
+            const queued = prior.catch(() => {}).then(async () => {
+              if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
+              const action = { at: new Date().toISOString(), deviceName: sessions.get(sessionHash)?.name,
+                threadId: input.threadId, op: input.op, requestId: input.requestId, decision: input.decision };
+              try {
+                let command=input;
+                if(input.attachments?.length){if(!uploadStore)throw fail(503,'电脑端尚未启用附件上传');const files=await uploadStore.resolve(input.attachments,sessionHash,input.threadId);await uploadStore.commit(files);command={...input,attachments:files};}
+                const outcome = await bridge.command(input.threadId, command);
+                server.emit('controlAction', { ...action, ok: true }); return outcome;
+              } catch (error) { server.emit('controlAction', { ...action, ok: false }); throw error; }
+            }).finally(() => {
+              if (locks.get(input.threadId) === queued) locks.delete(input.threadId);
+            });
+            locks.set(input.threadId, queued);
+            return queued;
+          });
+          reply(response, 200, result);
         }
-        try { reply(response, 200, await operation.promise); }
         catch (error) { throw fail(error.status || 409, error.message); }
         return;
       }

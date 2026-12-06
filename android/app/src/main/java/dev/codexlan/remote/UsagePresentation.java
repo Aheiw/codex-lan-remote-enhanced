@@ -19,11 +19,15 @@ final class UsagePresentation {
     static String percent(JSONObject window) {
         float value=remaining(window);return value<0?"暂不可用":Math.round(value)+"% 剩余";
     }
-    static String connection(JSONObject state,JSONObject thread,String message) {
+    static String connection(JSONObject state,JSONObject thread,SessionService.ConnectionPhase phase) {
         if(state==null)return "connecting";
-        if(!state.optBoolean("online"))return message!=null&&(message.contains("中断")||message.contains("失败")||message.contains("无法"))?"error":"offline";
+        if(!state.optBoolean("online"))return phase==SessionService.ConnectionPhase.ERROR?"error":"offline";
         if(thread==null||!thread.optBoolean("ready"))return "waiting";
         if((thread.optJSONArray("approvals")!=null&&thread.optJSONArray("approvals").length()>0)||(thread.optJSONArray("questions")!=null&&thread.optJSONArray("questions").length()>0))return "waiting";
         return MobileState.activeTurnId(thread).isEmpty()?"connected":"busy";
+    }
+    static String connection(JSONObject state,JSONObject thread,String message) {
+        SessionService.ConnectionPhase phase=message!=null&&(message.contains("中断")||message.contains("失败")||message.contains("无法"))?SessionService.ConnectionPhase.ERROR:SessionService.ConnectionPhase.IDLE;
+        return connection(state,thread,phase);
     }
 }

@@ -13,6 +13,7 @@ import java.util.concurrent.Executors;
 
 /** Owns background sync; the Activity renders this snapshot or the encrypted cache. */
 public final class SessionService extends Service {
+    enum ConnectionPhase { IDLE, CONNECTING, CONNECTED, ERROR }
     static final String UPDATE = "dev.codexlan.remote.STATE_CHANGED";
     static final String USAGE_UPDATE = "dev.codexlan.remote.USAGE_CHANGED";
     static volatile JSONObject usage;
@@ -22,6 +23,7 @@ public final class SessionService extends Service {
     private volatile long usageFetchedAt;
     private volatile RemoteApi usageApi;
     static volatile JSONObject latest;
+    static volatile ConnectionPhase phase = ConnectionPhase.IDLE;
     static volatile String message = "尚未连接";
     private volatile boolean stopped, started;
     private volatile String selection = "";
@@ -33,14 +35,21 @@ public final class SessionService extends Service {
     private final java.util.concurrent.atomic.AtomicBoolean cacheWriting=new java.util.concurrent.atomic.AtomicBoolean();
     private final java.util.concurrent.atomic.AtomicReference<String> pendingCache=new java.util.concurrent.atomic.AtomicReference<>();
     static volatile String cacheFailure="";
+    private void syncConnectedMessage() {
+        if (phase != ConnectionPhase.CONNECTED) return;
+        message = cacheFailure.isEmpty() ? "已连接" : "已连接，但本地历史保存失败（" + cacheFailure + "）";
+    }
     private void saveHistory(){
-        try{synchronized(stateLock){if(latest==null)return;String snapshot=latest.toString();if(snapshot==null)throw new Exception("历史快照正在变化");pendingCache.set(snapshot);}}
+        JSONObject current;
+        synchronized(stateLock){current=latest;}
+        if(current==null)return;
+        try{String snapshot=current.toString();if(snapshot==null)throw new Exception("历史快照正在变化");pendingCache.set(snapshot);}
         catch(Exception error){cacheFailure=error.getClass().getSimpleName();return;}
         flushHistory();
     }
     private void flushHistory(){
         if(cacheWorker.isShutdown()||!cacheWriting.compareAndSet(false,true))return;
-        cacheWorker.execute(()->{try{String snapshot;while((snapshot=pendingCache.getAndSet(null))!=null){try{cache.save(snapshot);cacheFailure="";if(message.startsWith("已连接，但本地历史保存失败"))message="已连接";}catch(Exception error){cacheFailure=error.getClass().getSimpleName();if(message.startsWith("已连接"))message="已连接，但本地历史保存失败（"+cacheFailure+"）";}if(!stopped)broadcast();}}
+        cacheWorker.execute(()->{try{String snapshot;while((snapshot=pendingCache.getAndSet(null))!=null){try{cache.save(snapshot);cacheFailure="";syncConnectedMessage();}catch(Exception error){cacheFailure=error.getClass().getSimpleName();syncConnectedMessage();}if(!stopped)broadcast();}}
             finally{cacheWriting.set(false);if(pendingCache.get()!=null&&!cacheWorker.isShutdown())flushHistory();}});
     }
     private final ExecutorService catalogWorker=Executors.newSingleThreadExecutor();
@@ -79,7 +88,7 @@ public final class SessionService extends Service {
                 if(saved==null || !api.fingerprint.equals(saved.optString("fingerprint")))throw new Exception("切换地址需要相同电脑身份");
                 if(!ConnectionProfile.matches(saved,api.address,api.fingerprint,api.token)){
                     RemoteApi replacement=new RemoteApi(saved.getString("address"),saved.getString("fingerprint"),saved.getString("token"));
-                    api=replacement;refreshVersion++;message="正在同步电脑会话…";
+                    api=replacement;refreshVersion++;phase=ConnectionPhase.CONNECTING;message="正在同步电脑会话…";
                 }
                 if("switch-address".equals(intent.getAction())&&"lan".equals(intent.getStringExtra("networkMode"))){EasyTierVpnService.disconnect(this);NatPierceVpnService.disconnect(this);}
             }
@@ -93,9 +102,14 @@ public final class SessionService extends Service {
                 notifications = new ChatNotifications(this, api.fingerprint);
                 if (Build.VERSION.SDK_INT >= 34) startForeground(8, notifications.background(), ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
                 else startForeground(8, notifications.background());
-                started = true; worker.execute(this::poll);
+                started = true;
+                if (latest.optJSONArray("threads") != null) broadcast();
+                worker.execute(this::poll);
             }
-            if (intent.hasExtra("threadId") && !intent.getStringExtra("threadId").equals(selection)) { selection = intent.getStringExtra("threadId");recoveredSelectionFrom=""; refreshVersion++; }
+            if (intent.hasExtra("threadId") && !intent.getStringExtra("threadId").equals(selection)) {
+                selection = intent.getStringExtra("threadId");recoveredSelectionFrom=""; refreshVersion++;
+                synchronized(stateLock){if(latest!=null)latest.put("selectedThreadId",selection);}
+            }
             if ("refresh".equals(intent.getAction())) refreshVersion++;
             // A refresh wakes only the read poll, never an approval submission.
             if (beforeRefresh!=refreshVersion) cancelPoll();
@@ -110,7 +124,7 @@ public final class SessionService extends Service {
                     broadcast();
                 });
             }
-        } catch (Exception error) { message = "后台同步启动失败："+ConnectionFailure.describe(error);broadcast();stopSelf(); }
+        } catch (Exception error) { phase = ConnectionPhase.ERROR; message = "后台同步启动失败："+ConnectionFailure.describe(error);broadcast();stopSelf(); }
         return START_NOT_STICKY;
     }
     private void broadcast() { sendBroadcast(new Intent(UPDATE).setPackage(getPackageName())); }
@@ -138,32 +152,39 @@ public final class SessionService extends Service {
             }
         }catch(Exception ignored){}return false;
     }
+    private static final int MAX_PREFETCH_THREADS = 40;
     private void refreshCatalog(RemoteApi owner,long epoch){
         if(stopped||System.currentTimeMillis()-catalogFetchedAt<30000||!catalogLoading.compareAndSet(false,true))return;
         catalogWorker.execute(()->{RemoteApi channel=owner.readChannel();catalogApi=channel;try{
             JSONArray rows=channel.call("GET","/v1/threads",null,null).getJSONArray("threads");
             if(!stopped&&owner==api){
                 catalogRows=rows;
-                synchronized(stateLock){latest=new JSONObject(latest.toString()).put("catalog",rows);}
+                java.util.Map<String,JSONObject> cachedById=new java.util.HashMap<>();
+                synchronized(stateLock){
+                    latest=MobileState.copyFields(latest).put("catalog",rows);
+                    JSONArray chats=latest.optJSONArray("threads");
+                    if(chats!=null)for(int j=0;j<chats.length();j++){JSONObject item=chats.optJSONObject(j);if(item!=null)cachedById.put(item.optString("id"),item);}
+                }
                 if((selection==null||selection.isEmpty())&&rows.length()>0){selection=rows.getJSONObject(0).getString("id");refreshVersion++;cancelPoll();}
                 broadcast();
-                for(int i=0;i<rows.length()&&!stopped&&owner==api&&epoch==refreshVersion&&selectedSynchronized();i++){
-                    JSONObject row=rows.getJSONObject(i);String id=row.getString("id");JSONObject cached=null;JSONArray chats=latest.optJSONArray("threads");
-                    if(chats!=null)for(int j=0;j<chats.length();j++)if(id.equals(chats.getJSONObject(j).optString("id"))){cached=chats.getJSONObject(j);break;}
+                int fetched=0,limit=Math.min(rows.length(),MAX_PREFETCH_THREADS);
+                for(int i=0;i<limit&&!stopped&&owner==api&&epoch==refreshVersion&&selectedSynchronized();i++){
+                    JSONObject row=rows.getJSONObject(i);String id=row.getString("id");JSONObject cached=cachedById.get(id);
                     if(cached!=null&&(id.equals(selection)&&cached.optBoolean("ready")||cached.optBoolean("historyReady")&&cached.optLong("historyUpdatedAt",-1)==row.optLong("updatedAt")))continue;
                     try{
                         JSONObject history=channel.call("GET","/v1/history?threadId="+java.net.URLEncoder.encode(id,"UTF-8"),null,null).getJSONObject("thread");
                         if(stopped||owner!=api||epoch!=refreshVersion)break;
                         synchronized(stateLock){latest=MobileState.mergeHistory(latest,history).put("catalog",rows);}
-                        if(i%5==0){saveHistory();broadcast();}
+                        fetched++;
+                        if(fetched%10==0){saveHistory();broadcast();}
                     }catch(Exception unavailable){if(unavailable.getMessage()!=null&&unavailable.getMessage().contains("不支持"))break;}
                 }
-                if(!stopped&&owner==api){saveHistory();broadcast();}
+                if(fetched>0&&!stopped&&owner==api){saveHistory();broadcast();}
             }
         }catch(Exception ignored){}finally{if(owner==api&&epoch==refreshVersion)catalogFetchedAt=System.currentTimeMillis();channel.cancel();catalogApi=null;catalogLoading.set(false);}});
     }
     private void poll() {
-        String version = "", opened = ""; long savedAt = 0, refreshed = refreshVersion;
+        String version = "", opened = "", savedVersion = ""; long savedAt = 0, refreshed = refreshVersion;
         JSONArray cachedCatalog=latest.optJSONArray("catalog");if(cachedCatalog!=null)catalogRows=cachedCatalog;
         while (!stopped) {
             long epoch=refreshVersion;String requestedSelection=selection;RemoteApi owner=api;
@@ -183,7 +204,7 @@ public final class SessionService extends Service {
                         // Only recover when the server's authorized catalog no longer contains it.
                         if(MobileState.catalogContains(available,desired))throw error;
                         String replacement=MobileState.replacementSelection(available,desired);catalogRows=available;recoveredSelectionFrom=desired;selection=replacement;
-                        refreshVersion++;synchronized(stateLock){latest=new JSONObject(latest.toString()).put("catalog",available).put("selectedThreadId",replacement).put("recoveredSelectionFrom",desired).put("online",true);}saveHistory();broadcast();version="";opened="";continue;
+                        refreshVersion++;synchronized(stateLock){latest=MobileState.copyFields(latest).put("catalog",available).put("selectedThreadId",replacement).put("recoveredSelectionFrom",desired).put("online",true);}saveHistory();broadcast();version="";opened="";continue;
                     }
                     version = "";
                 }
@@ -196,10 +217,10 @@ public final class SessionService extends Service {
                     if((selection==null||selection.isEmpty())&&recoveredSelectionFrom.isEmpty()){JSONArray threads=merged.optJSONArray("threads");if(threads!=null&&threads.length()>0)selection=threads.getJSONObject(0).getString("id");}
                     merged.put("selectedThreadId",selection).put("recoveredSelectionFrom",recoveredSelectionFrom).put("catalog",catalogRows).put("online",true).put("computer",api.fingerprint);latest=merged;}
                 JSONArray arrived=incoming.optJSONArray("threads");if(arrived!=null)for(int i=0;i<arrived.length();i++){JSONObject row=arrived.getJSONObject(i);if(selection.equals(row.optString("id"))&&row.optBoolean("historyReady")){if(foregroundSyncedEpoch!=epoch||!selection.equals(foregroundSyncedSelection))catalogFetchedAt=0;foregroundSyncedEpoch=epoch;foregroundSyncedSelection=selection;break;}}
-                notifications.update(previous, merged); message = "已连接";rememberConnectedLan(owner);
+                notifications.update(previous, merged); phase = ConnectionPhase.CONNECTED; syncConnectedMessage(); rememberConnectedLan(owner);
                 NatPierceVpnService.syncState(owner.address,true,"");
-                if (MobileState.alerts(previous, merged).length() > 0 || System.currentTimeMillis() - savedAt > 2000) {
-                    saveHistory(); savedAt = System.currentTimeMillis();
+                if (MobileState.alerts(previous, merged).length() > 0 || (!version.equals(savedVersion) && System.currentTimeMillis() - savedAt > 2000)) {
+                    saveHistory(); savedAt = System.currentTimeMillis(); savedVersion = version;
                 }
                 // One brief success notice per sync session; polling/reconnection never reposts it.
                 if (!connectionAnnounced) { connectionAnnounced = true; notifications.connected(); }
@@ -209,7 +230,7 @@ public final class SessionService extends Service {
                 if(MobileState.pollObsolete(epoch,refreshVersion,requestedSelection,selection,owner==api)){version="";opened="";continue;}
                 if(tryRememberedAddress(owner)){version="";opened="";continue;}
                 try { synchronized(stateLock){latest=MobileState.offline(latest);}notifications.disconnected(); } catch (Exception ignored) {}
-                message = ConnectionFailure.describe(error);NatPierceVpnService.syncState(owner.address,false,message); broadcast();
+                phase = ConnectionPhase.ERROR; message = ConnectionFailure.describe(error);NatPierceVpnService.syncState(owner.address,false,message); broadcast();
                 try { Thread.sleep(2000); } catch (InterruptedException ignored) { break; }
                 version = ""; opened = "";
             } finally { synchronized(pollLock){if(pollApi==polling)pollApi=null;}if(polling!=null)polling.cancel(); }
@@ -220,7 +241,7 @@ public final class SessionService extends Service {
         usageWorker.execute(()->{RemoteApi channel=owner.readChannel();usageApi=channel;try{
             JSONObject value=channel.call("GET","/v1/usage",null,null);
             if(!stopped&&owner==api){usage=value;usageComputer=owner.fingerprint;sendBroadcast(new Intent(USAGE_UPDATE).setPackage(getPackageName()));}
-        }catch(Exception ignored){if(!stopped&&owner==api){if(usage!=null)try{usage=new JSONObject(usage.toString()).put("stale",true);}catch(Exception unused){}sendBroadcast(new Intent(USAGE_UPDATE).setPackage(getPackageName()));} }
+        }catch(Exception ignored){if(!stopped&&owner==api){if(usage!=null)try{usage=MobileState.copyFields(usage).put("stale",true);}catch(Exception unused){}sendBroadcast(new Intent(USAGE_UPDATE).setPackage(getPackageName()));} }
         finally{if(owner==api)usageFetchedAt=System.currentTimeMillis();channel.cancel();usageApi=null;usageLoading.set(false);}});
     }
     @Override public void onDestroy() {
@@ -228,6 +249,6 @@ public final class SessionService extends Service {
         try{if(networkCallback!=null)getSystemService(android.net.ConnectivityManager.class).unregisterNetworkCallback(networkCallback);}catch(Exception ignored){}
         stopped = true;cancelPoll(); if (api != null) api.cancel(); if (notifications != null) notifications.disconnected();
         try { if (latest != null) latest = MobileState.offline(latest); if (cache != null && latest != null) saveHistory(); } catch (Exception ignored) {}
-        if(usageApi!=null)usageApi.cancel();usageWorker.shutdownNow();if(catalogApi!=null)catalogApi.cancel();catalogWorker.shutdownNow();worker.shutdownNow();cacheWorker.shutdown(); stopForeground(STOP_FOREGROUND_REMOVE); message = "后台同步已停止"; broadcast(); super.onDestroy();
+        if(usageApi!=null)usageApi.cancel();usageWorker.shutdownNow();if(catalogApi!=null)catalogApi.cancel();catalogWorker.shutdownNow();worker.shutdownNow();cacheWorker.shutdown(); stopForeground(STOP_FOREGROUND_REMOVE); phase = ConnectionPhase.IDLE; message = "后台同步已停止"; broadcast(); super.onDestroy();
     }
 }

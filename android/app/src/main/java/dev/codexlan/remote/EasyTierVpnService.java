@@ -16,8 +16,11 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 public final class EasyTierVpnService extends VpnService {
+    public enum Status { DISCONNECTED, CONNECTING, CONNECTED, ERROR }
+    public static volatile Status status = Status.DISCONNECTED;
     public static volatile String state = "未连接";
     public static volatile boolean running;
+    public static boolean isReady() { return running && status == Status.CONNECTED; }
     private static volatile EasyTierVpnService instance;
     private ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private ParcelFileDescriptor tun;
@@ -32,7 +35,7 @@ public final class EasyTierVpnService extends VpnService {
     @Override public void onCreate(){super.onCreate();instance=this;}
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent == null || "stop".equals(intent.getAction())) { stopNetwork("已断开"); return START_NOT_STICKY; }
+        if (intent == null || "stop".equals(intent.getAction())) { stopNetwork(Status.DISCONNECTED, "已断开"); return START_NOT_STICKY; }
         if(stopping){
             if(!cleanupComplete)return START_NOT_STICKY;
             // The system may retain its VPN binding after disconnection.
@@ -40,7 +43,7 @@ public final class EasyTierVpnService extends VpnService {
         }
         if (running) return START_NOT_STICKY;
         NatPierceVpnService.disconnect(this);
-        running = true; state = "正在启动 EasyTier…";
+        running = true; status = Status.CONNECTING; state = "正在启动 EasyTier…";
         NotificationManager notifications = getSystemService(NotificationManager.class);
         NotificationChannel channel = new NotificationChannel("easytier", "EasyTier 运行提示（可关闭）", NotificationManager.IMPORTANCE_LOW);
         channel.setShowBadge(false); channel.setSound(null, null); channel.enableVibration(false);
@@ -56,9 +59,9 @@ public final class EasyTierVpnService extends VpnService {
                 if (stopping) return;
                 // Never log config or native error strings: they may contain network credentials.
                 if (EasyTierJNI.INSTANCE.parseConfig(profile.toml()) != 0 || EasyTierJNI.INSTANCE.runNetworkInstance(profile.toml()) != 0) throw new Exception();
-                nativeStarted = true; startedAt = System.currentTimeMillis(); state = "正在等待虚拟网络…";
+                nativeStarted = true; startedAt = System.currentTimeMillis(); status = Status.CONNECTING; state = "正在等待虚拟网络…";
                 worker.scheduleWithFixedDelay(this::monitor, 0, 3, TimeUnit.SECONDS);
-            } catch (Throwable error) { stopNetwork("EasyTier 启动失败，请检查配置和原生库兼容性"); }
+            } catch (Throwable error) { stopNetwork(Status.ERROR, "EasyTier 启动失败，请检查配置和原生库兼容性"); }
         });
         return START_NOT_STICKY;
     }
@@ -76,13 +79,14 @@ public final class EasyTierVpnService extends VpnService {
             JSONObject map = new JSONObject(EasyTierJNI.INSTANCE.collectNetworkInfos()).optJSONObject("map");
             JSONObject instance = map == null ? null : map.optJSONObject(EasyTierProfile.INSTANCE);
             if (instance == null || !instance.optBoolean("running")) {
-                if (System.currentTimeMillis() - startedAt > 30000) { stopNetwork("EasyTier 实例未就绪，请检查配置"); }
+                if (System.currentTimeMillis() - startedAt > 30000) { stopNetwork(Status.ERROR, "EasyTier 实例未就绪，请检查配置"); }
                 return;
             }
             JSONObject node = instance.optJSONObject("my_node_info");
             if (node == null || node.optJSONObject("virtual_ipv4") == null) {
+                status = Status.CONNECTING;
                 state=profile.dhcp?"正在自动分配虚拟 IP…":"正在等待虚拟地址…";
-                if(System.currentTimeMillis()-startedAt>60000)stopNetwork("未获得虚拟地址，请检查网络节点及电脑是否在线");
+                if(System.currentTimeMillis()-startedAt>60000)stopNetwork(Status.ERROR, "未获得虚拟地址，请检查网络节点及电脑是否在线");
                 return;
             }
             EasyTierProfile assigned=profile.assigned(node.getJSONObject("virtual_ipv4"));
@@ -100,33 +104,35 @@ public final class EasyTierVpnService extends VpnService {
                 tunCidr=cidr;
             }
             int peers = instance.optJSONArray("routes") == null ? 0 : instance.optJSONArray("routes").length();
+            status = Status.CONNECTED;
             state = "虚拟接口 " + cidr + (profile.dhcp?" · DHCP":"") + " · 路由节点 " + peers;
             if (!state.equals(notifiedState)) {
                 notifiedState = state;
                 getSystemService(NotificationManager.class).notify(7, notification());
             }
-        } catch (Throwable error) { stopNetwork("虚拟网络连接异常，请检查配置后重连"); }
+        } catch (Throwable error) { stopNetwork(Status.ERROR, "虚拟网络连接异常，请检查配置后重连"); }
     }
     public static void disconnect(android.content.Context context){
         EasyTierVpnService service=instance;
-        if(service!=null)service.stopNetwork("已断开");
+        if(service!=null)service.stopNetwork(Status.DISCONNECTED, "已断开");
         else context.stopService(new Intent(context,EasyTierVpnService.class));
     }
-    private synchronized void stopNetwork(String finalState){
-        if(stopping)return;stopping=true;running=false;
+    private synchronized void stopNetwork(Status nextStatus, String finalState){
+        if(stopping)return;stopping=true;running=false;status=nextStatus;
         // Android binds active VPN services. Release the native-owned duplicate
         // and our TUN before stopSelf, otherwise onDestroy may never be called.
         worker.execute(()->{
             try{if(nativeStarted)EasyTierJNI.INSTANCE.retainNetworkInstance(null);}catch(Throwable ignored){}
             try{if(tun!=null)tun.close();}catch(Exception ignored){}
-            tun=null;tunCidr="";nativeStarted=false;state=finalState;
+            tun=null;tunCidr="";nativeStarted=false;status=nextStatus;state=finalState;
             new android.os.Handler(getMainLooper()).post(()->{stopForeground(STOP_FOREGROUND_REMOVE);cleanupComplete=true;stopSelf();});
         });
         worker.shutdown();
     }
-    @Override public void onRevoke(){stopNetwork("VPN 授权已撤销");}
+    @Override public void onRevoke(){stopNetwork(Status.ERROR, "VPN 授权已撤销");}
     @Override public void onDestroy(){
-        stopNetwork(state.startsWith("虚拟接口")||state.startsWith("正在")?"已断开":state);
+        if (status == Status.CONNECTED || status == Status.CONNECTING) stopNetwork(Status.DISCONNECTED, "已断开");
+        else stopNetwork(status, state);
         if(instance==this)instance=null;
         super.onDestroy();
     }

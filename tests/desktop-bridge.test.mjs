@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { DesktopBridge } from '../server/desktop-bridge.mjs';
+import { mobileStateWindow } from '../server/state-sync.mjs';
 import {pendingQuestions} from '../server/user-questions.mjs';
 
 class Client extends EventEmitter {
@@ -174,4 +175,48 @@ test('current turn comes from the live owner, never an unfinished history snapsh
   assert.equal(bridge.snapshot()[0].activeTurnId, 'actual-turn');
   client.emit('disconnected');
   assert.equal(bridge.snapshot()[0].activeTurnId, '');
+});
+test('snapshot reuses unchanged entry projections and invalidates on updates', async t => {
+  const { bridge, client } = fixture([{ id: 'active' }, { id: 'other' }]);
+  t.after(() => bridge.close());
+  await bridge.connect();
+  const first = bridge.snapshot();
+  const second = bridge.snapshot();
+  assert.equal(first[0], second[0]);
+  assert.equal(first[1], second[1]);
+  assert.equal(bridge.hasThread('active'), true);
+  assert.equal(bridge.hasThread('missing'), false);
+  assert.equal(bridge.thread('active'), first[0]);
+  assert.equal(bridge.thread('missing'), undefined);
+
+  client.emit('threadState', {
+    conversationId: 'active',
+    change: { type: 'snapshot', revision: 5, conversationState: { turns: [{ turnId: 't2', status: 'completed', items: [] }], requests: [] } },
+  });
+  const third = bridge.snapshot();
+  assert.notEqual(third[0], first[0]);
+  assert.equal(third[1], first[1]);
+});
+
+test('re-opening an already hydrated thread keeps historyReady and existing turns intact', async t => {
+  const { bridge } = fixture([{ id: 'active' }]);
+  t.after(() => bridge.close());
+  await bridge.connect();
+  const before = bridge.thread('active');
+  assert.equal(before.historyReady, true);
+  assert.ok(before.turns.length > 0);
+  await bridge.openThread('active');
+  const after = bridge.thread('active');
+  assert.equal(after.historyReady, true);
+  assert.ok(after.turns.length > 0);
+});
+
+test('mobileStateWindow omits turnOrder for unhydrated empty snapshots', () => {
+  const unhydrated = [{ id: 'chat', ready: false, historyReady: false, metadataOnly: false, turns: [] }];
+  const first = mobileStateWindow(unhydrated, null, 1, '');
+  assert.equal('turnOrder' in first.payload.threads[0], false);
+
+  const hydrated = [{ id: 'chat', ready: true, historyReady: true, metadataOnly: false, turns: [{ id: 't1', status: 'completed' }] }];
+  const second = mobileStateWindow(hydrated, first.baseline, 2, '1');
+  assert.deepEqual(second.payload.threads[0].turnOrder, ['t1']);
 });

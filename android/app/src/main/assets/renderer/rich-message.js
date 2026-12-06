@@ -76,10 +76,23 @@
     }
     const result=document.createDocumentFragment();for(const child of template.content.childNodes)result.append(clean(child));return result;
   }
+  const mathCache=new Map(),hljsCache=new Map();
+  function cacheGet(cache,key){if(!cache.has(key))return undefined;const value=cache.get(key);cache.delete(key);cache.set(key,value);return value;}
+  function cacheSet(cache,key,value,limit){if(cache.has(key))cache.delete(key);else if(cache.size>=limit)cache.delete(cache.keys().next().value);cache.set(key,value);}
   function copy(value){if(root.CodexNative?.copyCode)root.CodexNative.copyCode(value);else root.navigator?.clipboard?.writeText(value).catch(()=>{});}
-  function button(label,value){const node=document.createElement('button');node.type='button';node.textContent=label;node.addEventListener('click',()=>{copy(value);node.textContent='已复制';setTimeout(()=>node.textContent=label,1000);});return node;}
-  let version=0;
-  function notifyHeight(){const height=Math.max(1,Math.ceil(document.getElementById('content').getBoundingClientRect().height));root.CodexNative?.heightChanged(height,version);}
+  function button(label,value){const node=document.createElement('button');node.type='button';node.textContent=label;node.addEventListener('click',()=>{copy(typeof value==='function'?value():value);node.textContent='已复制';setTimeout(()=>node.textContent=label,1000);});return node;}
+  function extractPlain(node,inVisual=false){
+    if(node.nodeType===3)return node.nodeValue||'';
+    if(node.nodeType!==1)return '';
+    const list=node.classList;
+    if(list&&(list.contains('message-copy')||list.contains('code-bar')))return '';
+    if(inVisual&&node.tagName==='PRE'&&node.hidden)return '';
+    if(node.hasAttribute('data-latex'))return node.getAttribute('data-latex')||'';
+    const nextVisual=inVisual||!!(list&&list.contains('visual-block'));
+    let out='';for(let child=node.firstChild;child;child=child.nextSibling)out+=extractPlain(child,nextVisual);return out;
+  }
+  let version=0,lastHeight=-1,lastVersion=-1;
+  function notifyHeight(){const el=document.getElementById('content');if(!el)return;const height=Math.max(1,Math.ceil(el.getBoundingClientRect().height));if(height===lastHeight&&version===lastVersion)return;lastHeight=height;lastVersion=version;root.CodexNative?.heightChanged(height,version);}
   function update(source,dark,revision,preview,streaming) {
     version=revision||0;document.documentElement.dataset.theme=dark?'dark':'light';
     document.documentElement.dataset.preview=preview?'true':'false';
@@ -94,10 +107,18 @@
           if(!token){replacement.append(document.createTextNode(part));continue;}
           const math=document.createElement(token.display?'div':'span');math.className=token.display?'math-block':'math-inline';math.dataset.latex=token.latex;
           if(token.pending){math.classList.add('math-pending');math.textContent=token.raw;}
-          else try {
-            const formula=document.createElement('span');math.append(formula);root.katex.render(normalizeMath(token.latex),formula,{displayMode:token.display,throwOnError:true,trust:false,strict:'ignore',maxExpand:1000,maxSize:20});
-            if(token.display)math.append(button('复制公式',token.latex));
-          }catch(error){math.classList.add('math-error');math.title='部分公式不受支持';math.replaceChildren();const partial=document.createElement('span');try{root.katex.render(normalizeMath(token.latex),partial,{displayMode:token.display,throwOnError:false,trust:false,strict:'ignore',maxExpand:1000,maxSize:20});math.append(partial);}catch{}const details=document.createElement('details'),summary=document.createElement('summary'),source=document.createElement('pre');summary.textContent='公式包含不支持的语法 · 查看源码';source.textContent=token.raw;details.append(summary,source);math.append(details);}
+          else {
+            const normalized=normalizeMath(token.latex),key=(token.display?'D:':'I:')+normalized;
+            try {
+              let rendered=cacheGet(mathCache,key);
+              if(rendered===undefined){
+                rendered=root.katex.renderToString(normalized,{displayMode:token.display,throwOnError:true,trust:false,strict:'ignore',maxExpand:1000,maxSize:20});
+                cacheSet(mathCache,key,rendered,128);
+              }
+              const formula=document.createElement('span');formula.innerHTML=rendered;math.append(formula);
+              if(token.display)math.append(button('复制公式',token.latex));
+            }catch(error){math.classList.add('math-error');math.title='部分公式不受支持';math.replaceChildren();const partial=document.createElement('span');try{root.katex.render(normalized,partial,{displayMode:token.display,throwOnError:false,trust:false,strict:'ignore',maxExpand:1000,maxSize:20});math.append(partial);}catch{}const details=document.createElement('details'),summary=document.createElement('summary'),source=document.createElement('pre');summary.textContent='公式包含不支持的语法 · 查看源码';source.textContent=token.raw;details.append(summary,source);math.append(details);}
+          }
           replacement.append(math);
         }
         node.replaceWith(replacement);
@@ -107,15 +128,21 @@
         const code=pre.querySelector('code');if(!code)continue;
         const raw=code.textContent,language=(/language-([^\s]+)/.exec(code.className)||[])[1]||'';
         if((language==='svg'||language==='mermaid')&&root.CodexVisual){const slot=document.createComment('diagram');pre.replaceWith(slot);slot.replaceWith(root.CodexVisual.create(raw,language,pre,button('复制源码',raw),notifyHeight));continue;}
-        if(raw.length<=30000&&language&&root.hljs?.getLanguage(language))try{code.innerHTML=root.hljs.highlight(raw,{language,ignoreIllegals:true}).value;code.classList.add('hljs');}catch{}
+        if(raw.length<=30000&&language&&root.hljs?.getLanguage(language)){
+          const hKey=language+'\0'+raw;let highlighted=cacheGet(hljsCache,hKey);
+          if(highlighted===undefined)try{highlighted=root.hljs.highlight(raw,{language,ignoreIllegals:true}).value;cacheSet(hljsCache,hKey,highlighted,64);}catch{}
+          if(highlighted!==undefined){code.innerHTML=highlighted;code.classList.add('hljs');}
+        }
         const wrap=document.createElement('section');wrap.className='code-block';const bar=document.createElement('div');bar.className='code-bar';const label=document.createElement('span');label.textContent=language||'代码';bar.append(label,button('复制',raw));pre.replaceWith(wrap);wrap.append(bar,pre);
       }
       content.replaceChildren(fragment);
-      const tools=document.createElement('div');tools.className='message-copy';const clone=content.cloneNode(true);for(const math of clone.querySelectorAll('[data-latex]'))math.replaceWith(document.createTextNode(math.dataset.latex));for(const bar of clone.querySelectorAll('.code-bar,.visual-block pre[hidden]'))bar.remove();const plain=clone.textContent;tools.append(button('复制正文',plain),button('复制 Markdown',String(source)));content.append(tools);
+      const tools=document.createElement('div');tools.className='message-copy';
+      tools.append(button('复制正文',()=>{root.CodexStream?.finish?.();return extractPlain(content);}),button('复制 Markdown',String(source)));
+      content.append(tools);
       root.CodexStream?.update(content,String(source),!!streaming,notifyHeight);
     }catch {content.textContent=String(source);}
     notifyHeight();requestAnimationFrame(notifyHeight);document.fonts?.ready.then(notifyHeight);
   }
-  root.CodexRich={update,sanitize,safeUrl};
+  root.CodexRich={update,sanitize,safeUrl,extractPlain};
   new ResizeObserver(notifyHeight).observe(document.body);
 })(globalThis);

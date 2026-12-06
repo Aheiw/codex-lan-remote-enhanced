@@ -26,16 +26,52 @@ import org.json.JSONObject;
 final class RichMessageView extends WebView {
     private static final String ORIGIN="https://appassets.androidplatform.net";
     private static final String PREFIX="/assets/renderer/";
+    private static final int MAX_HEIGHT_CACHE=256;
     private static final Set<RichMessageView> active=Collections.newSetFromMap(new WeakHashMap<>());
     private String source="";
     private boolean loaded,disposed,dark,streaming;
-    private static final java.util.Map<String,Integer> heights=new java.util.LinkedHashMap<String,Integer>(96,.75f,true){protected boolean removeEldestEntry(java.util.Map.Entry<String,Integer> entry){return size()>96;}};
-    private String heightKey(){return getResources().getDisplayMetrics().widthPixels+":"+dark+":"+source.length()+":"+source.hashCode();}
+    private static boolean heightsLoaded;
+    private static android.content.SharedPreferences heightPrefs;
+    private static final java.util.Map<String,Integer> heights=new java.util.LinkedHashMap<String,Integer>(MAX_HEIGHT_CACHE,.75f,true){
+        @Override protected boolean removeEldestEntry(java.util.Map.Entry<String,Integer> entry){
+            boolean evict=size()>MAX_HEIGHT_CACHE;
+            if(evict&&heightPrefs!=null)pendingRemovals.add(entry.getKey());
+            return evict;
+        }
+    };
+    private static final java.util.Map<String,Integer> pendingSaves=new java.util.HashMap<>();
+    private static final java.util.Set<String> pendingRemovals=new java.util.HashSet<>();
+    private static android.os.Handler cacheHandler;
+    private static final Runnable flushHeights=()->{
+        if(heightPrefs==null||(pendingSaves.isEmpty()&&pendingRemovals.isEmpty()))return;
+        android.content.SharedPreferences.Editor editor=heightPrefs.edit();
+        for(String key:pendingRemovals)editor.remove(key);
+        for(java.util.Map.Entry<String,Integer> entry:pendingSaves.entrySet())editor.putInt(entry.getKey(),entry.getValue());
+        pendingRemovals.clear();pendingSaves.clear();editor.apply();
+    };
+    private static void ensureCache(Context context){
+        if(heightsLoaded)return;
+        heightsLoaded=true;
+        heightPrefs=context.getApplicationContext().getSharedPreferences("rich_heights",Context.MODE_PRIVATE);
+        for(java.util.Map.Entry<String,?> entry:heightPrefs.getAll().entrySet()){
+            if(entry.getValue() instanceof Integer)heights.put(entry.getKey(),(Integer)entry.getValue());
+        }
+    }
+    private static void recordHeight(String key,int height){
+        Integer prev=heights.put(key,height);
+        if(prev!=null&&prev==height)return;
+        pendingRemovals.remove(key);
+        pendingSaves.put(key,height);
+        if(cacheHandler==null)cacheHandler=new android.os.Handler(android.os.Looper.getMainLooper());
+        cacheHandler.removeCallbacks(flushHeights);
+        cacheHandler.postDelayed(flushHeights,800);
+    }
+    private String heightKey(String markdown){return getResources().getDisplayMetrics().widthPixels+":"+dark+":"+markdown.length()+":"+MessageBody.fnv1a64Hex(markdown);}
     private int initialHeight(String markdown){
-        Integer cached=heights.get(getResources().getDisplayMetrics().widthPixels+":"+dark+":"+markdown.length()+":"+markdown.hashCode());if(cached!=null)return cached;
-        float density=getResources().getDisplayMetrics().density;int columns=Math.max(16,(int)((getResources().getDisplayMetrics().widthPixels/density-88)/9));int lines=0;
-        for(String line:markdown.split("\n",-1))lines+=Math.max(1,(line.codePointCount(0,line.length())+columns-1)/columns);
-        return dp(Math.min(800,Math.max(44,lines*26+24)));
+        ensureCache(getContext());
+        Integer cached=heights.get(heightKey(markdown));if(cached!=null)return cached;
+        float density=getResources().getDisplayMetrics().density;
+        return dp(MessageBody.estimateHeightDp(markdown,Math.round(getResources().getDisplayMetrics().widthPixels/density)));
     }
     private final boolean fitContent;
     private int revision;
@@ -87,7 +123,7 @@ final class RichMessageView extends WebView {
         @JavascriptInterface public void heightChanged(int cssPixels,int forRevision){post(()->{
             if(disposed||!fitContent||forRevision!=revision||cssPixels<1)return;
             int height=dp(Math.min(cssPixels,32768));ViewGroup.LayoutParams params=getLayoutParams();
-            if(!streaming)heights.put(heightKey(),height);
+            if(!streaming)recordHeight(heightKey(source),height);
             if(params!=null&&Math.abs(params.height-height)>dp(1)){
                 android.view.ViewParent parent=getParent();while(parent!=null&&!(parent instanceof TranscriptListView))parent=parent.getParent();
                 if(parent instanceof TranscriptListView)((TranscriptListView)parent).contentWillChange();
@@ -97,10 +133,27 @@ final class RichMessageView extends WebView {
         @JavascriptInterface public void copyCode(String text){if(text==null||text.length()>2000000)return;post(()->{if(disposed)return;((ClipboardManager)getContext().getSystemService(Context.CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("聊天内容",text));Toast.makeText(getContext(),"已复制",Toast.LENGTH_SHORT).show();});}
         @JavascriptInterface public void openVisual(String kind,String source){if(source==null||source.length()>1000000||!("svg".equals(kind)||"mermaid".equals(kind)))return;post(()->{
             if(disposed||!(getContext() instanceof android.app.Activity))return;
-            android.app.Dialog dialog=new android.app.Dialog(getContext(),android.R.style.Theme_Material_NoActionBar);
-            android.widget.LinearLayout body=new android.widget.LinearLayout(getContext());body.setOrientation(android.widget.LinearLayout.VERTICAL);body.setBackgroundColor(dark?0xff1b1b1b:0xfffafcfb);
-            android.widget.Button close=new android.widget.Button(getContext());close.setText("关闭 · 双指缩放查看图形");body.addView(close);close.setOnClickListener(v->dialog.dismiss());
-            RichMessageView web=new RichMessageView(getContext(),"```"+kind+"\n"+source+"\n```",false);body.addView(web,new android.widget.LinearLayout.LayoutParams(-1,0,1));dialog.setContentView(body);dialog.setOnDismissListener(d->web.dispose());dialog.show();if(dialog.getWindow()!=null)dialog.getWindow().setLayout(-1,-1);
+            android.app.Activity host=(android.app.Activity)getContext();
+            UiPalette palette=UiPalette.of(host);
+            UiKit ui=new UiKit(host,palette);
+            android.app.Dialog dialog=new android.app.Dialog(host,palette.dark?R.style.AppTheme:R.style.AppThemeLight);
+            android.widget.LinearLayout body=ui.vertical();
+            body.setBackgroundColor(palette.background);
+            body.setFitsSystemWindows(true);
+            android.widget.LinearLayout bar=ui.toolbar("双指缩放查看图形",dialog::dismiss);
+            bar.setPadding(ui.dp(8),ui.dp(6),ui.dp(12),ui.dp(6));
+            body.addView(bar);
+            RichMessageView web=new RichMessageView(host,"```"+kind+"\n"+source+"\n```",false);
+            body.addView(web,new android.widget.LinearLayout.LayoutParams(-1,0,1));
+            dialog.setContentView(body);
+            dialog.setOnDismissListener(d->web.dispose());
+            dialog.show();
+            if(dialog.getWindow()!=null){
+                dialog.getWindow().setStatusBarColor(palette.background);
+                dialog.getWindow().setNavigationBarColor(palette.background);
+                dialog.getWindow().getDecorView().setSystemUiVisibility(palette.dark?0:android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+                dialog.getWindow().setLayout(-1,-1);
+            }
         });}
         @JavascriptInterface public void saveResource(String name,String base64){if(disposed||base64==null||base64.length()>16000000||!("diagram.svg".equals(name)||"diagram.png".equals(name)))return;post(()->{if(!disposed&&getContext() instanceof MainActivity)((MainActivity)getContext()).saveVisual(name,base64);});}
         @JavascriptInterface public void openRemoteImage(String url){if(url==null||url.length()>4096)return;post(()->{if(!disposed&&getContext() instanceof MainActivity)((MainActivity)getContext()).openRemoteImage(url);});}

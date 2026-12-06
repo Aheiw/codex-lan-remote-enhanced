@@ -1,0 +1,449 @@
+package dev.codexlan.remote;
+
+import android.app.Activity;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.os.SystemClock;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.PopupWindow;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import java.net.URLEncoder;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.function.BiConsumer;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/** Owns model discovery cache, effort slider popup, and model catalog picker. */
+final class ModelPickerController {
+    interface Host {
+        RemoteApi api();
+        int generation();
+        JSONObject currentState();
+        JSONObject currentThread();
+        String selectedThreadId();
+        boolean isSending();
+        TextView anchor();
+        void sendCommand(JSONObject payload, Runnable confirmed, Runnable failed);
+    }
+
+    private static final class ModelLoad {
+        final RemoteApi client;
+        final int epoch;
+
+        ModelLoad(RemoteApi client, int epoch) {
+            this.client = client;
+            this.epoch = epoch;
+        }
+    }
+
+    private final Activity activity;
+    private final UiKit ui;
+    private final ExecutorService worker;
+    private final Host host;
+
+    private final Map<String, JSONObject> modelCache = new LinkedHashMap<>();
+    private final Map<String, Long> modelCacheAt = new HashMap<>();
+    private final Map<String, ModelLoad> modelLoading = new HashMap<>();
+    private String modelOpenWanted = "";
+    private PopupWindow modelPopup;
+
+    ModelPickerController(Activity activity, UiKit ui, ExecutorService worker, Host host) {
+        this.activity = activity;
+        this.ui = ui;
+        this.worker = worker;
+        this.host = host;
+    }
+
+    private static String cacheKey(RemoteApi client, String threadId) {
+        return client.fingerprint + ":" + threadId;
+    }
+
+    void dismiss() {
+        if (modelPopup != null) {
+            modelPopup.dismiss();
+            modelPopup = null;
+        }
+    }
+
+    void onStop() {
+        modelOpenWanted = "";
+        modelLoading.clear();
+        dismiss();
+    }
+
+    void onModelUpdated(RemoteApi client, String threadId, JSONObject payload) {
+        JSONObject cached = modelCache.get(cacheKey(client, threadId));
+        if (cached == null) return;
+        try {
+            JSONObject prior = cached.optJSONObject("current");
+            String fallbackTier = prior == null ? "default" : prior.optString("serviceTier", "default");
+            cached.put("current", new JSONObject()
+                .put("model", payload.optString("model"))
+                .put("effort", payload.optString("effort"))
+                .put("serviceTier", payload.optString("serviceTier", fallbackTier)));
+        } catch (Exception ignored) {}
+    }
+
+    void openDialog() {
+        if (!host.isSending()) loadModels(true);
+    }
+
+    void loadModels(boolean open) {
+        RemoteApi client = host.api();
+        JSONObject thread = host.currentThread();
+        JSONObject state = host.currentState();
+        TextView modelChoice = host.anchor();
+        if (client == null || thread == null || state == null || !state.optBoolean("online") || !thread.optBoolean("ready")) {
+            if (open) ui.toast("连接电脑并等待聊天就绪后选择模型");
+            return;
+        }
+        String threadId = thread.optString("id");
+        String key = cacheKey(client, threadId);
+        int epoch = host.generation();
+
+        JSONObject cached = modelCache.get(key);
+        if (cached != null && !thread.optString("model").isEmpty()) {
+            try {
+                cached.put("current", new JSONObject()
+                    .put("model", thread.optString("model"))
+                    .put("effort", thread.optString("reasoningEffort"))
+                    .put("serviceTier", thread.optString("serviceTier", "default")));
+            } catch (Exception ignored) {}
+        }
+        if (open && cached != null) {
+            modelOpenWanted = "";
+            if (modelChoice != null) modelChoice.setAlpha(1);
+            showModelMenu(cached.optJSONArray("models"), cached.optJSONObject("current"), threadId, client, epoch);
+            open = false;
+        }
+        if (open) {
+            modelOpenWanted = key;
+            if (modelChoice != null) modelChoice.setAlpha(.6f);
+        }
+        ModelLoad prior = modelLoading.get(key);
+        if (prior != null && prior.client == client && prior.epoch == epoch) return;
+        long age = SystemClock.uptimeMillis() - modelCacheAt.getOrDefault(key, 0L);
+        if (!open && age < (cached == null ? 15000 : 60000)) return;
+
+        ModelLoad request = new ModelLoad(client, epoch);
+        modelLoading.put(key, request);
+        worker.execute(() -> {
+            try {
+                JSONObject result = client.call(
+                    "GET",
+                    "/v1/models?threadId=" + URLEncoder.encode(threadId, "UTF-8"),
+                    null,
+                    null
+                );
+                activity.runOnUiThread(() -> {
+                    if (modelLoading.get(key) == request) modelLoading.remove(key);
+                    if (activity.isDestroyed() || client != host.api() || epoch != host.generation()) return;
+                    JSONArray models = result.optJSONArray("models");
+                    if (models == null || models.length() == 0) {
+                        if (key.equals(modelOpenWanted)) {
+                            modelOpenWanted = "";
+                            if (modelChoice != null) modelChoice.setAlpha(1);
+                            ui.toast("电脑未提供可选模型");
+                        }
+                        return;
+                    }
+                    if (modelCache.size() >= 24 && !modelCache.containsKey(key)) {
+                        String oldest = modelCache.keySet().iterator().next();
+                        modelCache.remove(oldest);
+                        modelCacheAt.remove(oldest);
+                    }
+                    modelCache.put(key, result);
+                    modelCacheAt.put(key, SystemClock.uptimeMillis());
+                    if (key.equals(modelOpenWanted)) {
+                        modelOpenWanted = "";
+                        if (modelChoice != null) modelChoice.setAlpha(1);
+                        if (threadId.equals(host.selectedThreadId())) {
+                            showModelMenu(models, result.optJSONObject("current"), threadId, client, epoch);
+                        }
+                    }
+                });
+            } catch (Exception e) {
+                activity.runOnUiThread(() -> {
+                    if (modelLoading.get(key) == request) modelLoading.remove(key);
+                    if (activity.isDestroyed() || client != host.api() || epoch != host.generation()) return;
+                    modelCacheAt.put(key, SystemClock.uptimeMillis());
+                    if (key.equals(modelOpenWanted)) {
+                        modelOpenWanted = "";
+                        if (modelChoice != null) modelChoice.setAlpha(1);
+                        ui.toast("读取模型失败：" + ui.error(e));
+                    }
+                });
+            }
+        });
+    }
+
+    private boolean contextValid(String threadId, RemoteApi client, int epoch) {
+        JSONObject state = host.currentState();
+        JSONObject thread = host.currentThread();
+        return !activity.isDestroyed()
+            && client == host.api()
+            && epoch == host.generation()
+            && threadId.equals(host.selectedThreadId())
+            && state != null
+            && state.optBoolean("online")
+            && thread != null
+            && thread.optBoolean("ready");
+    }
+
+    private void applyModel(JSONObject model, String effort, String threadId, RemoteApi client, int epoch) {
+        if (!contextValid(threadId, client, epoch)) {
+            ui.toast("聊天或连接已变化，请重新打开模型设置");
+            return;
+        }
+        if (host.isSending()) {
+            ui.toast("正在提交，请稍候");
+            return;
+        }
+        try {
+            host.sendCommand(new JSONObject().put("op", "model").put("model", model.getString("model")).put("effort", effort), null, null);
+        } catch (Exception e) {
+            ui.toast(ui.error(e));
+        }
+    }
+
+    private void showModelMenu(JSONArray models, JSONObject supplied, String threadId, RemoteApi client, int epoch) {
+        TextView anchor = host.anchor();
+        if (anchor == null || models == null || models.length() == 0) return;
+
+        JSONObject selected = models.optJSONObject(0);
+        for (int i = 0; i < models.length(); i++) {
+            JSONObject candidate = models.optJSONObject(i);
+            if (supplied != null && candidate.optString("model").equals(supplied.optString("model"))) {
+                selected = candidate;
+            }
+        }
+        final JSONObject model = selected;
+        final JSONObject current = supplied == null ? new JSONObject() : supplied;
+        JSONArray available = model.optJSONArray("efforts");
+        if (available == null || available.length() == 0) {
+            ui.toast("此模型未提供思考强度");
+            return;
+        }
+        final JSONArray efforts = ModelPresentation.sliderEfforts(available, current.optString("effort"));
+        String effort = current.optString("effort", model.optString("defaultEffort"));
+        int initial = 0;
+        for (int i = 0; i < efforts.length(); i++) {
+            if (efforts.optString(i).equals(effort)) initial = i;
+        }
+
+        dismiss();
+        LinearLayout panel = ui.vertical();
+        panel.setPadding(ui.dp(12), ui.dp(6), ui.dp(12), ui.dp(8));
+        GradientDrawable background = ui.rounded(ui.surface(42, 42, 42), 22);
+        background.setStroke(Math.max(1, ui.dp(1)), ui.surface(65, 65, 65));
+        panel.setBackground(background);
+
+        LinearLayout heading = new LinearLayout(activity);
+        heading.setGravity(Gravity.CENTER_VERTICAL);
+        JSONObject fastOption = null;
+        JSONArray tiers = model.optJSONArray("serviceTiers");
+        if (tiers != null) {
+            for (int i = 0; i < tiers.length(); i++) {
+                if ("priority".equals(tiers.optJSONObject(i).optString("id"))) {
+                    fastOption = tiers.optJSONObject(i);
+                }
+            }
+        }
+        final JSONObject fastTier = fastOption;
+        final boolean[] fast = {"priority".equals(current.optString("serviceTier"))};
+        final boolean[] pending = {false};
+        final int[] confirmed = {initial};
+
+        ImageView lightning = new ImageView(activity);
+        lightning.setPadding(ui.dp(8), ui.dp(8), ui.dp(8), ui.dp(8));
+        heading.addView(lightning, new LinearLayout.LayoutParams(ui.dp(34), ui.dp(34)));
+        lightning.setEnabled(fastTier != null);
+
+        TextView strength = ui.text(ModelPresentation.effort(efforts.optString(initial)), 16, ui.surface(65, 137, 251));
+        strength.setGravity(Gravity.CENTER);
+        strength.setTextIsSelectable(false);
+        strength.setPadding(0, 0, 0, 0);
+        heading.addView(strength, new LinearLayout.LayoutParams(0, ui.dp(34), 1));
+
+        ImageView reset = new ImageView(activity);
+        reset.setImageDrawable(new UiIcon("reset", ui.muted));
+        reset.setPadding(ui.dp(8), ui.dp(8), ui.dp(8), ui.dp(8));
+        reset.setContentDescription("恢复默认推理强度");
+        heading.addView(reset, new LinearLayout.LayoutParams(ui.dp(34), ui.dp(34)));
+        panel.addView(heading);
+
+        TextView modelName = ui.text(ModelPresentation.name(model.optString("displayName", model.optString("model"))) + " ›", 13, ui.surface(191, 191, 191));
+        modelName.setGravity(Gravity.CENTER);
+        modelName.setPadding(0, 0, 0, 0);
+        modelName.setTextIsSelectable(false);
+        modelName.setSingleLine(true);
+        modelName.setEllipsize(TextUtils.TruncateAt.END);
+        modelName.setContentDescription("选择模型");
+        panel.addView(modelName, new LinearLayout.LayoutParams(-1, ui.dp(22)));
+
+        final EffortSlider[] sliderView = {null};
+        Runnable style = () -> {
+            int progress = sliderView[0] == null ? confirmed[0] : sliderView[0].getProgress();
+            boolean ultra = "ultra".equals(efforts.optString(progress));
+            strength.setTextColor(ultra ? ui.surface(176, 121, 255) : ui.surface(65, 137, 251));
+            lightning.setImageDrawable(new UiIcon(
+                fast[0] ? "bolt-filled" : "bolt",
+                fast[0] ? (ultra ? ui.surface(174, 116, 255) : ui.surface(85, 155, 255)) : ui.muted
+            ));
+            lightning.setBackground(ui.rounded(fast[0] ? ui.surface(59, 59, 59) : Color.TRANSPARENT, 10));
+            lightning.setAlpha(fastTier == null ? .35f : pending[0] ? .55f : 1f);
+            lightning.setContentDescription(fastTier == null
+                ? "此模型未提供快速模式"
+                : fast[0] ? "快速模式已开启，点按切换标准模式，用量更多" : "标准模式，点按启用快速模式，用量更多");
+            if (sliderView[0] != null) {
+                sliderView[0].ultra(ultra);
+                sliderView[0].fast(fast[0]);
+            }
+        };
+
+        BiConsumer<Integer, String> submit = (index, tier) -> {
+            if (pending[0] || host.isSending() || !contextValid(threadId, client, epoch)) return;
+            try {
+                JSONObject payload = new JSONObject()
+                    .put("op", "model")
+                    .put("threadId", threadId)
+                    .put("model", model.getString("model"))
+                    .put("effort", efforts.optString(index));
+                if (tier != null) payload.put("serviceTier", tier);
+                pending[0] = true;
+                sliderView[0].setEnabled(false);
+                lightning.setEnabled(false);
+                reset.setEnabled(false);
+                modelName.setEnabled(false);
+                style.run();
+
+                Runnable enable = () -> {
+                    pending[0] = false;
+                    sliderView[0].setEnabled(efforts.length() > 1);
+                    lightning.setEnabled(fastTier != null);
+                    reset.setEnabled(true);
+                    modelName.setEnabled(true);
+                    style.run();
+                };
+
+                host.sendCommand(
+                    payload,
+                    () -> {
+                        confirmed[0] = index;
+                        if (tier != null) fast[0] = "priority".equals(tier);
+                        try {
+                            current.put("model", model.getString("model"))
+                                .put("effort", efforts.optString(index))
+                                .put("serviceTier", fast[0] ? "priority" : "default");
+                        } catch (Exception ignored) {}
+                        enable.run();
+                    },
+                    () -> {
+                        sliderView[0].setProgress(confirmed[0]);
+                        strength.setText(ModelPresentation.effort(efforts.optString(confirmed[0])));
+                        enable.run();
+                    }
+                );
+            } catch (Exception e) {
+                ui.toast(ui.error(e));
+            }
+        };
+
+        EffortSlider slider = new EffortSlider(activity, efforts.length(), initial, new EffortSlider.Listener() {
+            @Override public void preview(int index) {
+                strength.setText(ModelPresentation.effort(efforts.optString(index)));
+                style.run();
+            }
+
+            @Override public void commit(int index) {
+                if (index != confirmed[0]) submit.accept(index, null);
+            }
+        });
+        sliderView[0] = slider;
+        panel.addView(slider, new LinearLayout.LayoutParams(-1, ui.dp(46)));
+        style.run();
+
+        lightning.setOnClickListener(v -> {
+            if (fastTier != null) submit.accept(confirmed[0], fast[0] ? "default" : "priority");
+        });
+        reset.setOnClickListener(v -> {
+            String defaultEffort = model.optString("defaultEffort");
+            for (int i = 0; i < efforts.length(); i++) {
+                if (efforts.optString(i).equals(defaultEffort)) {
+                    slider.setProgress(i);
+                    if (i != confirmed[0]) submit.accept(i, null);
+                    return;
+                }
+            }
+        });
+        modelName.setOnClickListener(v -> {
+            dismiss();
+            showModelPicker(models, current, threadId, client, epoch);
+        });
+        modelPopup = AnchoredMenu.show(activity, anchor, panel, ui.dp(320), false);
+    }
+
+    private void showModelPicker(JSONArray models, JSONObject current, String threadId, RemoteApi client, int epoch) {
+        TextView anchor = host.anchor();
+        if (anchor == null) return;
+        final PopupWindow[] menu = {null};
+        LinearLayout panel = ui.vertical();
+        panel.setPadding(ui.dp(14), ui.dp(10), ui.dp(14), ui.dp(12));
+        panel.setBackground(ui.cardSurface(42, 42, 42, 22));
+
+        TextView title = ui.text("选择模型", 13, ui.muted);
+        title.setTextIsSelectable(false);
+        panel.addView(title);
+        TextView group = ui.text("默认", 15, ui.foreground);
+        group.setTextIsSelectable(false);
+        group.setPadding(0, ui.dp(6), 0, 0);
+        panel.addView(group);
+        TextView subtitle = ui.text("推荐模型集", 13, ui.muted);
+        subtitle.setTextIsSelectable(false);
+        subtitle.setPadding(0, ui.dp(2), 0, ui.dp(8));
+        panel.addView(subtitle);
+
+        ScrollView options = new ScrollView(activity);
+        LinearLayout rows = ui.vertical();
+        options.addView(rows);
+
+        for (int i = 0; i < models.length(); i++) {
+            JSONObject model = models.optJSONObject(i);
+            boolean selected = current != null && model.optString("model").equals(current.optString("model"));
+            LinearLayout row = new LinearLayout(activity);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(ui.dp(8), 0, ui.dp(8), 0);
+            if (selected) row.setBackground(ui.rounded(ui.surface(54, 54, 56), 10));
+
+            TextView name = ui.text(ModelPresentation.name(model.optString("displayName", model.optString("model"))), 15, ui.foreground);
+            name.setTextIsSelectable(false);
+            row.addView(name, new LinearLayout.LayoutParams(0, ui.dp(40), 1));
+
+            TextView check = ui.text(selected ? "✓" : "", 17, ui.accent);
+            check.setTextIsSelectable(false);
+            check.setGravity(Gravity.CENTER);
+            row.addView(check, new LinearLayout.LayoutParams(ui.dp(24), ui.dp(40)));
+            row.setContentDescription("选择模型 " + name.getText() + (selected ? "，当前模型" : ""));
+
+            row.setOnClickListener(v -> {
+                menu[0].dismiss();
+                if (selected) showModelMenu(models, current, threadId, client, epoch);
+                else applyModel(model, model.optString("defaultEffort"), threadId, client, epoch);
+            });
+            rows.addView(row);
+        }
+
+        int maxListHeight = (int) (activity.getResources().getDisplayMetrics().heightPixels * .55);
+        panel.addView(options, new LinearLayout.LayoutParams(-1, Math.min(ui.dp(models.length() * 40), maxListHeight)));
+        menu[0] = AnchoredMenu.show(activity, anchor, panel, ui.dp(320), false);
+        modelPopup = menu[0];
+    }
+}

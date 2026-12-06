@@ -99,3 +99,25 @@ test('canonical history order is independent of object insertion order and dupli
   } } };
   assert.deepEqual(getTurns(state).map(turn => turn.turnId), ['first', 'second']);
 });
+
+test('summarizeThread reuses cached turn projections across structural-sharing patches', () => {
+  const store = new ThreadState();
+  store.apply({
+    type: 'snapshot',
+    revision: 1,
+    conversationState: {
+      id: 'chat',
+      turns: [
+        { turnId: 't1', status: 'completed', items: [{ type: 'userMessage', id: 'u1', content: [{ type: 'text', text: 'hi' }] }, { type: 'agentMessage', id: 'a1', text: 'hello' }] },
+        { turnId: 't2', status: 'inProgress', items: [{ type: 'userMessage', id: 'u2', content: [{ type: 'text', text: 'next' }] }, { type: 'agentMessage', id: 'a2', text: 'typing' }] },
+      ],
+    },
+  });
+  const cache = new WeakMap();
+  const first = summarizeThread(store.state, cache);
+  store.apply({ type: 'patches', baseRevision: 1, revision: 2, patches: [{ op: 'replace', path: ['turns', 1, 'items', 1, 'text'], value: 'typing more' }] });
+  const second = summarizeThread(store.state, cache);
+  assert.equal(second.turns[0], first.turns[0]);
+  assert.notEqual(second.turns[1], first.turns[1]);
+  assert.equal(second.turns[1].agentMessages[0], 'typing more');
+});

@@ -1,7 +1,7 @@
 // Separate read-only app-server for persisted metadata/history. Never resumes a thread.
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { turnTimeline, turnInput } from './turn-timeline.mjs';
+import { projectTurnItems } from './turn-timeline.mjs';
 import { accountUsage } from './account-usage.mjs';
 import { desktopSidebar, groupThreads, PINNED_SECTION_ID } from './sidebar.mjs';
 import { resolveDesktopBinary } from './desktop-binary.mjs';
@@ -103,11 +103,7 @@ export class HistoryReader {
     const value = await this.request('thread/turns/list', { threadId, limit, sortDirection: 'desc', itemsView: 'full' });
     return (value.data || []).reverse().map(turn => ({
       id: turn.id, status: turn.status, startedAtMs: turn.startedAt ? turn.startedAt * 1000 : undefined,failureReason:taskFailure(turn),
-      input: turnInput(turn),
-      agentMessages: (turn.items || []).filter(item => item.type === 'agentMessage').map(item => item.text),
-      timeline: turnTimeline(turn.items),
-      itemTypes: (turn.items || []).map(item => item.type),
-      toolResults: (turn.items || []).filter(item => ['commandExecution', 'fileChange'].includes(item.type)).map(item => ({ id: item.id, type: item.type, status: item.status, exitCode: item.exitCode })),
+      ...projectTurnItems(turn),
     }));
   }
   close() {

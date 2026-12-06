@@ -593,4 +593,57 @@ public class MobileStateTest {
         after.getJSONArray("threads").getJSONObject(0).getJSONArray("turns").getJSONObject(0).put("startedAtMs", 500);
         assertEquals(0, MobileState.alerts(before, after).length());
     }
+    @Test public void offlineCopiesThreadsWithoutMutatingOriginalSnapshot() throws Exception {
+        JSONObject live = state("inProgress", "turn-1", true);
+        live.put("online", true);
+        live.getJSONArray("threads").getJSONObject(0).put("approvals", new JSONArray().put(new JSONObject().put("id", 1)));
+        live.getJSONArray("threads").getJSONObject(0).put("questions", new JSONArray().put(new JSONObject().put("id", "q1")));
+
+        JSONObject off = MobileState.offline(live);
+        assertFalse(off.getBoolean("online"));
+        assertFalse(off.getJSONArray("threads").getJSONObject(0).getBoolean("ready"));
+        assertEquals(0, off.getJSONArray("threads").getJSONObject(0).getJSONArray("approvals").length());
+        assertEquals(0, off.getJSONArray("threads").getJSONObject(0).getJSONArray("questions").length());
+
+        assertTrue(live.getBoolean("online"));
+        assertTrue(live.getJSONArray("threads").getJSONObject(0).getBoolean("ready"));
+        assertEquals(1, live.getJSONArray("threads").getJSONObject(0).getJSONArray("approvals").length());
+        assertEquals(1, live.getJSONArray("threads").getJSONObject(0).getJSONArray("questions").length());
+        assertFalse(MobileState.offline(null).getBoolean("online"));
+    }
+    @Test public void unhydratedAndPartialIncomingThreadsPreserveCachedHistory() throws Exception {
+        JSONArray fullTurns = new JSONArray()
+            .put(new JSONObject().put("id", "t1").put("status", "completed").put("input", "first"))
+            .put(new JSONObject().put("id", "t2").put("status", "completed").put("input", "second"));
+        JSONObject previous = new JSONObject().put("version", 5).put("threads", new JSONArray()
+            .put(new JSONObject().put("id", "chat").put("ready", false).put("historyReady", true).put("historyUpdatedAt", 100L).put("turns", fullTurns)));
+        JSONObject placeholder = new JSONObject().put("version", 6).put("threads", new JSONArray()
+            .put(new JSONObject().put("id", "chat").put("ready", false).put("historyReady", false).put("turns", new JSONArray()).put("turnOrder", new JSONArray())));
+        JSONObject mergedPlaceholder = MobileState.merge(previous, placeholder);
+        JSONObject mergedThread = mergedPlaceholder.getJSONArray("threads").getJSONObject(0);
+        assertTrue(mergedThread.getBoolean("historyReady"));
+        assertEquals(2, mergedThread.getJSONArray("turns").length());
+        assertEquals("first", mergedThread.getJSONArray("turns").getJSONObject(0).getString("input"));
+
+        JSONObject partial = new JSONObject().put("version", 7).put("threads", new JSONArray()
+            .put(new JSONObject().put("id", "chat").put("ready", true).put("historyReady", false).put("turns", new JSONArray().put(new JSONObject().put("id", "t2").put("status", "inProgress"))).put("turnOrder", new JSONArray().put("t2"))));
+        JSONObject mergedPartial = MobileState.merge(previous, partial).getJSONArray("threads").getJSONObject(0);
+        assertTrue(mergedPartial.getBoolean("historyReady"));
+        assertEquals(2, mergedPartial.getJSONArray("turns").length());
+    }
+    @Test public void visibleChildIndexPrefersFirstInViewportChildOverClippedTopRow() {
+        assertEquals(1, TranscriptAnchor.visibleChildIndex(new int[]{-150, 50, 300}, 20));
+        assertEquals(0, TranscriptAnchor.visibleChildIndex(new int[]{20, 200}, 20));
+        assertEquals(0, TranscriptAnchor.visibleChildIndex(new int[]{-400}, 20));
+    }
+    @Test public void richHeightEstimateAccountsForCodeDiagramsAndCjkLength() {
+        int plain = MessageBody.estimateHeightDp("hello", 390);
+        int diagram = MessageBody.estimateHeightDp("```mermaid\nflowchart LR\nA-->B\n```", 390);
+        int longText = MessageBody.estimateHeightDp("这是一段较长的中文回复内容用于验证高度估算。".repeat(25), 390);
+        assertTrue(plain >= 56);
+        assertTrue(diagram > plain + 150);
+        assertTrue(longText > 400);
+        assertEquals(MessageBody.fnv1a64Hex("abc"), MessageBody.fnv1a64Hex("abc"));
+        assertNotEquals(MessageBody.fnv1a64Hex("abc"), MessageBody.fnv1a64Hex("abd"));
+    }
 }

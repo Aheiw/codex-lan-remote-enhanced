@@ -69,10 +69,10 @@ final class MobileState {
         if(types!=null)for(int i=0;i<types.length();i++){
             String type=types.optString(i);
             if("agentMessage".equals(type) && replies!=null && reply<replies.length())result.put(new JSONObject().put("type","message").put("text",replies.getString(reply++)));
-            else if(tools!=null)for(int j=0;j<tools.length();j++)if(!used.contains(j) && type.equals(tools.getJSONObject(j).optString("type"))){JSONObject tool=new JSONObject(tools.getJSONObject(j).toString());tool.put("toolType",type).put("type","tool");result.put(tool);used.add(j);break;}
+            else if(tools!=null)for(int j=0;j<tools.length();j++)if(!used.contains(j) && type.equals(tools.getJSONObject(j).optString("type"))){JSONObject tool=copyFields(tools.getJSONObject(j));tool.put("toolType",type).put("type","tool");result.put(tool);used.add(j);break;}
         }
         if(replies!=null)while(reply<replies.length())result.put(new JSONObject().put("type","message").put("text",replies.getString(reply++)));
-        if(tools!=null)for(int j=0;j<tools.length();j++)if(!used.contains(j)){JSONObject tool=new JSONObject(tools.getJSONObject(j).toString());tool.put("toolType",tool.optString("type")).put("type","tool");result.put(tool);}
+        if(tools!=null)for(int j=0;j<tools.length();j++)if(!used.contains(j)){JSONObject tool=copyFields(tools.getJSONObject(j));tool.put("toolType",tool.optString("type")).put("type","tool");result.put(tool);}
         return result;
     }
     static boolean canQuickApprove(JSONObject request, String details) {
@@ -113,7 +113,7 @@ final class MobileState {
         if (!thread.optBoolean("writable", true)) return "此聊天仅允许读取，需要在电脑授权后发送";
         return "";
     }
-    private static JSONObject copyFields(JSONObject source) throws Exception {
+    static JSONObject copyFields(JSONObject source) throws Exception {
         JSONObject result=new JSONObject();java.util.Iterator<String> keys=source.keys();
         while(keys.hasNext()){String key=keys.next();result.put(key,source.get(key));}return result;
     }
@@ -131,8 +131,9 @@ final class MobileState {
                 for (JSONObject version : new JSONObject[] { old, thread }) {
                     JSONArray entries = version == null ? null : version.optJSONArray("turns"); if (entries == null) continue;
                     for (int j = 0; j < entries.length(); j++) {
-                        JSONObject next = copyFields(entries.getJSONObject(j)); String key = next.getString("id");
+                        JSONObject raw = entries.getJSONObject(j); String key = raw.getString("id");
                         JSONObject prior = turns.get(key);
+                        JSONObject next = (version == thread && (source == incoming || prior != null)) ? copyFields(raw) : raw;
                         if (prior != null) {
                             if (next.optString("input").isEmpty()) next.put("input", prior.optString("input"));
                             if (next.optJSONArray("agentMessages") == null || next.getJSONArray("agentMessages").length() == 0) next.put("agentMessages", prior.optJSONArray("agentMessages"));
@@ -144,7 +145,15 @@ final class MobileState {
                     }
                 }
                 JSONArray order=thread.optJSONArray("turnOrder");
-                if(source==incoming&&order!=null){LinkedHashMap<String,JSONObject> ordered=new LinkedHashMap<>();for(int j=0;j<order.length();j++){String key=order.getString(j);JSONObject value=turns.get(key);if(value==null)throw new Exception("聊天缓存缺失，需要完整同步");ordered.put(key,value);}turns=ordered;}
+                JSONArray incomingTurns=thread.optJSONArray("turns");
+                boolean unhydratedPlaceholder=old!=null&&!thread.optBoolean("ready")&&!thread.optBoolean("historyReady")&&(incomingTurns==null||incomingTurns.length()==0);
+                boolean partialLiveOverHistory=old!=null&&old.optBoolean("historyReady")&&!thread.optBoolean("historyReady");
+                if(source==incoming&&(unhydratedPlaceholder||partialLiveOverHistory)){
+                    if(old.optBoolean("historyReady")){
+                        thread.put("historyReady",true);
+                        if(!thread.has("historyUpdatedAt")&&old.has("historyUpdatedAt"))thread.put("historyUpdatedAt",old.get("historyUpdatedAt"));
+                    }
+                }else if(source==incoming&&order!=null){LinkedHashMap<String,JSONObject> ordered=new LinkedHashMap<>();for(int j=0;j<order.length();j++){String key=order.getString(j);JSONObject value=turns.get(key);if(value==null)throw new Exception("聊天缓存缺失，需要完整同步");ordered.put(key,value);}turns=ordered;}
                 while (turns.size() > 50) turns.remove(turns.keySet().iterator().next());
                 thread.put("turns", new JSONArray(turns.values())); threads.put(id, thread);
             }
@@ -158,9 +167,16 @@ final class MobileState {
         return result;
     }
     static JSONObject offline(JSONObject value) throws Exception {
-        JSONObject result = new JSONObject(value.toString()); result.put("online", false);
+        if (value == null) return new JSONObject().put("online", false);
+        JSONObject result = copyFields(value); result.put("online", false);
         JSONArray threads = result.optJSONArray("threads");
-        if (threads != null) for (int i = 0; i < threads.length(); i++) threads.getJSONObject(i).put("ready", false).put("approvals", new JSONArray()).put("questions", new JSONArray());
+        if (threads != null) {
+            JSONArray offlineThreads = new JSONArray();
+            for (int i = 0; i < threads.length(); i++) {
+                offlineThreads.put(copyFields(threads.getJSONObject(i)).put("ready", false).put("approvals", new JSONArray()).put("questions", new JSONArray()));
+            }
+            result.put("threads", offlineThreads);
+        }
         return result;
     }
     static JSONArray alerts(JSONObject previous, JSONObject current) throws Exception {

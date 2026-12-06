@@ -84,9 +84,9 @@ export class DesktopBridge extends EventEmitter {
   }
   async openThread(id) {
     if (this.entries.has(id)) {
-      const entry = this.entries.get(id); entry.historyReady = false;
+      const entry = this.entries.get(id);
       this.entries.delete(id);this.entries.set(id,entry);
-      void this.hydrate(entry, this.generation); return;
+      void this.hydrate(entry, this.generation, { forceHistory: true }); return;
     }
     const row = (await this.catalog()).find(row => row.id === id);
     if (!row) {const error=Error('聊天已不存在于本机列表中');error.code='THREAD_NOT_FOUND';throw error;}
@@ -101,12 +101,12 @@ export class DesktopBridge extends EventEmitter {
     this.emit('changed');
     void this.hydrate(entry, this.generation);
   }
-  async hydrate(entry, generation) {
+  async hydrate(entry, generation, { forceHistory = false } = {}) {
     if (this.closed || entry.loadingGeneration === generation) return;
     entry.loadingGeneration = generation;
     entry.repairPending = false;
     const persisted = async () => {
-      if (!this.historyReader || entry.historyReady) return;
+      if (!this.historyReader || (entry.historyReady && !forceHistory)) return;
       try {
         const history = await this.historyReader.turns(entry.id);
         if (generation !== this.generation) return;
@@ -145,55 +145,137 @@ export class DesktopBridge extends EventEmitter {
     this.reconnectTimer.unref();
   }
   fileRoot(threadId) { return this.entries.get(threadId)?.store.state?.cwd; }
-  snapshot() {
-    return [...this.entries.values()].map(entry => {
-      const state = entry.store.state;
-      const liveTurn=entry.ready?activeTurn(state):null;
-      const summary = summarizeThread(state);
-      const turns = new Map((entry.history || []).map(turn => [turn.id, turn]));
-      for (const turn of summary.turns) {
-        const previous = turns.get(turn.id);
-        // Replacing a Map value preserves its old insertion position. Reinsert
-        // live turns in canonical order so late history hydration cannot leave
-        // an ancient turn at the tail and trim a recent one from the window.
-        turns.delete(turn.id);
-        turns.set(turn.id, { ...turn, input: turn.input || previous?.input,
-          agentMessages: turn.agentMessages?.length ? turn.agentMessages : previous?.agentMessages || [],
-          timeline: turn.timeline?.length ? turn.timeline : previous?.timeline || [],
-          toolResults: turn.toolResults?.length ? turn.toolResults : previous?.toolResults || [] });
-      }
-      return { id: entry.id, name: entry.name || '桌面聊天', ready: entry.ready,
-        queueSupported:!!this.client?.refreshQueue||!!this.historyReader?.queuedMessages,
-        queueResumeSupported:typeof this.client?.resumeQueue==='function'&&this.client.queueResumeAvailable!==false,
-        queuedMessages:(entry.nativeQueue||[]).slice(0,100).map(message=>{const text=String(message.prompt||message.context?.prompt||'').slice(0,16000);return{id:message.id,text,files:messageFiles(text),status:message.submission?.status||'queued'};}),
-        model: state?.latestThreadSettings?.model || state?.latestModel || entry.modelSettings?.model || '', reasoningEffort:state?.latestReasoningEffort || state?.latestThreadSettings?.effort || entry.modelSettings?.reasoningEffort || '',
-        serviceTier:state?.latestThreadSettings?.serviceTier??'default',
-        activity: entry.ready ? summary.activity : undefined,
-        writable: !!entry.writable, historyReady: !!entry.historyReady,
-        // Only the live owner can identify the current turn; cached history may
-        // still contain an inProgress status captured before a disconnection.
-        // Use an empty string on the wire: Android JSONObject.optString coerces
-        // JSON null into the nonempty string "null" (unlike JSON-java on the JVM).
-        activeTurnId: liveTurn?.turnId ?? '',
-        revision: entry.store.revision, runtimeStatus: summary.runtimeStatus || 'unavailable',
-        turns: [...turns.values()].slice(-50),
-        questions: entry.ready ? pendingQuestions(state).map(q => ({ ...q, submitting: entry.consumed.has(JSON.stringify(['question', q.turnId, q.id])) })) : [],
-        approvals: (liveTurn ? state?.requests || [] : []).flatMap(request => {
+  hasThread(threadId) { return this.entries.has(threadId); }
+  thread(threadId) {
+    const entry = this.entries.get(threadId);
+    return entry ? this.snapshotEntry(entry) : undefined;
+  }
+  snapshotEntry(entry) {
+    const state = entry.store.state;
+    const queueSupported = !!this.client?.refreshQueue || !!this.historyReader?.queuedMessages;
+    const queueResumeSupported = typeof this.client?.resumeQueue === 'function' && this.client.queueResumeAvailable !== false;
+    const revision = entry.store.revision;
+    const historyLength = entry.history ? entry.history.length : 0;
+    const consumedEpoch = entry.consumedEpoch || 0;
+    const cached = entry._snapshotCache;
+    if (cached
+      && cached.revision === revision
+      && cached.history === entry.history
+      && cached.historyLength === historyLength
+      && cached.ready === entry.ready
+      && cached.name === entry.name
+      && cached.writable === !!entry.writable
+      && cached.historyReady === !!entry.historyReady
+      && cached.queueEpoch === (entry.queueEpoch || 0)
+      && cached.nativeQueue === entry.nativeQueue
+      && cached.modelSettings === entry.modelSettings
+      && cached.consumedEpoch === consumedEpoch
+      && cached.queueSupported === queueSupported
+      && cached.queueResumeSupported === queueResumeSupported) {
+      return cached.value;
+    }
+    const liveTurn = entry.ready ? activeTurn(state) : null;
+    if (!entry._turnSummaryCache) entry._turnSummaryCache = new WeakMap();
+    const summary = summarizeThread(state, entry._turnSummaryCache);
+    const turns = new Map((entry.history || []).map(turn => [turn.id, Object.freeze({ ...turn })]));
+    for (const turn of summary.turns) {
+      const previous = turns.get(turn.id);
+      // Replacing a Map value preserves its old insertion position. Reinsert
+      // live turns in canonical order so late history hydration cannot leave
+      // an ancient turn at the tail and trim a recent one from the window.
+      turns.delete(turn.id);
+      turns.set(turn.id, Object.freeze({
+        ...turn,
+        input: turn.input || previous?.input,
+        agentMessages: turn.agentMessages?.length ? turn.agentMessages : previous?.agentMessages || [],
+        timeline: turn.timeline?.length ? turn.timeline : previous?.timeline || [],
+        toolResults: turn.toolResults?.length ? turn.toolResults : previous?.toolResults || [],
+      }));
+    }
+    const value = {
+      id: entry.id,
+      name: entry.name || '桌面聊天',
+      ready: entry.ready,
+      queueSupported,
+      queueResumeSupported,
+      queuedMessages: (entry.nativeQueue || []).slice(0, 100).map(message => {
+        const text = String(message.prompt || message.context?.prompt || '').slice(0, 16000);
+        return { id: message.id, text, files: messageFiles(text), status: message.submission?.status || 'queued' };
+      }),
+      model: state?.latestThreadSettings?.model || state?.latestModel || entry.modelSettings?.model || '',
+      reasoningEffort: state?.latestReasoningEffort || state?.latestThreadSettings?.effort || entry.modelSettings?.reasoningEffort || '',
+      serviceTier: state?.latestThreadSettings?.serviceTier ?? 'default',
+      activity: entry.ready ? summary.activity : undefined,
+      writable: !!entry.writable,
+      historyReady: !!entry.historyReady,
+      // Only the live owner can identify the current turn; cached history may
+      // still contain an inProgress status captured before a disconnection.
+      // Use an empty string on the wire: Android JSONObject.optString coerces
+      // JSON null into the nonempty string "null" (unlike JSON-java on the JVM).
+      activeTurnId: liveTurn?.turnId ?? '',
+      revision,
+      runtimeStatus: summary.runtimeStatus || 'unavailable',
+      turns: [...turns.values()].slice(-50),
+      questions: entry.ready ? pendingQuestions(state).map(q => ({ ...q, submitting: entry.consumed.has(JSON.stringify(['question', q.turnId, q.id])) })) : [],
+      approvals: (() => {
+        if (!liveTurn) return [];
+        const requests = state?.requests;
+        if (!requests?.length) return [];
+        const stateTurns = getTurns(state);
+        const lastTurnId = stateTurns.at(-1)?.turnId;
+        let itemsById = null;
+        return requests.flatMap(request => {
           const type = String(request.type || request.method || '');
           const kind = /command/i.test(type) ? 'command' : /file/i.test(type) ? 'file' : null;
           if (!kind) return [];
           const id = request.id ?? request.requestId;
           const params = request.params || {};
-          if(params.turnId&&params.turnId!==liveTurn.turnId)return [];
-          if(params.itemId&&!(liveTurn.items||[]).some(item=>item.id===params.itemId))return [];
-          const items = getTurns(state).flatMap(turn => turn.items || []);
-          const item = items.find(item => item.id === params.itemId);
-          return [{ id, kind, turnId: getTurns(state).at(-1)?.turnId, decisions: (params.availableDecisions || ['accept', 'cancel']).filter(value => ['accept', 'decline', 'cancel'].includes(value)),
-            command: params.command ?? item?.command ?? null, cwd: params.cwd ?? null,
-            reason: params.reason ?? null, changes: kind === 'file' ? (item?.changes || []) : [],
-            submitting: entry.consumed.has(JSON.stringify([getTurns(state).at(-1)?.turnId, id])) }];
-        }) };
-    });
+          if (params.turnId && params.turnId !== liveTurn.turnId) return [];
+          if (params.itemId && !(liveTurn.items || []).some(item => item.id === params.itemId)) return [];
+          let item;
+          if (params.itemId !== undefined) {
+            if (!itemsById) {
+              itemsById = new Map();
+              for (const turn of stateTurns) {
+                for (const entryItem of turn.items || []) itemsById.set(entryItem.id, entryItem);
+              }
+            }
+            item = itemsById.get(params.itemId);
+          }
+          return [{
+            id,
+            kind,
+            turnId: lastTurnId,
+            decisions: (params.availableDecisions || ['accept', 'cancel']).filter(value => ['accept', 'decline', 'cancel'].includes(value)),
+            command: params.command ?? item?.command ?? null,
+            cwd: params.cwd ?? null,
+            reason: params.reason ?? null,
+            changes: kind === 'file' ? (item?.changes || []) : [],
+            submitting: entry.consumed.has(JSON.stringify([lastTurnId, id])),
+          }];
+        });
+      })(),
+    };
+    entry._snapshotCache = {
+      revision,
+      history: entry.history,
+      historyLength,
+      ready: entry.ready,
+      name: entry.name,
+      writable: !!entry.writable,
+      historyReady: !!entry.historyReady,
+      queueEpoch: entry.queueEpoch || 0,
+      nativeQueue: entry.nativeQueue,
+      modelSettings: entry.modelSettings,
+      consumedEpoch,
+      queueSupported,
+      queueResumeSupported,
+      value,
+    };
+    return value;
+  }
+  snapshot() {
+    return [...this.entries.values()].map(entry => this.snapshotEntry(entry));
   }
   async command(threadId, command, serialized = false) {
     if(!serialized&&['queue','queue-remove','queue-resume'].includes(command.op)){
@@ -253,6 +335,7 @@ export class DesktopBridge extends EventEmitter {
       if (entry.consumed.has(key)) throw Error('回答已提交，请等待电脑确认');
       entry.consumed.add(key);
       if (entry.consumed.size > 1000) entry.consumed.delete(entry.consumed.values().next().value);
+      entry.consumedEpoch = (entry.consumedEpoch || 0) + 1;
       if (request.kind === 'native') await this.client.replyUserInput(threadId, request.id, answers, entry.owner);
       else {
         const replies = request.questions.map(q => ({ questionItemId: q.id, question: q.title, answer: answers[q.id].answers[0] }));

@@ -304,3 +304,33 @@ test('file bytes require pairing and an exact file reference in the authorized c
   assert.equal((await f.request('GET','/v1/file?threadId=allowed-chat&id=unknown&path='+encodeURIComponent(join(root,'result.txt')),undefined,headers)).status,403);
   await f.gateway.revokeDevice(f.gateway.listDevices()[0].id);assert.equal((await f.request('GET',route,undefined,headers)).status,401);
 });
+
+test('idempotency cache evicts settled entries via LRU and TTL instead of locking up', async t => {
+  let clock = 1000;
+  const f = await fixture(t, { maxIdempotencyEntries: 2, idempotencyTtlMs: 5000, now: () => clock });
+  const token = await f.pair();
+  const cmd = (text, id) => f.request('POST', '/v1/command', { threadId: 'allowed-chat', op: 'start', text }, { authorization: `Bearer ${token}`, 'idempotency-key': id });
+  assert.equal((await cmd('one', 'idem-lru-key-00001')).status, 200);
+  assert.equal((await cmd('two', 'idem-lru-key-00002')).status, 200);
+  // Touch key 1 so key 2 becomes oldest settled entry.
+  assert.equal((await cmd('one', 'idem-lru-key-00001')).status, 200);
+  assert.equal(f.bridge.count, 2);
+  // Adding key 3 evicts key 2 instead of returning 429.
+  assert.equal((await cmd('three', 'idem-lru-key-00003')).status, 200);
+  assert.equal(f.bridge.count, 3);
+  // Key 1 is still cached and deduplicated; key 2 was evicted so reusing it re-executes.
+  assert.equal((await cmd('one', 'idem-lru-key-00001')).status, 200);
+  assert.equal(f.bridge.count, 3);
+  clock += 6000;
+  // After TTL expires, key 1 can be reused cleanly.
+  assert.equal((await cmd('one', 'idem-lru-key-00001')).status, 200);
+  assert.equal(f.bridge.count, 4);
+});
+
+test('command endpoint bounds raw JSON body size with maxCommandBytes', async t => {
+  const f = await fixture(t, { maxCommandBytes: 256 });
+  const token = await f.pair();
+  const res = await f.request('POST', '/v1/command', { threadId: 'allowed-chat', op: 'start', text: 'a'.repeat(300) }, { authorization: `Bearer ${token}`, 'idempotency-key': 'oversize-command-0001' });
+  assert.equal(res.status, 413);
+  assert.equal(f.bridge.count, 0);
+});

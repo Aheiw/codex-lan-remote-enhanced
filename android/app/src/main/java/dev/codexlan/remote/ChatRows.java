@@ -7,6 +7,12 @@ import java.util.List;
 
 /** Presentation data only; prepare off the UI thread, instantiate views on demand. */
 final class ChatRows {
+    private static final java.util.regex.Pattern MY_REQUEST_HEADER = java.util.regex.Pattern.compile("(?m)^## My request:\\s*");
+    private static final java.util.regex.Pattern IMAGE_TAG = java.util.regex.Pattern.compile("<image\\b[^>]*>\\s*(?:</image>)?");
+    private static final java.util.regex.Pattern FILE_CITATION = java.util.regex.Pattern.compile(":{1,2}codex-file-citation\\{(?:[^}\\\"'\\r\\n]|\\\"[^\\\"\\r\\n]*\\\"|'[^'\\r\\n]*')*\\}");
+    private static final java.util.regex.Pattern AMBIENT_MY_REQUEST = java.util.regex.Pattern.compile("^#{1,6}\\s*My request:\\s*");
+    private static final java.util.regex.Pattern NAV_MY_REQUEST = java.util.regex.Pattern.compile("^#+\\s*My request:\\s*");
+
     static String stripAmbient(String value){
         String text=value.trim();boolean changed=false;
         for(int pass=0;pass<24;pass++){
@@ -14,7 +20,7 @@ final class ChatRows {
             if(text.startsWith("<in-app-browser-context source=\"ambient-ui-state\""))close="</in-app-browser-context>";
             else if(text.startsWith("<external_codex_apps_open_page>"))close="</external_codex_apps_open_page>";
             if(close!=null){int end=text.indexOf(close);if(end<0)break;text=text.substring(end+close.length()).trim();changed=true;continue;}
-            if(changed){String next=text.replaceFirst("^#{1,6}\\s*My request:\\s*","").trim();if(!next.equals(text)){text=next;continue;}}
+            if(changed){String next=AMBIENT_MY_REQUEST.matcher(text).replaceFirst("").trim();if(!next.equals(text)){text=next;continue;}}
             break;
         }
         return changed?text:value;
@@ -23,16 +29,16 @@ final class ChatRows {
         String text=stripAmbient(value),wrapper=text.trim();
         if(wrapper.startsWith("# Files mentioned by the user:")||wrapper.startsWith("# Files pasted by the user:")){
             text=wrapper;
-            java.util.regex.Matcher request=java.util.regex.Pattern.compile("(?m)^## My request:\\s*").matcher(text);
+            java.util.regex.Matcher request=MY_REQUEST_HEADER.matcher(text);
             if(request.find())text=text.substring(request.end()).trim();
             else text="";
-            text=text.replaceAll("<image\\b[^>]*>\\s*(?:</image>)?","").trim();
+            text=IMAGE_TAG.matcher(text).replaceAll("").trim();
             return text.isEmpty()?"附件":displayText(text);
         }
         return text.isEmpty()?"已同步页面上下文":displayText(text);
     }
     static String displayText(String value){
-        String clean=value.replaceAll(":{1,2}codex-file-citation\\{(?:[^}\\\"'\\r\\n]|\\\"[^\\\"\\r\\n]*\\\"|'[^'\\r\\n]*')*\\}","");if(!clean.equals(value))value=clean.trim();
+        String clean=FILE_CITATION.matcher(value).replaceAll("");if(!clean.equals(value))value=clean.trim();
         String trimmed=value.trim();
         if(!trimmed.startsWith("<send_user_message_question_reply>")||!trimmed.endsWith("</send_user_message_question_reply>"))return value;
         try{
@@ -50,7 +56,7 @@ final class ChatRows {
             if(answers.length()>0)value=answers.toString();
         }catch(Exception ignored){}
         int contextEnd=value.indexOf("</in-app-browser-context>");if(value.startsWith("<in-app-browser-context")&&contextEnd>=0)value=value.substring(contextEnd+25).trim();
-        value=value.replaceFirst("^#+\\s*My request:\\s*","").replace('\n',' ').trim();
+        value=NAV_MY_REQUEST.matcher(value).replaceFirst("").replace('\n',' ').trim();
         return value.substring(0,Math.min(120,value.length()));
     }
     static final class Row {
@@ -81,7 +87,7 @@ final class ChatRows {
                     JSONObject display=item;
                     boolean finalFiles="completed".equals(turn.optString("status"))&&("final_answer".equals(item.optString("phase"))||j==lastMessage&&!"commentary".equals(item.optString("phase")));
                     if("message".equals(type)&&!finalFiles){display=new JSONObject();java.util.Iterator<String> keys=item.keys();while(keys.hasNext()){String key=keys.next();if(!"files".equals(key))display.put(key,item.get(key));}}
-                    if("message".equals(type)){JSONObject copy=new JSONObject(display.toString());copy.put("streaming","inProgress".equals(turn.optString("status"))&&j==lastMessage);display=copy;}
+                    if("message".equals(type)){display=MobileState.copyFields(display).put("streaming","inProgress".equals(turn.optString("status"))&&j==lastMessage);}
                     rows.add(new Row(prefix+item.optString("id","item-"+j),type,display));
                 }
             }

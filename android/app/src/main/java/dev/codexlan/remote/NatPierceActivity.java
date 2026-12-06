@@ -14,6 +14,7 @@ import java.util.List;
 /** First-party connection UI; the official app's activities are never launched. */
 public final class NatPierceActivity extends Activity {
     private UiPalette palette;
+    private UiKit ui;
     private LinearLayout page,computers;
     private EditText user,password,port,code,accessPassword;
     private TextView status,targetLabel;
@@ -24,51 +25,62 @@ public final class NatPierceActivity extends Activity {
     private final BroadcastReceiver updates=new BroadcastReceiver(){@Override public void onReceive(Context context,Intent intent){renderStatus();}};
     @Override public void onCreate(Bundle state){
         palette=UiPalette.of(this);setTheme(palette.dark?R.style.AppTheme:R.style.AppThemeLight);super.onCreate(state);
+        ui=new UiKit(this,palette);
         getWindow().setStatusBarColor(palette.background);getWindow().setNavigationBarColor(palette.background);
+        getWindow().getDecorView().setSystemUiVisibility(palette.dark?0:View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         if(state!=null)openWhenReady=state.getBoolean("openWhenReady");
         try{JSONObject saved=new SecureSession(this,"natpierce").load();if(saved!=null)config=saved;}catch(Exception failure){feedback="无法读取加密账号，请重新登录";}
-        ScrollView scroll=new ScrollView(this);page=new LinearLayout(this);page.setOrientation(LinearLayout.VERTICAL);page.setPadding(dp(22),dp(20),dp(22),dp(28));page.setBackgroundColor(palette.background);scroll.addView(page);setContentView(scroll);
-        page.setOnApplyWindowInsetsListener((view,insets)->{if(android.os.Build.VERSION.SDK_INT>=30){android.graphics.Insets bars=insets.getInsets(android.view.WindowInsets.Type.systemBars()|android.view.WindowInsets.Type.ime());view.setPadding(dp(22)+bars.left,dp(12)+bars.top,dp(22)+bars.right,dp(20)+bars.bottom);}return insets;});
-        Button back=button("‹ 返回");back.setOnClickListener(v->finish());
-        label("皎月连",26,palette.foreground);
-        label("在这里登录并连接电脑，接通后直接进入聊天。无需另外打开皎月连。",14,palette.muted);
-        label("皎月连官方内核 v"+NatPierceCore.VERSION+"。完整版已内置；轻量版首次从官网下载约 26 MB。账号仅加密保存在本机。",12,palette.muted);
-        user=field("皎月连账号",false);user.setText(config.optString("username"));
-        password=field("皎月连密码",true);password.setText(config.optString("password"));
-        login=button("登录 / 切换账号");login.setOnClickListener(v->login());
-        refresh=button("刷新我的电脑列表");refresh.setOnClickListener(v->refresh());
-        computers=new LinearLayout(this);computers.setOrientation(LinearLayout.VERTICAL);page.addView(computers);
-        label("也可以输入电脑识别码",15,palette.foreground);
-        code=field("电脑识别码",false);accessPassword=field("电脑访问密码（没有则留空）",true);
-        manual=button("选择此识别码");manual.setOnClickListener(v->{
+        ScrollView scroll=new ScrollView(this);scroll.setBackgroundColor(palette.background);page=ui.vertical();page.setPadding(ui.dp(18),ui.dp(14),ui.dp(18),ui.dp(24));page.setBackgroundColor(palette.background);scroll.addView(page);setContentView(scroll);
+        page.setOnApplyWindowInsetsListener((view,insets)->{if(android.os.Build.VERSION.SDK_INT>=30){android.graphics.Insets bars=insets.getInsets(android.view.WindowInsets.Type.systemBars()|android.view.WindowInsets.Type.ime());view.setPadding(ui.dp(18)+bars.left,ui.dp(10)+bars.top,ui.dp(18)+bars.right,ui.dp(20)+bars.bottom);}return insets;});
+        page.addView(ui.toolbar("皎月连",this::finish));
+        page.addView(ui.text("在这里登录并连接电脑，接通后直接进入聊天。无需另外打开皎月连。",13,palette.muted));
+
+        LinearLayout accountCard=card("账号登录");
+        user=field(accountCard,"皎月连账号",false);user.setText(config.optString("username"));
+        password=field(accountCard,"皎月连密码",true);password.setText(config.optString("password"));
+        login=ui.button("登录 / 切换账号");accountCard.addView(login);login.setOnClickListener(v->login());
+        refresh=ui.secondaryButton("刷新我的电脑列表");accountCard.addView(refresh);refresh.setOnClickListener(v->refresh());
+        computers=ui.vertical();accountCard.addView(computers);
+
+        LinearLayout targetCard=card("选择电脑或手动输入");
+        code=field(targetCard,"电脑识别码",false);accessPassword=field(targetCard,"电脑访问密码（没有则留空）",true);
+        manual=ui.secondaryButton("选择此识别码");targetCard.addView(manual);manual.setOnClickListener(v->{
             if(busy||NatPierceVpnService.running)return;
             String value=code.getText().toString().trim();if(value.isEmpty()||value.contains("|")||value.length()>128){feedback="请输入有效的电脑识别码";renderStatus();return;}
             choose(value,value,accessPassword.getText().toString(),false);
         });
-        targetLabel=label("",15,palette.foreground);
-        port=field("电脑插件端口（默认 9443）",false);port.setInputType(InputType.TYPE_CLASS_NUMBER);port.setText(String.valueOf(config.optInt("port",9443)));
-        connect=button("一键连接并进入聊天");connect.setOnClickListener(v->connect());
-        Button disconnect=button("断开内置皎月连");disconnect.setOnClickListener(v->{openWhenReady=false;NatPierceVpnService.disconnect(this);feedback="";renderStatus();});
-        logout=button("退出账号并清除本机皎月连信息");logout.setOnClickListener(v->{
+
+        LinearLayout connectCard=card("连接与控制");
+        targetLabel=ui.text("",15,palette.foreground);connectCard.addView(targetLabel);
+        port=field(connectCard,"电脑插件端口（默认 9443）",false);port.setInputType(InputType.TYPE_CLASS_NUMBER);port.setText(String.valueOf(config.optInt("port",9443)));
+        connect=ui.button("一键连接并进入聊天");connectCard.addView(connect);connect.setOnClickListener(v->connect());
+        Button disconnect=ui.secondaryButton("断开内置皎月连");connectCard.addView(disconnect);disconnect.setOnClickListener(v->{openWhenReady=false;NatPierceVpnService.disconnect(this);feedback="";renderStatus();});
+        logout=ui.secondaryButton("退出账号并清除本机皎月连信息");connectCard.addView(logout);logout.setOnClickListener(v->{
             if(busy||NatPierceVpnService.running){feedback="请先断开内置皎月连，等待断开完成";renderStatus();return;}
             busy=true;renderStatus();NatPierceCore.WORK.execute(()->{
                 try{if(!NatPierceVpnService.running){NatPierceCore.logoutLoaded();new SecureSession(this,"natpierce").clear();ui(()->{config=new JSONObject();user.setText("");password.setText("");accessPassword.setText("");code.setText("");computers.removeAllViews();feedback="已退出并清除皎月连账号";});}}
                 catch(Exception failure){progress(message(failure));}finally{ui(()->{busy=false;renderStatus();});}
             });
         });
-        status=label("",14,palette.accent);
-        label("电脑端需运行皎月连并开启“虚拟组网”，同时运行 Codex LAN 插件。初次免扫码连接还需开启电脑插件的“组网免扫码连接”；已有配对会继续校验原电脑证书。",13,palette.muted);
-        label("Android 同时只能使用一个 VPN。连接时，系统可能要求将当前 VPN 切换为 Codex LAN。",12,palette.muted);
+        status=ui.text("",13,palette.accent);connectCard.addView(status);
+
+        LinearLayout helpCard=card("说明");
+        helpCard.addView(ui.text("官方内核 v"+NatPierceCore.VERSION+"。完整版已内置；轻量版首次从官网下载约 26 MB。账号仅加密保存在本机。",12,palette.muted));
+        helpCard.addView(ui.text("电脑端需运行皎月连并开启“虚拟组网”，同时运行 Codex LAN 插件。初次免扫码连接还需开启电脑插件的“组网免扫码连接”；已有配对会继续校验原电脑证书。",12,palette.muted));
+        helpCard.addView(ui.text("Android 同时只能使用一个 VPN。连接时，系统可能要求将当前 VPN 切换为 Codex LAN。",12,palette.muted));
         renderStatus();
     }
-    private int dp(int n){return (int)(getResources().getDisplayMetrics().density*n+.5f);}
-    private TextView label(String value,int size,int color){TextView view=new TextView(this);view.setText(value);view.setTextSize(size);view.setTextColor(color);view.setPadding(0,dp(9),0,dp(9));page.addView(view);return view;}
-    private EditText field(String hint,boolean secret){
-        EditText input=new EditText(this);input.setHint(hint);input.setSingleLine(true);input.setTextSize(15);input.setTextColor(palette.foreground);input.setHintTextColor(palette.muted);
-        input.setInputType(InputType.TYPE_CLASS_TEXT|(secret?InputType.TYPE_TEXT_VARIATION_PASSWORD:InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS));
-        input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);input.setSaveEnabled(false);page.addView(input,new LinearLayout.LayoutParams(-1,dp(54)));return input;
+    private LinearLayout card(String title){
+        LinearLayout box=ui.vertical();box.setPadding(ui.dp(16),ui.dp(12),ui.dp(16),ui.dp(14));box.setBackground(ui.cardSurface(28,28,28,20));
+        LinearLayout.LayoutParams space=new LinearLayout.LayoutParams(-1,-2);space.topMargin=ui.dp(12);page.addView(box,space);
+        TextView heading=ui.text(title,14,palette.foreground);heading.setTypeface(null,android.graphics.Typeface.BOLD);heading.setTextIsSelectable(false);box.addView(heading);
+        return box;
     }
-    private Button button(String text){Button view=new Button(this);view.setText(text);view.setAllCaps(false);page.addView(view,new LinearLayout.LayoutParams(-1,-2));return view;}
+    private EditText field(LinearLayout parent,String hint,boolean secret){
+        EditText input=ui.field(hint);
+        input.setInputType(InputType.TYPE_CLASS_TEXT|(secret?InputType.TYPE_TEXT_VARIATION_PASSWORD:InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS));
+        input.setSaveEnabled(false);parent.addView(input);return input;
+    }
     private void ui(Runnable action){runOnUiThread(()->{if(!isDestroyed()&&!isFinishing())action.run();});}
     private void progress(String value){ui(()->{feedback=value;renderStatus();});}
     private static String message(Exception error){return error.getMessage()==null?"连接失败，请重试":error.getMessage();}
@@ -104,7 +116,7 @@ public final class NatPierceActivity extends Activity {
     }
     private void showComputers(List<NatPierceProtocol.Computer> rows){
         computers.removeAllViews();
-        for(var row:rows){Button button=new Button(this);button.setAllCaps(false);button.setText(row.name()+" · "+row.id());computers.addView(button);button.setOnClickListener(v->{if(!busy&&!NatPierceVpnService.running)choose(row.id(),row.name(),"",row.id().length()<8);});}
+        for(var row:rows){Button button=ui.secondaryButton(row.name()+" · "+row.id());computers.addView(button);button.setOnClickListener(v->{if(!busy&&!NatPierceVpnService.running)choose(row.id(),row.name(),"",row.id().length()<8);});}
     }
     private void choose(String id,String name,String secret,boolean shortId){
         try{config=credentials();config.put("target",id).put("targetName",name).put("targetPassword",secret).put("shortId",shortId);feedback="已选择电脑，点击一键连接";renderStatus();}
@@ -146,4 +158,5 @@ public final class NatPierceActivity extends Activity {
     @Override protected void onStart(){super.onStart();visible=true;IntentFilter filter=new IntentFilter(NatPierceVpnService.UPDATE);if(android.os.Build.VERSION.SDK_INT>=33)registerReceiver(updates,filter,RECEIVER_NOT_EXPORTED);else registerReceiver(updates,filter);renderStatus();}
     @Override protected void onStop(){visible=false;unregisterReceiver(updates);super.onStop();}
     @Override protected void onSaveInstanceState(Bundle state){state.putBoolean("openWhenReady",openWhenReady);super.onSaveInstanceState(state);}
+    @Override protected void onDestroy(){UiPalette.release(this);super.onDestroy();}
 }

@@ -7,6 +7,7 @@ import android.graphics.Color;
 final class UiPalette {
     private static final java.util.WeakHashMap<Context,UiPalette> palettes=new java.util.WeakHashMap<>();
     static synchronized UiPalette of(Context context){UiPalette value=palettes.get(context);if(value==null){value=new UiPalette(context);palettes.put(context,value);}return value;}
+    static synchronized void release(Context context){palettes.remove(context);}
     final boolean dark;
     final int background, foreground, muted, accent;
     UiPalette(Context context) {

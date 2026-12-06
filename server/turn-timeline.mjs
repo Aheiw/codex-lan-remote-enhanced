@@ -9,6 +9,34 @@ export function turnInput(turn) {
   const messages = turnTimeline(turn.items || []).filter(item => item.type === 'user').map(item => item.text).filter(Boolean);
   return messages.length ? messages.join('\n\n') : userText(turn.params?.input);
 }
+
+export function projectTurnItems(turn, { includeChangeCount = false } = {}) {
+  const items = turn.items || [];
+  const timeline = turnTimeline(items);
+  const userMessages = [];
+  for (const item of timeline) {
+    if (item.type === 'user' && item.text) userMessages.push(item.text);
+  }
+  const input = userMessages.length ? userMessages.join('\n\n') : userText(turn.params?.input);
+  const agentMessages = [];
+  const itemTypes = [];
+  const toolResults = [];
+  for (const item of items) {
+    itemTypes.push(item.type);
+    if (item.type === 'agentMessage') {
+      agentMessages.push(item.text);
+    } else if (item.type === 'commandExecution' || item.type === 'fileChange') {
+      toolResults.push({
+        id: item.id,
+        type: item.type,
+        status: item.status,
+        exitCode: item.exitCode,
+        ...(includeChangeCount && item.type === 'fileChange' ? { changeCount: item.changes?.length ?? 0 } : {}),
+      });
+    }
+  }
+  return { input, agentMessages, timeline, itemTypes, toolResults };
+}
 export function turnTimeline(items = []) {
   // Desktop keeps accepted steering text in a separate item, with input rather
   // than content. A later canonical user item may replace the optimistic one.

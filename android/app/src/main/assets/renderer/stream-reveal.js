@@ -43,7 +43,8 @@
     }
   }
   function clean(){for(const block of blocks)block.node.hidden=false;for(const part of segments)if(part.atom)part.node.hidden=false;segments=[];blocks=[];}
-  function finish(){if(frame)cancelAnimationFrame(frame);frame=0;pacer.shown=pacer.total;paint(total);clean();changed();}
+  function codePointLength(text){let count=0;for(let i=0;i<text.length;i++){count++;const c=text.charCodeAt(i);if(c>=0xD800&&c<=0xDBFF&&i+1<text.length){const n=text.charCodeAt(i+1);if(n>=0xDC00&&n<=0xDFFF)i++;}}return count;}
+  function finish(){if(!frame&&segments.length===0&&blocks.length===0)return;if(frame)cancelAnimationFrame(frame);frame=0;pacer.shown=pacer.total;paint(total);clean();changed();}
   function update(content,source,streaming,onHeight){
     const now=performance.now(),continuing=live&&source.startsWith(previous),instant=!streaming&&!continuing||!continuing&&source.length>500||document.hidden||root.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     cancel();changed=onHeight;total=0;
@@ -53,7 +54,7 @@
       if(node.matches('.math-inline,.math-block,.visual-block')){segments.push({atom:true,node,length:1});total++;return;}
       for(const child of [...node.childNodes])collect(child);
     }
-    if(instant){previous=source;live=!!streaming;const count=node=>{if(node.nodeType===3){total+=Array.from(node.data).length;return;}if(node.nodeType!==1||node.matches('.code-bar,.message-copy,button,summary,[hidden]'))return;if(node.matches('.math-inline,.math-block,.visual-block')){total++;return;}for(const child of node.childNodes)count(child);};count(content);pacer.reset(total,now,!!streaming,true);return;}
+    if(instant){previous=source;live=!!streaming;if(streaming){const count=node=>{if(node.nodeType===3){total+=codePointLength(node.data);return;}if(node.nodeType!==1||node.matches('.code-bar,.message-copy,button,summary,[hidden]'))return;if(node.matches('.math-inline,.math-block,.visual-block')){total++;return;}for(const child of node.childNodes)count(child);};count(content);}pacer.reset(total,now,!!streaming,true);return;}
     for(const child of [...content.childNodes]){const start=total;collect(child);if(child.nodeType===1)blocks.push({node:child,start});}
     if(continuing)pacer.receive(total,now,!!streaming);else pacer.reset(total,now,!!streaming);
     previous=source;live=!!streaming;paint(Math.floor(pacer.shown));lastHeight=now;

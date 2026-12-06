@@ -47,3 +47,84 @@ test('bundled renderers actually parse math and highlight common languages offli
   assert.match(sandbox.hljs.highlight('def example(x): return x + 1',{language:'python'}).value,/hljs-keyword/);
   assert.match(sandbox.marked.parse('- one\n  - nested\n\n~~done~~'),/<del>done<\/del>/);
 });
+test('streaming updates reuse math/code caches, deduplicate height notifications, and compute plain text lazily on click',()=>{
+  const makeNode=(type,tag='')=>{
+    const attrs=new Map(),listeners=new Map(),style={};
+    const node={
+      nodeType:type,tagName:tag.toUpperCase(),childNodes:[],parentNode:null,hidden:false,style,
+      dataset:new Proxy({},{get:(_,k)=>attrs.get('data-'+k),set:(_,k,v)=>{attrs.set('data-'+k,String(v));return true;}}),
+      classList:{contains:name=>String(node.className||'').split(/\s+/).includes(name),add:name=>{if(!node.classList.contains(name))node.className=(node.className?node.className+' ':'')+name;}},
+      get firstChild(){return node.childNodes[0]||null;},
+      get nextSibling(){const s=node.parentNode?.childNodes||[];const idx=s.indexOf(node);return idx>=0?s[idx+1]||null:null;},
+      get textContent(){return type===3?node.nodeValue:node.childNodes.map(c=>c.textContent).join('');},
+      set textContent(v){node.childNodes=[];if(type===3)node.nodeValue=String(v);else if(v)node.append(makeText(String(v)));},
+      set innerHTML(v){node.childNodes=[];if(v)node.append(makeText(String(v)));},
+      append(...items){for(const item of items){if(typeof item==='string')node.append(makeText(item));else if(item.nodeType===11){for(const c of [...item.childNodes])node.append(c);}else{if(item.parentNode)item.parentNode.childNodes=item.parentNode.childNodes.filter(x=>x!==item);item.parentNode=node;node.childNodes.push(item);}}},
+      replaceChildren(...items){node.childNodes=[];node.append(...items);},
+      replaceWith(rep){const p=node.parentNode;if(!p)return;const idx=p.childNodes.indexOf(node);const list=rep.nodeType===11?[...rep.childNodes]:[rep];for(const x of list)x.parentNode=p;p.childNodes.splice(idx,1,...list);node.parentNode=null;},
+      hasAttribute:k=>attrs.has(k),getAttribute:k=>attrs.get(k)??null,setAttribute:(k,v)=>attrs.set(k,String(v)),
+      addEventListener:(ev,fn)=>{if(!listeners.has(ev))listeners.set(ev,[]);listeners.get(ev).push(fn);},
+      click(){for(const fn of listeners.get('click')||[])fn({preventDefault(){}});},
+      querySelector(sel){return node.querySelectorAll(sel)[0]||null;},
+      querySelectorAll(sel){
+        const out=[],match=n=>n.nodeType===1&&(sel==='table'?n.tagName==='TABLE':sel==='pre'?n.tagName==='PRE':sel==='code'?n.tagName==='CODE':false);
+        const walk=n=>{for(const c of n.childNodes){if(match(c))out.push(c);walk(c);}};walk(node);return out;
+      },
+      getBoundingClientRect:()=>({height:120})
+    };
+    return node;
+  };
+  const makeText=v=>{const t=makeNode(3);t.nodeValue=String(v);return t;};
+  const content=makeNode(1,'div');content.id='content';
+  const copied=[],heights=[];let katexCalls=0,hljsCalls=0,streamFinishCalls=0,cloneCalls=0;
+  content.cloneNode=()=>{cloneCalls++;return content;};
+  const doc={
+    documentElement:{dataset:{}},
+    createElement:tag=>{
+      if(tag==='template'){
+        const tpl={content:makeNode(11)};
+        Object.defineProperty(tpl,'innerHTML',{set(html){
+          tpl.content.childNodes=[];
+          const p=makeNode(1,'p');p.append(makeText(html.replace(/<\/?p>/g,'')));
+          const pre=makeNode(1,'pre'),code=makeNode(1,'code');code.className='language-python';code.append(makeText('x=1'));pre.append(code);
+          tpl.content.append(p,pre);
+        }});
+        return tpl;
+      }
+      return makeNode(1,tag);
+    },
+    createDocumentFragment:()=>makeNode(11),
+    createTextNode:makeText,
+    createTreeWalker(rootNode){
+      const flat=[];const walk=n=>{for(const c of n.childNodes){if(c.nodeType===3)flat.push(c);else walk(c);}};walk(rootNode);
+      let idx=-1;return {get currentNode(){return flat[idx];},nextNode(){idx++;return idx<flat.length;}};
+    },
+    getElementById:id=>id==='content'?content:null
+  };
+  const sandbox=vm.createContext({
+    document:doc,
+    NodeFilter:{SHOW_TEXT:4},
+    ResizeObserver:class{observe(){}},
+    requestAnimationFrame:()=>{},
+    setTimeout:()=>{},
+    URL,
+    marked:{use(){},parse:text=>'<p>'+text+'</p>'},
+    katex:{renderToString(l){katexCalls++;return '<span>'+l+'</span>';},render(){}},
+    hljs:{getLanguage:l=>l==='python',highlight(c){hljsCalls++;return {value:'<b>'+c+'</b>'};}},
+    CodexStream:{update(){},finish(){streamFinishCalls++;}},
+    CodexNative:{copyCode:v=>copied.push(v),heightChanged:(h,v)=>heights.push([h,v])}
+  });
+  vm.runInContext(fs.readFileSync(new URL('../android/app/src/main/assets/renderer/rich-message.js',import.meta.url),'utf8'),sandbox);
+  sandbox.CodexRich.update('Hello $x^2$',true,1,false,true);
+  sandbox.CodexRich.update('Hello $x^2$ more',true,2,false,true);
+  sandbox.CodexRich.update('Hello $x^2$ more',true,2,false,true);
+  assert.equal(cloneCalls,0);
+  assert.equal(katexCalls,1);
+  assert.equal(hljsCalls,1);
+  assert.equal(heights.length,2);
+  const copyPlainBtn=content.childNodes.at(-1).childNodes[0];
+  copyPlainBtn.click();
+  assert.equal(streamFinishCalls,1);
+  assert.match(copied[0],/x\^2/);
+  assert.doesNotMatch(copied[0],/复制正文|python/);
+});

@@ -18,3 +18,20 @@ test('selected chat is first and other chats do not transmit their history or er
   assert.equal(rows[0].id,'current');assert.equal(rows[0].turns[0].input,'selected content');assert.equal(rows[1].turns[0].input,undefined);assert.equal(rows[1].turns[0].failureReason,'quota');
   const wire=mobileStateWindow(rows,null,2,null).payload;assert.deepEqual(wire.threads[0].turnOrder,['now']);assert.equal('turnOrder' in wire.threads[1],false);
 });
+test('mobileStateWindow delta detects frozen cached turns and mutable in-place updates', () => {
+  const frozenTurn = Object.freeze({ id: 't1', input: 'hello', agentMessages: ['world'] });
+  const threads = [{ id: 'c1', turns: [frozenTurn] }];
+  const first = mobileStateWindow(threads, null, 1, null);
+  assert.equal(first.payload.threads[0].turns.length, 1);
+
+  const deltaSame = mobileStateWindow(threads, first.baseline, 2, '1');
+  assert.equal(deltaSame.payload.sync, 'delta');
+  assert.equal(deltaSame.payload.threads[0].turns.length, 0);
+
+  const mutableTurn = { id: 't2', input: 'before' };
+  const mutableThreads = [{ id: 'c1', turns: [frozenTurn, mutableTurn] }];
+  const baseline2 = mobileStateWindow(mutableThreads, null, 3, null).baseline;
+  mutableTurn.input = 'after';
+  const deltaMutated = mobileStateWindow(mutableThreads, baseline2, 4, '3');
+  assert.deepEqual(deltaMutated.payload.threads[0].turns.map(t => t.id), ['t2']);
+});

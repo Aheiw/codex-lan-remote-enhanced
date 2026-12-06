@@ -75,7 +75,7 @@ export function getTurns(state) {
   return result;
 }
 
-import { turnTimeline, turnInput } from './turn-timeline.mjs';
+import { projectTurnItems } from './turn-timeline.mjs';
 import { taskFailure } from './task-failure.mjs';
 export function activeTurn(state) {
   // Older turns can retain stale inProgress flags after desktop recovery.
@@ -83,9 +83,22 @@ export function activeTurn(state) {
   const latest=getTurns(state).at(-1);
   return latest?.status==='inProgress'?latest:null;
 }
-export function summarizeThread(state) {
+
+function summarizeTurn(turn) {
+  return {
+    id: turn.turnId,
+    status: turn.status,
+    startedAtMs: turn.turnStartedAtMs,
+    durationMs: turn.durationMs,
+    failureReason: taskFailure(turn),
+    ...projectTurnItems(turn, { includeChangeCount: true }),
+  };
+}
+
+export function summarizeThread(state, turnCache = null) {
   const turns = getTurns(state);
-  const active=activeTurn(state);
+  const latest = turns.at(-1);
+  const active = latest?.status === 'inProgress' ? latest : null;
   let activity;
   if(active){
     const items=active.items||[],last=items.at(-1),reasoning=items.findLast(item=>item.type==='reasoning');
@@ -93,21 +106,20 @@ export function summarizeThread(state) {
     const summary=(typeof visible==='string'?visible:Array.isArray(visible)?visible.map(part=>typeof part==='string'?part:typeof part?.text==='string'?part.text:'').join('\n'):'').slice(0,2400);
     activity={label:state?.requests?.length?'等待处理审批或输入…':last?.type==='commandExecution'&&last.status==='inProgress'?'正在执行工具…':'正在思考…',summary};
   }
+  const summarizedTurns = turns.map(turn => {
+    if (!turnCache) return summarizeTurn(turn);
+    let projected = turnCache.get(turn);
+    if (!projected) {
+      projected = Object.freeze(summarizeTurn(turn));
+      turnCache.set(turn, projected);
+    }
+    return projected;
+  });
   return {
     activity,
     id: state?.id, cwd: state?.cwd, runtimeStatus: state?.threadRuntimeStatus?.type,
     turnCount: turns.length,
-    turns: turns.map(turn => ({
-      id: turn.turnId, status: turn.status, startedAtMs: turn.turnStartedAtMs, durationMs: turn.durationMs,failureReason:taskFailure(turn),
-      input: turnInput(turn),
-      agentMessages: (turn.items || []).filter(item => item.type === 'agentMessage').map(item => item.text),
-      timeline: turnTimeline(turn.items),
-      itemTypes: (turn.items || []).map(item => item.type),
-      toolResults: (turn.items || []).filter(item => ['commandExecution', 'fileChange'].includes(item.type)).map(item => ({
-        id: item.id, type: item.type, status: item.status, exitCode: item.exitCode,
-        ...(item.type === 'fileChange' ? { changeCount: item.changes?.length ?? 0 } : {}),
-      })),
-    })),
+    turns: summarizedTurns,
     pendingRequests: (state?.requests || []).map(request => ({ type: request.type, id: request.id, keys: Object.keys(request) })),
   };
 }

@@ -1,4 +1,18 @@
 import { createHash } from 'node:crypto';
+
+const frozenTurnDigests = new WeakMap();
+
+function digestTurn(turn) {
+  if (turn && typeof turn === 'object' && Object.isFrozen(turn)) {
+    const cached = frozenTurnDigests.get(turn);
+    if (cached !== undefined) return cached;
+    const digest = createHash('sha256').update(JSON.stringify(turn)).digest('hex');
+    frozenTurnDigests.set(turn, digest);
+    return digest;
+  }
+  return createHash('sha256').update(JSON.stringify(turn)).digest('hex');
+}
+
 export function prioritizeThreads(threads,selectedId){
   const id=selectedId||threads[0]?.id;return [...threads].sort((a,b)=>(b.id===id?1:0)-(a.id===id?1:0)).map(thread=>thread.id===id?{...thread,metadataOnly:false}:{...thread,metadataOnly:true,turns:(thread.turns||[]).slice(-1).map(({id,status,startedAtMs,failureReason})=>({id,status,startedAtMs,failureReason}))});
 }
@@ -8,14 +22,22 @@ export function mobileStateWindow(threads, previous, version, after) {
   const delta = !!previous && String(previous.version) === after;
   const signatures = new Map();
   const rows = threads.map(thread => {
-    const turns = [];
-    for (const turn of thread.turns || []) {
-      const key = JSON.stringify([thread.id, turn.id]);
-      const digest = createHash('sha256').update(JSON.stringify(turn)).digest('hex');
-      signatures.set(key, digest);
-      if (!delta || previous.signatures.get(key) !== digest) turns.push(turn);
+    const prevThreadSignatures = delta ? previous.signatures.get(thread.id) : undefined;
+    let threadSignatures = signatures.get(thread.id);
+    if (!threadSignatures) {
+      threadSignatures = new Map();
+      signatures.set(thread.id, threadSignatures);
     }
-    return { ...thread, turns, ...thread.metadataOnly?{}:{turnOrder: (thread.turns || []).map(turn => turn.id)} };
+    const turns = [];
+    const sourceTurns = thread.turns || [];
+    for (const turn of sourceTurns) {
+      const digest = digestTurn(turn);
+      threadSignatures.set(turn.id, digest);
+      if (!delta || prevThreadSignatures?.get(turn.id) !== digest) turns.push(turn);
+    }
+    const hasAuthoritativeOrder = !thread.metadataOnly
+      && (thread.historyReady || (thread.ready !== false && !('historyReady' in thread)) || (sourceTurns.length > 0 && thread.historyReady !== false));
+    return { ...thread, turns, ...(hasAuthoritativeOrder ? { turnOrder: sourceTurns.map(turn => turn.id) } : {}) };
   });
   return { payload: { sync: delta ? 'delta' : 'full', ...(delta ? { baseVersion: previous.version } : {}), threads: rows }, baseline: { version, signatures } };
 }

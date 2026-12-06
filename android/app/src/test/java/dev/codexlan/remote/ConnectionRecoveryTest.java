@@ -41,4 +41,23 @@ public class ConnectionRecoveryTest {
         }
         assertTrue(ConnectionFailure.describe(new Exception("outer",new javax.net.ssl.SSLException("inner"))).contains("证书"));
     }
+    @Test public void structuredConnectionPhasesAndVpnReadinessDoNotDependOnDisplayCopy() throws Exception {
+        JSONObject online = new JSONObject().put("online", true);
+        JSONObject thread = new JSONObject().put("ready", true);
+        assertEquals("error", UsagePresentation.connection(new JSONObject(), thread, SessionService.ConnectionPhase.ERROR));
+        assertEquals("offline", UsagePresentation.connection(new JSONObject(), thread, SessionService.ConnectionPhase.IDLE));
+        assertEquals("connected", UsagePresentation.connection(online, thread, SessionService.ConnectionPhase.CONNECTED));
+        EasyTierVpnService.running = true;
+        EasyTierVpnService.status = EasyTierVpnService.Status.CONNECTING;
+        assertFalse(EasyTierVpnService.isReady());
+        EasyTierVpnService.status = EasyTierVpnService.Status.CONNECTED;
+        assertTrue(EasyTierVpnService.isReady());
+        EasyTierVpnService.running = false;
+        assertFalse(EasyTierVpnService.isReady());
+        EasyTierVpnService.status = EasyTierVpnService.Status.DISCONNECTED;
+    }
+    @Test public void messageBodyRoutesTildeCodeFencesToRichRenderer() {
+        assertTrue(MessageBody.needsRich("~~~\nplain code\n~~~"));
+        assertFalse(MessageBody.needsRich("普通纯文本消息"));
+    }
 }
