@@ -334,3 +334,46 @@ test('command endpoint bounds raw JSON body size with maxCommandBytes', async t 
   assert.equal(res.status, 413);
   assert.equal(f.bridge.count, 0);
 });
+
+test('thread management endpoints validate payloads, enforce idempotency, and clear deleted selections', async t => {
+  const f = await fixture(t);
+  const ops = [];
+  let seenHistoryLimit = 0;
+  f.bridge.allowSelectedChats = true;
+  f.bridge.chatCreator = {};
+  f.bridge.renameThread = async (threadId, name) => { ops.push(['rename', threadId, name]); return { id: threadId, name: name.trim() }; };
+  f.bridge.pinThread = async (threadId, pinned) => { ops.push(['pin', threadId, pinned]); return { id: threadId, pinned }; };
+  f.bridge.archiveThread = async threadId => { ops.push(['archive', threadId]); return { id: threadId, archived: true }; };
+  f.bridge.deleteThread = async threadId => { ops.push(['delete', threadId]); return { id: threadId, deleted: true }; };
+  f.bridge.history = async (id, options = {}) => { seenHistoryLimit = options.limit ?? 10; return { id, ready: false, historyReady: true, turns: [] }; };
+
+  assert.equal((await f.request('POST', '/v1/threads/rename', { threadId: 'allowed-chat', name: 'Renamed' }, { 'idempotency-key': 'thread-op-key-00001' })).status, 401);
+  const token = await f.pair();
+  const auth = { authorization: `Bearer ${token}` };
+
+  const catalog = await f.request('GET', '/v1/threads', undefined, auth);
+  assert.equal(catalog.status, 200);
+  assert.equal(catalog.data.canManageThreads, true);
+
+  assert.equal((await f.request('POST', '/v1/threads/rename', { threadId: 'allowed-chat', name: '   ' }, { ...auth, 'idempotency-key': 'thread-op-key-00001' })).status, 400);
+  assert.equal((await f.request('POST', '/v1/threads/pin', { threadId: 'allowed-chat', pinned: 'yes' }, { ...auth, 'idempotency-key': 'thread-op-key-00001' })).status, 400);
+
+  const renameHeaders = { ...auth, 'idempotency-key': 'thread-op-key-00002' };
+  const [r1, r2] = await Promise.all([
+    f.request('POST', '/v1/threads/rename', { threadId: 'allowed-chat', name: 'New Name' }, renameHeaders),
+    f.request('POST', '/v1/threads/rename', { threadId: 'allowed-chat', name: 'New Name' }, renameHeaders),
+  ]);
+  assert.equal(r1.status, 200);
+  assert.deepEqual(r1, r2);
+  assert.equal(ops.filter(item => item[0] === 'rename').length, 1);
+
+  assert.equal((await f.request('POST', '/v1/threads/pin', { threadId: 'allowed-chat', pinned: true }, { ...auth, 'idempotency-key': 'thread-op-key-00003' })).status, 200);
+  assert.equal((await f.request('POST', '/v1/select', { threadId: 'allowed-chat' }, auth)).status, 200);
+  assert.equal((await f.request('POST', '/v1/threads/archive', { threadId: 'allowed-chat' }, { ...auth, 'idempotency-key': 'thread-op-key-00004' })).status, 200);
+  assert.equal((await f.request('POST', '/v1/threads/delete', { threadId: 'allowed-chat' }, { ...auth, 'idempotency-key': 'thread-op-key-00005' })).status, 200);
+
+  const history = await f.request('GET', '/v1/history?threadId=allowed-chat&limit=50', undefined, auth);
+  assert.equal(history.status, 200);
+  assert.equal(seenHistoryLimit, 50);
+  assert.deepEqual(ops.map(item => item[0]), ['rename', 'pin', 'archive', 'delete']);
+});

@@ -1,20 +1,30 @@
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {resolveDesktopBinary} from './desktop-binary.mjs';
+import {PINNED_SECTION_ID} from './sidebar.mjs';
 
-// A separate, narrowly scoped client creates empty chats only. Existing chats are never resumed here.
+function validateThreadId(threadId){
+  if(typeof threadId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(threadId))throw Error('会话编号无效');
+}
+
+// A separate, narrowly scoped client manages chat lifecycle/metadata only. Existing chats are never resumed here.
 export class ChatCreator {
   constructor(binary,{launch=launchDesktopThread}={}){this.binary=binary;this.launch=launch;}
-  async create({cwd,name,model}){
+  async runSession(clientName,errorPrefix,handler){
     const binary=await resolveDesktopBinary(this.binary),child=spawn(binary,['app-server','--listen','stdio://'],{windowsHide:true,stdio:['pipe','pipe','pipe']});
-    const pending=new Map();let sequence=0,startedId;
-    const fail=()=>{for(const entry of pending.values()){clearTimeout(entry.timer);entry.reject(Error('新建会话连接中断'));}pending.clear();};
+    const pending=new Map();let sequence=0;
+    const fail=()=>{for(const entry of pending.values()){clearTimeout(entry.timer);entry.reject(Error(errorPrefix+'连接中断'));}pending.clear();};
     child.on('error',fail);child.on('exit',fail);child.stdin.on('error',()=>{});child.stderr.on('data',()=>{});
-    const lines=createInterface({input:child.stdout});lines.on('line',line=>{let value;try{value=JSON.parse(line);}catch{return;}if(value.method&&value.id!==undefined){child.stdin.write(JSON.stringify({id:value.id,error:{code:-32601,message:'Chat creation only'}})+'\n');return;}const request=pending.get(value.id);if(!request)return;pending.delete(value.id);clearTimeout(request.timer);value.error?request.reject(Error('桌面拒绝新建会话操作')):request.resolve(value.result);});
-    const request=(method,params)=>new Promise((resolve,reject)=>{const id=++sequence,timer=setTimeout(()=>{pending.delete(id);reject(Error('新建会话回执超时，请先检查列表，避免重复创建'));},20000);pending.set(id,{resolve,reject,timer});child.stdin.write(JSON.stringify({id,method,params})+'\n',error=>{if(error){pending.delete(id);clearTimeout(timer);reject(Error('新建会话连接不可用'));}});});
+    const lines=createInterface({input:child.stdout});lines.on('line',line=>{let value;try{value=JSON.parse(line);}catch{return;}if(value.method&&value.id!==undefined){child.stdin.write(JSON.stringify({id:value.id,error:{code:-32601,message:'Chat management only'}})+'\n');return;}const request=pending.get(value.id);if(!request)return;pending.delete(value.id);clearTimeout(request.timer);value.error?request.reject(Error('桌面拒绝'+errorPrefix+'操作')):request.resolve(value.result);});
+    const request=(method,params)=>new Promise((resolve,reject)=>{const id=++sequence,timer=setTimeout(()=>{pending.delete(id);reject(Error(errorPrefix+'回执超时，请先检查列表'));},20000);pending.set(id,{resolve,reject,timer});child.stdin.write(JSON.stringify({id,method,params})+'\n',error=>{if(error){pending.delete(id);clearTimeout(timer);reject(Error(errorPrefix+'连接不可用'));}});});
     try{
-      await request('initialize',{clientInfo:{name:'codex_lan_create',version:'0.5.0'},capabilities:{experimentalApi:true}});child.stdin.write('{"method":"initialized"}\n');
-      const result=await request('thread/start',{cwd,ephemeral:false,...model?{model}:{}});startedId=result?.thread?.id;
+      await request('initialize',{clientInfo:{name:clientName,version:'0.5.0'},capabilities:{experimentalApi:true}});child.stdin.write('{"method":"initialized"}\n');
+      return await handler(request);
+    }finally{lines.close();child.stdin.end();const timer=setTimeout(()=>child.kill(),1000);timer.unref();fail();}
+  }
+  async create({cwd,name,model}){
+    return this.runSession('codex_lan_create','新建会话',async request=>{
+      const result=await request('thread/start',{cwd,ephemeral:false,...model?{model}:{}});const startedId=result?.thread?.id;
       if(!/^[a-f0-9-]{36}$/.test(startedId||''))throw Error('桌面返回的会话编号无效');
       // An untouched thread/start is not reopenable by the desktop yet. Persist
       // a default title before handing it off, without asking the user to name it.
@@ -22,7 +32,30 @@ export class ChatCreator {
       try{await request('thread/name/set',{threadId:startedId,name:title});}
       catch{throw Error('新会话已创建但尚未保存，请先同步列表，避免重复创建');}
       return {id:startedId,name:title,cwd};
-    }finally{lines.close();child.stdin.end();const timer=setTimeout(()=>child.kill(),1000);timer.unref();fail();}
+    });
+  }
+  async rename({threadId,name}){
+    validateThreadId(threadId);
+    const title=typeof name==='string'?name.trim().slice(0,80):'';
+    if(!title)throw Error('请输入会话名称');
+    await this.runSession('codex_lan_manage','重命名会话',request=>request('thread/name/set',{threadId,name:title}));
+    return {id:threadId,name:title};
+  }
+  async pin({threadId,pinned}){
+    validateThreadId(threadId);
+    const nextPinned=!!pinned;
+    await this.runSession('codex_lan_manage',nextPinned?'置顶会话':'取消置顶',request=>request('thread/section/move',{threadId,sectionId:nextPinned?PINNED_SECTION_ID:null}));
+    return {id:threadId,pinned:nextPinned};
+  }
+  async archive({threadId}){
+    validateThreadId(threadId);
+    await this.runSession('codex_lan_manage','归档会话',request=>request('thread/archive',{threadId}));
+    return {id:threadId,archived:true};
+  }
+  async delete({threadId}){
+    validateThreadId(threadId);
+    await this.runSession('codex_lan_manage','删除会话',request=>request('thread/delete',{threadId}));
+    return {id:threadId,deleted:true};
   }
   async show(id){return this.launch(id);}
 }

@@ -5,6 +5,8 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -41,6 +43,7 @@ import android.widget.ListView;
 import android.widget.PopupWindow;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import java.io.File;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -1852,6 +1855,7 @@ public final class MainActivity extends Activity {
             ui.toast("尚无聊天列表，请先连接电脑");
             return;
         }
+        refreshCatalogNow();
         try {
             List<JSONObject> rows = ChatCatalog.rows(currentState);
             Dialog drawer = ui.fullscreenDialog();
@@ -1901,7 +1905,8 @@ public final class MainActivity extends Activity {
                 id -> {
                     drawer.dismiss();
                     createProjectChat(id);
-                }
+                },
+                this::showChatActions
             );
             panel.addView(folders, new LinearLayout.LayoutParams(-1, 0, 1));
 
@@ -1961,6 +1966,285 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> creatingChat = false);
             }
         });
+    }
+
+    private void showChatActions(JSONObject row, View anchor) {
+        LinearLayout panel = ui.vertical();
+        panel.setPadding(ui.dp(6), ui.dp(6), ui.dp(6), ui.dp(6));
+        panel.setBackground(ui.cardSurface(43, 43, 43, 18));
+        panel.setClipToOutline(true);
+        PopupWindow[] popup = {null};
+        boolean pinned = row.optBoolean("pinned");
+
+        addChatMenuItem(panel, popup, "重命名", ui.foreground, () -> renameChatDialog(row));
+        addChatMenuItem(panel, popup, pinned ? "取消置顶" : "置顶", ui.foreground, () -> pinChat(row, !pinned));
+        addChatMenuItem(panel, popup, "导出 Markdown", ui.foreground, () -> exportChat(row));
+        addChatMenuItem(panel, popup, "归档", ui.foreground, () -> confirmArchiveChat(row));
+        addChatMenuItem(panel, popup, "删除", palette.dark ? 0xffff8a80 : 0xffc62828, () -> confirmDeleteChat(row));
+
+        popup[0] = AnchoredMenu.below(this, anchor, panel, ui.dp(196));
+    }
+
+    private void addChatMenuItem(LinearLayout panel, PopupWindow[] popup, String label, int color, Runnable action) {
+        TextView item = ui.text(label, 14, color);
+        item.setTextIsSelectable(false);
+        item.setGravity(Gravity.CENTER_VERTICAL);
+        item.setPadding(ui.dp(14), 0, ui.dp(14), 0);
+        item.setMinHeight(ui.dp(46));
+        item.setBackground(ui.pressable(ui.rounded(Color.TRANSPARENT, 12), 12, false));
+        item.setOnClickListener(v -> {
+            if (popup[0] != null) popup[0].dismiss();
+            action.run();
+        });
+        panel.addView(item, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private void manageThread(String path, JSONObject payload, String successMessage, Runnable onSuccess) {
+        if (api == null || currentState == null || !currentState.optBoolean("online")) {
+            ui.toast("请先连接电脑");
+            return;
+        }
+        RemoteApi original = api;
+        String operation = UUID.randomUUID().toString();
+        worker.execute(() -> {
+            RemoteApi channel = original.readChannel();
+            try {
+                channel.call("POST", path, payload, operation);
+                runOnUiThread(() -> {
+                    if (api != original || isDestroyed()) return;
+                    ui.toast(successMessage);
+                    onSuccess.run();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (api == original && !isDestroyed()) ui.toast(ui.error(e));
+                });
+            } finally {
+                channel.cancel();
+            }
+        });
+    }
+
+    private void renameChatDialog(JSONObject row) {
+        String id = row.optString("id");
+        LinearLayout container = ui.vertical();
+        container.setPadding(ui.dp(20), ui.dp(8), ui.dp(20), 0);
+        EditText input = ui.field("输入新的会话名称");
+        input.setText(row.optString("name"));
+        input.setSelection(input.getText().length());
+        container.addView(input);
+
+        new AlertDialog.Builder(this)
+            .setTitle("重命名会话")
+            .setView(container)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("保存", (dialog, which) -> {
+                String nextName = input.getText().toString().trim();
+                if (nextName.isEmpty() || nextName.length() > 80) {
+                    ui.toast("请输入 1 到 80 个字符的会话名称");
+                    return;
+                }
+                try {
+                    manageThread(
+                        "/v1/threads/rename",
+                        new JSONObject().put("threadId", id).put("name", nextName),
+                        "已重命名",
+                        () -> notifyServiceRename(id, nextName)
+                    );
+                } catch (Exception e) {
+                    ui.toast(ui.error(e));
+                }
+            })
+            .show();
+    }
+
+    private void pinChat(JSONObject row, boolean pinned) {
+        try {
+            manageThread(
+                "/v1/threads/pin",
+                new JSONObject().put("threadId", row.optString("id")).put("pinned", pinned),
+                pinned ? "已置顶" : "已取消置顶",
+                this::refreshCatalogNow
+            );
+        } catch (Exception e) {
+            ui.toast(ui.error(e));
+        }
+    }
+
+    private void confirmArchiveChat(JSONObject row) {
+        String id = row.optString("id");
+        String title = row.optString("name", "该会话");
+        new AlertDialog.Builder(this)
+            .setTitle("归档会话")
+            .setMessage("确定归档“" + title + "”吗？归档后可在电脑 Codex 的已归档列表中查看。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("归档", (dialog, which) -> {
+                try {
+                    manageThread(
+                        "/v1/threads/archive",
+                        new JSONObject().put("threadId", id),
+                        "已归档",
+                        () -> handleThreadRemoved(id)
+                    );
+                } catch (Exception e) {
+                    ui.toast(ui.error(e));
+                }
+            })
+            .show();
+    }
+
+    private void confirmDeleteChat(JSONObject row) {
+        String id = row.optString("id");
+        String title = row.optString("name", "该会话");
+        new AlertDialog.Builder(this)
+            .setTitle("删除会话")
+            .setMessage("确定永久删除“" + title + "”吗？删除后无法恢复。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("删除", (dialog, which) -> {
+                try {
+                    manageThread(
+                        "/v1/threads/delete",
+                        new JSONObject().put("threadId", id),
+                        "已删除",
+                        () -> handleThreadRemoved(id)
+                    );
+                } catch (Exception e) {
+                    ui.toast(ui.error(e));
+                }
+            })
+            .show();
+    }
+
+    private void handleThreadRemoved(String id) {
+        drafts.remove(id);
+        if (id.equals(selectedThreadId)) {
+            JSONArray catalog = currentState == null ? null : currentState.optJSONArray("catalog");
+            JSONArray fallback = catalog != null && catalog.length() > 0
+                ? catalog
+                : (currentState == null ? null : currentState.optJSONArray("threads"));
+            selectedThreadId = MobileState.replacementSelection(fallback, id);
+            if (composer != null) composer.setText(drafts.containsKey(selectedThreadId) ? drafts.get(selectedThreadId) : "");
+        }
+        if (api != null) {
+            try {
+                startForegroundService(
+                    new Intent(this, SessionService.class)
+                        .setAction(SessionService.ACTION_THREAD_REMOVED)
+                        .putExtra("removedThreadId", id)
+                );
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void notifyServiceRename(String id, String nextName) {
+        if (api == null) return;
+        try {
+            startForegroundService(
+                new Intent(this, SessionService.class)
+                    .setAction(SessionService.ACTION_THREAD_RENAMED)
+                    .putExtra("renamedThreadId", id)
+                    .putExtra("name", nextName)
+            );
+        } catch (Exception ignored) {}
+    }
+
+    private void refreshCatalogNow() {
+        if (api == null) return;
+        try {
+            startForegroundService(new Intent(this, SessionService.class).setAction(SessionService.ACTION_REFRESH_CATALOG));
+        } catch (Exception ignored) {}
+    }
+
+    private JSONObject findStateThread(String id) {
+        JSONArray threads = currentState == null ? null : currentState.optJSONArray("threads");
+        if (threads == null) return null;
+        for (int i = 0; i < threads.length(); i++) {
+            JSONObject item = threads.optJSONObject(i);
+            if (item != null && id.equals(item.optString("id"))) return item;
+        }
+        return null;
+    }
+
+    private void exportChat(JSONObject row) {
+        String id = row.optString("id");
+        JSONObject cached = findStateThread(id);
+        boolean online = api != null && currentState != null && currentState.optBoolean("online");
+        if (!online) {
+            if (cached == null) {
+                ui.toast("暂无可导出的本地记录，请先连接电脑");
+                return;
+            }
+            presentExportDialog(cached);
+            return;
+        }
+        RemoteApi original = api;
+        ui.toast("正在准备导出…");
+        worker.execute(() -> {
+            RemoteApi channel = original.readChannel();
+            JSONObject source = cached;
+            try {
+                String path = "/v1/history?threadId=" + java.net.URLEncoder.encode(id, "UTF-8") + "&limit=50";
+                JSONObject fetched = channel.call("GET", path, null, null).getJSONObject("thread");
+                if (fetched.optString("name").isEmpty() && !row.optString("name").isEmpty()) {
+                    fetched.put("name", row.optString("name"));
+                }
+                int cachedTurns = cached != null && cached.optJSONArray("turns") != null ? cached.optJSONArray("turns").length() : 0;
+                int fetchedTurns = fetched.optJSONArray("turns") != null ? fetched.optJSONArray("turns").length() : 0;
+                source = cached != null && cached.optBoolean("ready") && cachedTurns >= fetchedTurns ? cached : fetched;
+            } catch (Exception e) {
+                if (source == null) {
+                    runOnUiThread(() -> {
+                        if (api == original && !isDestroyed()) ui.toast(ui.error(e));
+                    });
+                    return;
+                }
+            } finally {
+                channel.cancel();
+            }
+            JSONObject finalThread = source;
+            runOnUiThread(() -> {
+                if (api == original && !isDestroyed()) presentExportDialog(finalThread);
+            });
+        });
+    }
+
+    private void presentExportDialog(JSONObject thread) {
+        try {
+            String title = thread.optString("name", "Codex 会话");
+            String filename = ChatExport.filename(thread);
+            String markdown = ChatExport.markdown(thread);
+            String[] choices = {"保存到本地", "分享文件", "复制 Markdown"};
+            new AlertDialog.Builder(this)
+                .setTitle("导出“" + title + "”")
+                .setItems(choices, (dialog, which) -> {
+                    if (which == 2) {
+                        ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                        if (clipboard != null) {
+                            clipboard.setPrimaryClip(ClipData.newPlainText(title, markdown));
+                            ui.toast("已复制 Markdown");
+                        }
+                        return;
+                    }
+                    worker.execute(() -> {
+                        try {
+                            File exported = chatFiles.writeExport(filename, markdown);
+                            runOnUiThread(() -> {
+                                if (isDestroyed()) return;
+                                if (which == 0) chatFiles.saveFile(exported);
+                                else chatFiles.shareFile(exported, title);
+                            });
+                        } catch (Exception e) {
+                            runOnUiThread(() -> {
+                                if (!isDestroyed()) ui.toast(ui.error(e));
+                            });
+                        }
+                    });
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+        } catch (Exception e) {
+            ui.toast(ui.error(e));
+        }
     }
 
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {

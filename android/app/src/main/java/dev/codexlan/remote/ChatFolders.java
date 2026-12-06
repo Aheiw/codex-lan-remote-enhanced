@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import org.json.JSONObject;
 
@@ -37,9 +38,10 @@ final class ChatFolders extends ListView {
 
     private final Activity activity;
     private final String computer;
-    private final String selected;
+    private String selected;
     private final Consumer<String> open;
     private final Consumer<String> create;
+    private final BiConsumer<JSONObject, View> manage;
     private final UiPalette palette;
     private final SharedPreferences preferences;
     private final float density;
@@ -80,12 +82,14 @@ final class ChatFolders extends ListView {
         final GradientDrawable background;
         final TextView title;
         final TextView subtitle;
+        final ImageView more;
 
-        ChatHolder(LinearLayout box, GradientDrawable background, TextView title, TextView subtitle) {
+        ChatHolder(LinearLayout box, GradientDrawable background, TextView title, TextView subtitle, ImageView more) {
             this.box = box;
             this.background = background;
             this.title = title;
             this.subtitle = subtitle;
+            this.more = more;
         }
     }
 
@@ -247,7 +251,12 @@ final class ChatFolders extends ListView {
         subtitle.setPadding(0, dp(3), 0, 0);
         labels.addView(subtitle);
 
-        ChatHolder holder = new ChatHolder(box, background, title, subtitle);
+        ImageView more = new ImageView(activity);
+        more.setImageDrawable(icon("more", palette.muted));
+        more.setPadding(dp(9), dp(9), dp(9), dp(9));
+        box.addView(more, new LinearLayout.LayoutParams(dp(36), dp(36)));
+
+        ChatHolder holder = new ChatHolder(box, background, title, subtitle, more);
         box.setTag(holder);
         return holder;
     }
@@ -256,13 +265,24 @@ final class ChatFolders extends ListView {
         String id = row.optString("id");
         boolean isSelected = id.equals(selected);
         holder.background.setColor(isSelected ? (palette.dark ? 0xff232724 : 0xfff0f4f1) : Color.TRANSPARENT);
-        holder.title.setText(row.optString("name", "桌面聊天"));
+        String name = row.optString("name", "桌面聊天");
+        holder.title.setText(name);
         String detail = isSelected ? "当前会话"
             : row.optBoolean("ready") ? "实时已连接"
             : row.optBoolean("historyReady") ? "历史已同步"
             : "正在同步历史";
         holder.subtitle.setText(detail);
         holder.box.setOnClickListener(v -> open.accept(id));
+        holder.more.setContentDescription("会话操作：" + name);
+        holder.more.setVisibility(manage == null ? View.GONE : View.VISIBLE);
+        holder.more.setOnClickListener(v -> {
+            if (manage != null) manage.accept(row, holder.more);
+        });
+        holder.box.setOnLongClickListener(v -> {
+            if (manage == null) return false;
+            manage.accept(row, holder.more);
+            return true;
+        });
         holder.box.animate().cancel();
         if (animateGroup.equals(row.optString("groupId", "chats"))) {
             holder.box.setAlpha(0.3f);
@@ -280,13 +300,15 @@ final class ChatFolders extends ListView {
             if (state == null || !computer.equals(state.optString("computer"))) return;
             try {
                 rows = ChatCatalog.rows(state);
+                String active = state.optString("selectedThreadId");
+                if (!active.isEmpty() || rows.isEmpty()) selected = active;
                 rebuild(false);
             } catch (Exception ignored) {}
         }
     };
 
     ChatFolders(Activity activity, List<JSONObject> rows, String computer, String selected,
-            Consumer<String> open, Consumer<String> create) {
+            Consumer<String> open, Consumer<String> create, BiConsumer<JSONObject, View> manage) {
         super(activity);
         this.activity = activity;
         this.rows = rows;
@@ -294,6 +316,7 @@ final class ChatFolders extends ListView {
         this.selected = selected;
         this.open = open;
         this.create = create;
+        this.manage = manage;
         this.palette = UiPalette.of(activity);
         this.preferences = activity.getSharedPreferences("chatFolders", Context.MODE_PRIVATE);
         this.density = activity.getResources().getDisplayMetrics().density;
@@ -344,12 +367,13 @@ final class ChatFolders extends ListView {
     }
 
     private void rebuild(boolean force) {
-        StringBuilder next = new StringBuilder(query);
+        StringBuilder next = new StringBuilder(query).append('|').append(selected);
         for (JSONObject row : rows) {
             next.append(row.optString("id"))
                 .append(row.optString("name"))
                 .append(row.optString("groupId"))
                 .append(row.optString("groupName"))
+                .append(row.optBoolean("pinned"))
                 .append(row.optBoolean("projectPinned"))
                 .append(row.optInt("groupOrder"))
                 .append(row.optInt("order"))

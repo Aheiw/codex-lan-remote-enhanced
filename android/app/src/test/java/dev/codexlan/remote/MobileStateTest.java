@@ -646,4 +646,55 @@ public class MobileStateTest {
         assertEquals(MessageBody.fnv1a64Hex("abc"), MessageBody.fnv1a64Hex("abc"));
         assertNotEquals(MessageBody.fnv1a64Hex("abc"), MessageBody.fnv1a64Hex("abd"));
     }
+    @Test public void authoritativeCatalogIgnoresUncatalogedCachedThreadsAndPrunesState() throws Exception {
+        JSONArray catalog = new JSONArray()
+            .put(new JSONObject().put("id", "keep").put("groupId", "project:p").put("groupName", "Codex").put("groupOrder", 0));
+        JSONArray threads = new JSONArray()
+            .put(new JSONObject().put("id", "keep").put("name", "Live Name").put("ready", true))
+            .put(new JSONObject().put("id", "archived").put("name", "新聊天").put("ready", false));
+        JSONObject state = new JSONObject()
+            .put("catalog", catalog)
+            .put("threads", threads)
+            .put("selectedThreadId", "archived");
+
+        java.util.List<JSONObject> rows = ChatCatalog.rows(state);
+        assertEquals(1, rows.size());
+        assertEquals("keep", rows.get(0).getString("id"));
+        assertEquals("Live Name", rows.get(0).getString("name"));
+
+        JSONObject pruned = MobileState.pruneCatalog(state, catalog);
+        assertEquals(1, pruned.getJSONArray("threads").length());
+        assertEquals("keep", pruned.getString("selectedThreadId"));
+        assertEquals("archived", pruned.getString("recoveredSelectionFrom"));
+        assertTrue(pruned.getBoolean("catalogAuthoritative"));
+
+        JSONObject renamed = MobileState.renameThread(pruned, "keep", "  Renamed Chat  ");
+        assertEquals("Renamed Chat", renamed.getJSONArray("catalog").getJSONObject(0).getString("name"));
+        assertEquals("Renamed Chat", renamed.getJSONArray("threads").getJSONObject(0).getString("name"));
+
+        JSONObject removed = MobileState.removeThread(renamed, "keep");
+        assertEquals(0, removed.getJSONArray("catalog").length());
+        assertEquals(0, removed.getJSONArray("threads").length());
+        assertEquals("", removed.getString("selectedThreadId"));
+        assertEquals("keep", removed.getString("recoveredSelectionFrom"));
+        assertEquals(0, ChatCatalog.rows(removed).size());
+    }
+    @Test public void chatExportFormatsTurnsToolsAndSanitizesFilename() throws Exception {
+        JSONObject thread = new JSONObject()
+            .put("id", "c1")
+            .put("name", "Fix/Sidebar: Sync?")
+            .put("turns", new JSONArray().put(new JSONObject()
+                .put("id", "t1")
+                .put("status", "completed")
+                .put("timeline", new JSONArray()
+                    .put(new JSONObject().put("type", "user").put("text", "检查一下侧栏"))
+                    .put(new JSONObject().put("type", "tool").put("title", "rg -n ChatCatalog").put("status", "completed"))
+                    .put(new JSONObject().put("type", "message").put("text", "已经修好了。")))));
+        assertEquals("Fix Sidebar Sync.md", ChatExport.filename(thread));
+        String md = ChatExport.markdown(thread);
+        assertTrue(md.startsWith("# Fix/Sidebar: Sync?"));
+        assertTrue(md.contains("## 用户\n\n检查一下侧栏"));
+        assertTrue(md.contains("> 工具 (完成): rg -n ChatCatalog"));
+        assertTrue(md.contains("## 助手\n\n已经修好了。"));
+    }
 }

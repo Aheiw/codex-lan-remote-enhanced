@@ -15,6 +15,7 @@ export class DesktopBridge extends EventEmitter {
     this.allowSelectedChats = allowSelectedChats;
     this.chatCreator=chatCreator;
     this.catalogRows = threads;
+    this.catalogSynced = false;
     this.clientFactory = clientFactory;
     this.generation = 0;
     this.closed = false;
@@ -53,16 +54,104 @@ export class DesktopBridge extends EventEmitter {
       await Promise.allSettled([...this.entries.values()].map(entry => this.hydrate(entry, generation)));
     } catch { this.scheduleReconnect(); }
   }
+  async refreshCatalog({ force = false } = {}) {
+    if (!this.historyReader || (!force && this.catalogAt && Date.now() - this.catalogAt <= 15000)) return;
+    try {
+      const listed = await this.historyReader.list();
+      this.catalogRows = listed;
+      this.catalogAt = Date.now();
+      this.catalogSynced = true;
+      const activeById = new Map(listed.map(row => [row.id, row]));
+      let changed = false;
+      for (const [id, entry] of [...this.entries.entries()]) {
+        const nextRow = activeById.get(id);
+        if (!nextRow) {
+          if (entry.createdAt && Date.now() - entry.createdAt < 10000) continue;
+          this.client?.unfollowThread?.(id);
+          clearTimeout(entry.repairTimer);
+          this.entries.delete(id);
+          changed = true;
+        } else if (nextRow.name && entry.name !== nextRow.name) {
+          entry.name = nextRow.name;
+          entry.autoName = false;
+          changed = true;
+        }
+      }
+      if (changed) this.emit('changed');
+    } catch { /* Keep known chats available. */ }
+  }
   async catalog() {
-    if (this.historyReader && (!this.catalogAt || Date.now() - this.catalogAt > 15000)) {
-      try { this.catalogRows = await this.historyReader.list(); this.catalogAt = Date.now(); } catch { /* Keep known chats available. */ }
-    }
+    await this.refreshCatalog();
     const rows = new Map(this.catalogRows.map(row => [row.id, row]));
-    for (const entry of this.entries.values()) {if(entry.autoName&&rows.get(entry.id)?.name)entry.name=rows.get(entry.id).name;rows.set(entry.id, { ...rows.get(entry.id), id: entry.id, name: entry.name });}
+    for (const entry of this.entries.values()) {
+      // Once the desktop catalog has synced, never resurrect archived or deleted entries into ungrouped chats.
+      if (this.historyReader && this.catalogSynced && !rows.has(entry.id) && !(entry.createdAt && Date.now() - entry.createdAt < 10000)) continue;
+      const base = rows.get(entry.id);
+      if (base?.name) entry.name = base.name;
+      rows.set(entry.id, { ...base, id: entry.id, name: base?.name || entry.name });
+    }
     return [...rows.values()];
   }
   async usage() {
     return this.historyReader?.usage ? this.historyReader.usage() : {available:false,primary:null,secondary:null,updatedAt:null,stale:true};
+  }
+  async requireManagedThread(threadId) {
+    if (!this.allowSelectedChats || !this.chatCreator) throw Error('请先在电脑允许手机控制和新建会话');
+    const row = (await this.catalog()).find(item => item.id === threadId);
+    if (!row) {
+      const error = Error('聊天已不存在于本机列表中');
+      error.code = 'THREAD_NOT_FOUND';
+      throw error;
+    }
+    return row;
+  }
+  dropEntry(threadId) {
+    const entry = this.entries.get(threadId);
+    if (entry) {
+      this.client?.unfollowThread?.(threadId);
+      clearTimeout(entry.repairTimer);
+      this.entries.delete(threadId);
+    }
+    this.catalogRows = this.catalogRows.filter(row => row.id !== threadId);
+    this.catalogAt = Date.now();
+    this.emit('changed');
+  }
+  async renameThread(threadId, name) {
+    await this.requireManagedThread(threadId);
+    if (typeof this.chatCreator.rename !== 'function') throw Error('当前桌面版本不支持重命名会话');
+    const result = await this.chatCreator.rename({ threadId, name });
+    const entry = this.entries.get(threadId);
+    if (entry) {
+      entry.name = result.name;
+      entry.autoName = false;
+    }
+    this.catalogRows = this.catalogRows.map(row => row.id === threadId ? { ...row, name: result.name } : row);
+    this.catalogAt = Date.now();
+    this.emit('changed');
+    return result;
+  }
+  async pinThread(threadId, pinned) {
+    await this.requireManagedThread(threadId);
+    if (typeof this.chatCreator.pin !== 'function') throw Error('当前桌面版本不支持置顶会话');
+    const result = await this.chatCreator.pin({ threadId, pinned: !!pinned });
+    this.catalogAt = 0;
+    await this.refreshCatalog({ force: true });
+    this.emit('changed');
+    return result;
+  }
+  async archiveThread(threadId) {
+    await this.requireManagedThread(threadId);
+    if (typeof this.chatCreator.archive !== 'function') throw Error('当前桌面版本不支持归档会话');
+    const result = await this.chatCreator.archive({ threadId });
+    this.dropEntry(threadId);
+    return result;
+  }
+  async deleteThread(threadId) {
+    await this.requireManagedThread(threadId);
+    if (typeof this.chatCreator.delete !== 'function') throw Error('当前桌面版本不支持删除会话');
+    const result = await this.chatCreator.delete({ threadId });
+    this.dropEntry(threadId);
+    return result;
   }
   async createThread({baseThreadId,name}){
     if(!this.allowSelectedChats||!this.chatCreator)throw Error('请先在电脑允许手机选择和新建会话');
@@ -71,22 +160,28 @@ export class DesktopBridge extends EventEmitter {
     const title=typeof name==='string'?name.trim().slice(0,80):'';
     const created=await this.chatCreator.create({cwd,name:title,model:this.entries.get(baseThreadId)?.store.state?.latestModel});
     const row={id:created.id,name:created.name,groupId:base.groupId==='pinned'?'chats':base.groupId,groupName:base.groupId==='pinned'?'其他会话':base.groupName,groupOrder:base.groupOrder,updatedAt:Date.now()/1000};
-    this.catalogRows.push(row);this.entries.set(created.id,{...row,autoName:!title,writable:true,history:[],store:new ThreadState(),ready:false,consumed:new Set()});this.client?.enableThreadControl(created.id);this.catalogAt=0;this.emit('changed');
+    this.catalogRows.push(row);this.entries.set(created.id,{...row,createdAt:Date.now(),autoName:!title,writable:true,history:[],store:new ThreadState(),ready:false,consumed:new Set()});this.client?.enableThreadControl(created.id);this.catalogAt=0;this.emit('changed');
     try{await this.chatCreator.show(created.id);}catch{/* Keep the created chat; never create a duplicate because opening the window failed. */}
     await this.openThread(created.id);return {id:created.id,name:created.name};
   }
-  async history(threadId) {
+  async history(threadId, { limit = 10 } = {}) {
     const row=(await this.catalog()).find(row=>row.id===threadId);
     if(!row || !this.historyReader)throw Error('聊天不在可同步列表中');
+    const bounded = Math.max(1, Math.min(50, Number(limit) || 10));
     // Background history reads never acquire desktop writer ownership or load media.
     return {...row,ready:false,writable:false,historyReady:true,historyUpdatedAt:row.updatedAt??0,
-      turns:await this.backgroundHistoryReader.turns(threadId,{limit:10}),questions:[],approvals:[],activeTurnId:''};
+      turns:await this.backgroundHistoryReader.turns(threadId,{limit:bounded}),questions:[],approvals:[],activeTurnId:''};
   }
   async openThread(id) {
     if (this.entries.has(id)) {
-      const entry = this.entries.get(id);
-      this.entries.delete(id);this.entries.set(id,entry);
-      void this.hydrate(entry, this.generation, { forceHistory: true }); return;
+      if (this.historyReader && (!this.catalogAt || Date.now() - this.catalogAt > 15000)) {
+        await this.catalog();
+      }
+      if (this.entries.has(id)) {
+        const entry = this.entries.get(id);
+        this.entries.delete(id);this.entries.set(id,entry);
+        void this.hydrate(entry, this.generation, { forceHistory: true }); return;
+      }
     }
     const row = (await this.catalog()).find(row => row.id === id);
     if (!row) {const error=Error('聊天已不存在于本机列表中');error.code='THREAD_NOT_FOUND';throw error;}

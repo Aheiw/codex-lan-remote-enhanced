@@ -6,11 +6,21 @@ import java.util.*;
 final class ChatCatalog {
     static List<JSONObject> rows(JSONObject state) throws Exception {
         LinkedHashMap<String,JSONObject> rows=new LinkedHashMap<>();
-        for(String key:new String[]{"catalog","threads"}){
-            JSONArray source=state.optJSONArray(key);if(source==null)continue;
-            for(int i=0;i<source.length();i++){
-                JSONObject next=source.getJSONObject(i);String id=next.getString("id");JSONObject row=rows.get(id);
-                if(row==null){row=MobileState.copyFields(next);rows.put(id,row);}else for(String field:new String[]{"name","ready","historyReady"})if(next.has(field))row.put(field,next.get(field));
+        JSONArray catalog=state.optJSONArray("catalog");
+        boolean authoritative=catalog!=null&&(catalog.length()>0||state.optBoolean("catalogAuthoritative"));
+        if(catalog!=null){
+            for(int i=0;i<catalog.length();i++){
+                JSONObject next=catalog.getJSONObject(i);String id=next.getString("id");
+                rows.put(id,MobileState.copyFields(next));
+            }
+        }
+        JSONArray threads=state.optJSONArray("threads");
+        if(threads!=null){
+            for(int i=0;i<threads.length();i++){
+                JSONObject next=threads.getJSONObject(i);String id=next.getString("id");JSONObject row=rows.get(id);
+                if(row==null){
+                    if(!authoritative)rows.put(id,MobileState.copyFields(next));
+                }else for(String field:new String[]{"name","ready","historyReady"})if(next.has(field))row.put(field,next.get(field));
             }
         }
         ArrayList<JSONObject> result=new ArrayList<>(rows.values());

@@ -13,6 +13,53 @@ final class MobileState {
     static String replacementSelection(JSONArray catalog,String missing){
         if(catalog!=null)for(int i=0;i<catalog.length();i++){JSONObject row=catalog.optJSONObject(i);if(row!=null&&!row.optString("id").isEmpty()&&!row.optString("id").equals(missing))return row.optString("id");}return "";
     }
+    static JSONObject pruneCatalog(JSONObject state,JSONArray catalog) throws Exception {
+        if(state==null||catalog==null)return state;
+        java.util.HashSet<String> allowed=new java.util.HashSet<>();
+        for(int i=0;i<catalog.length();i++){JSONObject row=catalog.optJSONObject(i);if(row!=null&&!row.optString("id").isEmpty())allowed.add(row.optString("id"));}
+        JSONObject result=copyFields(state);
+        JSONArray before=state.optJSONArray("threads"),kept=new JSONArray();
+        if(before!=null)for(int i=0;i<before.length();i++){JSONObject row=before.optJSONObject(i);if(row!=null&&allowed.contains(row.optString("id")))kept.put(row);}
+        result.put("threads",kept).put("catalog",catalog).put("catalogAuthoritative",true);
+        String selected=result.optString("selectedThreadId");
+        if(!selected.isEmpty()&&!allowed.contains(selected)){
+            result.put("selectedThreadId",replacementSelection(catalog,selected)).put("recoveredSelectionFrom",selected);
+        }
+        return result;
+    }
+    static JSONObject removeThread(JSONObject state,String threadId) throws Exception {
+        if(state==null||threadId==null||threadId.isEmpty())return state;
+        JSONArray catalog=state.optJSONArray("catalog");
+        if(catalog!=null){
+            JSONArray nextCatalog=new JSONArray();
+            for(int i=0;i<catalog.length();i++){JSONObject row=catalog.optJSONObject(i);if(row!=null&&!threadId.equals(row.optString("id")))nextCatalog.put(row);}
+            return pruneCatalog(state,nextCatalog);
+        }
+        JSONObject result=copyFields(state);
+        JSONArray before=state.optJSONArray("threads"),kept=new JSONArray();
+        if(before!=null)for(int i=0;i<before.length();i++){JSONObject row=before.optJSONObject(i);if(row!=null&&!threadId.equals(row.optString("id")))kept.put(row);}
+        result.put("threads",kept);
+        if(threadId.equals(result.optString("selectedThreadId"))){
+            result.put("selectedThreadId",replacementSelection(kept,threadId)).put("recoveredSelectionFrom",threadId);
+        }
+        return result;
+    }
+    static JSONObject renameThread(JSONObject state,String threadId,String name) throws Exception {
+        if(state==null||threadId==null||threadId.isEmpty()||name==null||name.trim().isEmpty())return state;
+        String clean=name.trim();
+        JSONObject result=copyFields(state);
+        for(String key:new String[]{"catalog","threads"}){
+            JSONArray source=state.optJSONArray(key);if(source==null)continue;
+            JSONArray updated=new JSONArray();
+            for(int i=0;i<source.length();i++){
+                JSONObject row=source.optJSONObject(i);
+                if(row!=null&&threadId.equals(row.optString("id")))row=copyFields(row).put("name",clean);
+                if(row!=null)updated.put(row);
+            }
+            result.put(key,updated);
+        }
+        return result;
+    }
     static JSONObject mergeHistory(JSONObject previous,JSONObject history) throws Exception {
         JSONObject result=copyFields(previous);JSONArray before=previous.optJSONArray("threads"),after=new JSONArray();boolean found=false;
         if(before!=null)for(int i=0;i<before.length();i++){

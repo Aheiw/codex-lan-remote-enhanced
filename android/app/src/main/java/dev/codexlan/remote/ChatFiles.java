@@ -101,6 +101,25 @@ final class ChatFiles {
         previewCard(local,web,previewWidth(),(int)(activity.getResources().getDisplayMetrics().heightPixels*.72f));
     }
     void saveGenerated(String name,String base64){worker.execute(()->{try{byte[] bytes=android.util.Base64.decode(base64,android.util.Base64.DEFAULT);if(bytes.length>12*1024*1024)throw new IOException("图形文件过大");File root=new File(activity.getCacheDir(),"previews");root.mkdirs();File target=new File(root,java.util.UUID.randomUUID()+"-"+name);try(FileOutputStream output=new FileOutputStream(target)){output.write(bytes);}ui(()->save(target));}catch(Exception error){error(error);}});}
+    File writeExport(String name,String content) throws IOException {
+        String safe=name.replaceAll("[^\\p{L}\\p{N}._ -]","_").trim();
+        if(safe.isEmpty())safe="codex-chat.md";
+        if(safe.length()>120)safe=safe.substring(safe.length()-120);
+        File root=new File(activity.getCacheDir(),"previews");
+        if(!root.isDirectory()&&!root.mkdirs())throw new IOException("无法建立导出缓存");
+        File target=new File(root,hash(java.util.UUID.randomUUID().toString())+"-"+safe);
+        try(FileOutputStream output=new FileOutputStream(target)){output.write(content.getBytes(StandardCharsets.UTF_8));}
+        return target;
+    }
+    void saveFile(File local){save(local);}
+    void shareFile(File local,String title){
+        Uri uri=new Uri.Builder().scheme("content").authority(activity.getPackageName()+".previews").appendPath(local.getName()).build();
+        String type=mime(local);
+        if("application/octet-stream".equals(type)&&local.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".md"))type="text/markdown";
+        Intent intent=new Intent(Intent.ACTION_SEND).setType(type).putExtra(Intent.EXTRA_STREAM,uri).putExtra(Intent.EXTRA_SUBJECT,title).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        intent.setClipData(ClipData.newRawUri(title,uri));
+        try{activity.startActivity(Intent.createChooser(intent,"分享会话"));}catch(ActivityNotFoundException e){Toast.makeText(activity,"手机未找到可分享的应用",Toast.LENGTH_LONG).show();}
+    }
     void remoteImage(String address){
         Toast.makeText(activity,"正在加载图片…",Toast.LENGTH_SHORT).show();
         worker.execute(()->{try{

@@ -172,7 +172,7 @@ export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', d
         changed(); reply(response, 200, { revoked: true }); return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/threads') {
-        reply(response, 200, { threads: await bridge.catalog(),canCreateThreads:!!bridge.allowSelectedChats&&!!bridge.chatCreator }); return;
+        reply(response, 200, { threads: await bridge.catalog(),canCreateThreads:!!bridge.allowSelectedChats&&!!bridge.chatCreator,canManageThreads:!!bridge.allowSelectedChats&&!!bridge.chatCreator }); return;
       }
       if(request.method==='POST'&&url.pathname==='/v1/threads/new'){
         const input=await body(request),id=request.headers['idempotency-key'];
@@ -187,9 +187,44 @@ export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', d
           selections.set(sessionHash,created.id);reply(response,200,created);
         }catch(error){throw fail(error.status||409,error.message);}return;
       }
+      if(request.method==='POST'&&['/v1/threads/rename','/v1/threads/pin','/v1/threads/archive','/v1/threads/delete'].includes(url.pathname)){
+        const op=url.pathname.slice('/v1/threads/'.length);
+        const input=await body(request),id=request.headers['idempotency-key'];
+        if(typeof input.threadId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(input.threadId))throw fail(400,'需要有效聊天 ID');
+        if(op==='rename'&&(typeof input.name!=='string'||!input.name.trim()||input.name.trim().length>80))throw fail(400,'请输入 1 到 80 个字符的会话名称');
+        if(op==='pin'&&typeof input.pinned!=='boolean')throw fail(400,'缺少置顶状态');
+        if(typeof id!=='string'||!/^[a-zA-Z0-9-]{16,80}$/.test(id))throw fail(400,'缺少有效操作编号');
+        const key=`${sessionHash}:${id}`,payloadHash=hash(JSON.stringify({operation:'thread-'+op,...input}));
+        try{
+          const result=await runIdempotent(key,payloadHash,()=>{
+            const prior=locks.get(input.threadId)||Promise.resolve();
+            const queued=prior.catch(()=>{}).then(async()=>{
+              if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');
+              const action={at:new Date().toISOString(),deviceName:sessions.get(sessionHash)?.name,threadId:input.threadId,op:'thread-'+op};
+              try{
+                let outcome;
+                if(op==='rename'){if(typeof bridge.renameThread!=='function')throw fail(501,'当前版本不支持重命名会话');outcome=await bridge.renameThread(input.threadId,input.name);}
+                else if(op==='pin'){if(typeof bridge.pinThread!=='function')throw fail(501,'当前版本不支持置顶会话');outcome=await bridge.pinThread(input.threadId,input.pinned);}
+                else if(op==='archive'){if(typeof bridge.archiveThread!=='function')throw fail(501,'当前版本不支持归档会话');outcome=await bridge.archiveThread(input.threadId);}
+                else {if(typeof bridge.deleteThread!=='function')throw fail(501,'当前版本不支持删除会话');outcome=await bridge.deleteThread(input.threadId);}
+                if(op==='archive'||op==='delete'){for(const[session,selected]of selections)if(selected===input.threadId)selections.delete(session);}
+                server.emit('controlAction',{...action,ok:true});changed();return outcome;
+              }catch(error){server.emit('controlAction',{...action,ok:false});throw error;}
+            }).finally(()=>{if(locks.get(input.threadId)===queued)locks.delete(input.threadId);});
+            locks.set(input.threadId,queued);
+            return queued;
+          });
+          reply(response,200,result);
+        }catch(error){throw fail(error.status||(error.code==='THREAD_NOT_FOUND'?404:409),error.message);}return;
+      }
       if (request.method === 'GET' && url.pathname === '/v1/history') {
         if(historyReads>=2)throw fail(429,'历史正在同步，请稍后重试');historyReads++;
-        try { const thread=await bridge.history(url.searchParams.get('threadId'));if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');reply(response,200,{thread}); }
+        try {
+          const rawLimit=url.searchParams.get('limit');
+          const limit=rawLimit?Math.max(1,Math.min(50,Number.parseInt(rawLimit,10)||10)):10;
+          const thread=limit===10?await bridge.history(url.searchParams.get('threadId')):await bridge.history(url.searchParams.get('threadId'),{limit});
+          if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');reply(response,200,{thread});
+        }
         catch(error){throw fail(error.status||403,error.message);}finally{historyReads--;}return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/usage') {

@@ -220,3 +220,83 @@ test('mobileStateWindow omits turnOrder for unhydrated empty snapshots', () => {
   const second = mobileStateWindow(hydrated, first.baseline, 2, '1');
   assert.deepEqual(second.payload.threads[0].turnOrder, ['t1']);
 });
+
+test('catalog and openThread prune entries archived or deleted on desktop', async t => {
+  let listed = [
+    { id: 'active', name: 'Active', groupId: 'project:p', groupName: 'Project', groupOrder: 0, order: 0 },
+    { id: 'archived-later', name: '新聊天', groupId: 'chats', groupName: '其他会话', groupOrder: 1, order: 0 },
+  ];
+  const unfollowed = [];
+  const { bridge, client } = fixture([{ id: 'active' }, { id: 'archived-later' }]);
+  t.after(() => bridge.close());
+  bridge.historyReader.list = async () => listed;
+  client.unfollowThread = id => unfollowed.push(id);
+  await bridge.connect();
+  assert.equal((await bridge.catalog()).length, 2);
+
+  listed = [{ id: 'active', name: 'Active Renamed', groupId: 'project:p', groupName: 'Project', groupOrder: 0, order: 0 }];
+  bridge.catalogAt = 0;
+  const afterArchive = await bridge.catalog();
+  assert.deepEqual(afterArchive.map(row => row.id), ['active']);
+  assert.equal(afterArchive[0].name, 'Active Renamed');
+  assert.deepEqual(unfollowed, ['archived-later']);
+  assert.equal(bridge.entries.has('archived-later'), false);
+
+  await assert.rejects(bridge.openThread('archived-later'), err => err.code === 'THREAD_NOT_FOUND');
+});
+
+test('thread management enforces allowlist, updates catalog, and bounds history export limit', async t => {
+  const calls = [];
+  let listed = [
+    { id: 'active', name: 'Old Title', groupId: 'project:p', groupName: 'Project', pinned: false, groupOrder: 0, order: 0 },
+    { id: 'other', name: 'Other', groupId: 'project:p', groupName: 'Project', pinned: false, groupOrder: 0, order: 1 },
+  ];
+  const chatCreator = {
+    rename: async ({ threadId, name }) => { calls.push(['rename', threadId, name]); return { id: threadId, name: name.trim() }; },
+    pin: async ({ threadId, pinned }) => {
+      calls.push(['pin', threadId, pinned]);
+      listed = listed.map(row => row.id === threadId ? { ...row, pinned, groupId: pinned ? 'pinned' : 'project:p', groupName: pinned ? '置顶' : 'Project', groupOrder: pinned ? -20000 : 0 } : row);
+      return { id: threadId, pinned };
+    },
+    archive: async ({ threadId }) => {
+      calls.push(['archive', threadId]);
+      listed = listed.filter(row => row.id !== threadId);
+      return { id: threadId, archived: true };
+    },
+    delete: async ({ threadId }) => {
+      calls.push(['delete', threadId]);
+      listed = listed.filter(row => row.id !== threadId);
+      return { id: threadId, deleted: true };
+    },
+  };
+  const blocked = fixture([{ id: 'active' }], { allowSelectedChats: false, chatCreator });
+  t.after(() => blocked.bridge.close());
+  await assert.rejects(blocked.bridge.renameThread('active', 'Blocked'), /允许/);
+
+  const { bridge } = fixture([{ id: 'active' }], { allowSelectedChats: true, chatCreator });
+  t.after(() => bridge.close());
+  let seenLimit;
+  bridge.historyReader.list = async () => listed;
+  bridge.historyReader.turns = async (_id, options) => { seenLimit = options.limit; return stored; };
+  await bridge.connect();
+
+  await bridge.history('other', { limit: 99 });
+  assert.equal(seenLimit, 50);
+
+  const renamed = await bridge.renameThread('active', '  New Title  ');
+  assert.equal(renamed.name, 'New Title');
+  assert.equal(bridge.entries.get('active').name, 'New Title');
+  assert.equal((await bridge.catalog()).find(row => row.id === 'active').name, 'New Title');
+
+  await bridge.pinThread('active', true);
+  assert.equal((await bridge.catalog()).find(row => row.id === 'active').groupId, 'pinned');
+
+  await bridge.archiveThread('active');
+  assert.equal(bridge.entries.has('active'), false);
+  assert.equal((await bridge.catalog()).some(row => row.id === 'active'), false);
+
+  await bridge.deleteThread('other');
+  assert.deepEqual(await bridge.catalog(), []);
+  await assert.rejects(bridge.renameThread('missing', 'Nope'), err => err.code === 'THREAD_NOT_FOUND');
+  assert.deepEqual(calls.map(row => row[0]), ['rename', 'pin', 'archive', 'delete']);
+});

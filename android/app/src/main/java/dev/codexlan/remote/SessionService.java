@@ -16,6 +16,9 @@ public final class SessionService extends Service {
     enum ConnectionPhase { IDLE, CONNECTING, CONNECTED, ERROR }
     static final String UPDATE = "dev.codexlan.remote.STATE_CHANGED";
     static final String USAGE_UPDATE = "dev.codexlan.remote.USAGE_CHANGED";
+    static final String ACTION_REFRESH_CATALOG = "refresh-catalog";
+    static final String ACTION_THREAD_REMOVED = "thread-removed";
+    static final String ACTION_THREAD_RENAMED = "thread-renamed";
     static volatile JSONObject usage;
     static volatile String usageComputer="";
     private final ExecutorService usageWorker=Executors.newSingleThreadExecutor();
@@ -55,6 +58,7 @@ public final class SessionService extends Service {
     private final ExecutorService catalogWorker=Executors.newSingleThreadExecutor();
     private final java.util.concurrent.atomic.AtomicBoolean catalogLoading=new java.util.concurrent.atomic.AtomicBoolean();
     private volatile JSONArray catalogRows=new JSONArray();
+    private volatile boolean catalogSynced;
     private volatile long catalogFetchedAt;
     private volatile RemoteApi catalogApi;
     private volatile long lastFailover;
@@ -110,7 +114,43 @@ public final class SessionService extends Service {
                 selection = intent.getStringExtra("threadId");recoveredSelectionFrom=""; refreshVersion++;
                 synchronized(stateLock){if(latest!=null)latest.put("selectedThreadId",selection);}
             }
-            if ("refresh".equals(intent.getAction())) refreshVersion++;
+            if (ACTION_THREAD_REMOVED.equals(intent.getAction())) {
+                String removedId = intent.getStringExtra("removedThreadId");
+                synchronized (stateLock) {
+                    if (latest != null) {
+                        latest = MobileState.removeThread(latest, removedId);
+                        JSONArray updatedCatalog = latest.optJSONArray("catalog");
+                        if (updatedCatalog != null) catalogRows = updatedCatalog;
+                        if (removedId != null && removedId.equals(selection)) {
+                            selection = latest.optString("selectedThreadId");
+                            recoveredSelectionFrom = "";
+                            refreshVersion++;
+                        }
+                    }
+                }
+                catalogFetchedAt = 0;
+                saveHistory();
+                broadcast();
+                if (api != null && !stopped) refreshCatalog(api, refreshVersion);
+            } else if (ACTION_THREAD_RENAMED.equals(intent.getAction())) {
+                String renamedId = intent.getStringExtra("renamedThreadId");
+                String nextName = intent.getStringExtra("name");
+                synchronized (stateLock) {
+                    if (latest != null) {
+                        latest = MobileState.renameThread(latest, renamedId, nextName);
+                        JSONArray updatedCatalog = latest.optJSONArray("catalog");
+                        if (updatedCatalog != null) catalogRows = updatedCatalog;
+                    }
+                }
+                catalogFetchedAt = 0;
+                saveHistory();
+                broadcast();
+                if (api != null && !stopped) refreshCatalog(api, refreshVersion);
+            } else if (ACTION_REFRESH_CATALOG.equals(intent.getAction())) {
+                catalogFetchedAt = 0;
+                if (api != null && !stopped) refreshCatalog(api, refreshVersion);
+            }
+            if ("refresh".equals(intent.getAction())) { refreshVersion++; catalogFetchedAt = 0; }
             // A refresh wakes only the read poll, never an approval submission.
             if (beforeRefresh!=refreshVersion) cancelPoll();
             if ("approval".equals(intent.getAction())) {
@@ -154,18 +194,28 @@ public final class SessionService extends Service {
     }
     private static final int MAX_PREFETCH_THREADS = 40;
     private void refreshCatalog(RemoteApi owner,long epoch){
-        if(stopped||System.currentTimeMillis()-catalogFetchedAt<30000||!catalogLoading.compareAndSet(false,true))return;
+        if(stopped||(catalogFetchedAt!=0&&System.currentTimeMillis()-catalogFetchedAt<30000)||!catalogLoading.compareAndSet(false,true))return;
         catalogWorker.execute(()->{RemoteApi channel=owner.readChannel();catalogApi=channel;try{
-            JSONArray rows=channel.call("GET","/v1/threads",null,null).getJSONArray("threads");
+            JSONObject response=channel.call("GET","/v1/threads",null,null);
+            JSONArray rows=response.getJSONArray("threads");
             if(!stopped&&owner==api){
+                catalogSynced=true;
                 catalogRows=rows;
                 java.util.Map<String,JSONObject> cachedById=new java.util.HashMap<>();
+                boolean switched=false;
                 synchronized(stateLock){
-                    latest=MobileState.copyFields(latest).put("catalog",rows);
+                    latest=MobileState.pruneCatalog(latest,rows);
+                    latest.put("canManageThreads",response.optBoolean("canManageThreads",latest.optBoolean("canManageThreads")));
+                    if(!selection.isEmpty()&&!MobileState.catalogContains(rows,selection)){
+                        recoveredSelectionFrom=selection;selection=latest.optString("selectedThreadId");refreshVersion++;switched=true;
+                    }else if((selection==null||selection.isEmpty())&&rows.length()>0){
+                        selection=rows.getJSONObject(0).getString("id");latest.put("selectedThreadId",selection);refreshVersion++;switched=true;
+                    }
                     JSONArray chats=latest.optJSONArray("threads");
                     if(chats!=null)for(int j=0;j<chats.length();j++){JSONObject item=chats.optJSONObject(j);if(item!=null)cachedById.put(item.optString("id"),item);}
                 }
-                if((selection==null||selection.isEmpty())&&rows.length()>0){selection=rows.getJSONObject(0).getString("id");refreshVersion++;cancelPoll();}
+                if(switched)cancelPoll();
+                saveHistory();
                 broadcast();
                 int fetched=0,limit=Math.min(rows.length(),MAX_PREFETCH_THREADS);
                 for(int i=0;i<limit&&!stopped&&owner==api&&epoch==refreshVersion&&selectedSynchronized();i++){
@@ -174,7 +224,7 @@ public final class SessionService extends Service {
                     try{
                         JSONObject history=channel.call("GET","/v1/history?threadId="+java.net.URLEncoder.encode(id,"UTF-8"),null,null).getJSONObject("thread");
                         if(stopped||owner!=api||epoch!=refreshVersion)break;
-                        synchronized(stateLock){latest=MobileState.mergeHistory(latest,history).put("catalog",rows);}
+                        synchronized(stateLock){latest=MobileState.mergeHistory(latest,history).put("catalog",rows).put("catalogAuthoritative",true);}
                         fetched++;
                         if(fetched%10==0){saveHistory();broadcast();}
                     }catch(Exception unavailable){if(unavailable.getMessage()!=null&&unavailable.getMessage().contains("不支持"))break;}
@@ -203,8 +253,8 @@ public final class SessionService extends Service {
                         // Older plugins may report a deleted/out-of-scope saved chat as 403.
                         // Only recover when the server's authorized catalog no longer contains it.
                         if(MobileState.catalogContains(available,desired))throw error;
-                        String replacement=MobileState.replacementSelection(available,desired);catalogRows=available;recoveredSelectionFrom=desired;selection=replacement;
-                        refreshVersion++;synchronized(stateLock){latest=MobileState.copyFields(latest).put("catalog",available).put("selectedThreadId",replacement).put("recoveredSelectionFrom",desired).put("online",true);}saveHistory();broadcast();version="";opened="";continue;
+                        String replacement=MobileState.replacementSelection(available,desired);catalogSynced=true;catalogRows=available;recoveredSelectionFrom=desired;selection=replacement;
+                        refreshVersion++;synchronized(stateLock){latest=MobileState.pruneCatalog(latest,available).put("selectedThreadId",replacement).put("recoveredSelectionFrom",desired).put("online",true);}saveHistory();broadcast();version="";opened="";continue;
                     }
                     version = "";
                 }
@@ -214,8 +264,11 @@ public final class SessionService extends Service {
                 version = String.valueOf(incoming.getLong("version"));
                 JSONObject previous,merged;
                 synchronized(stateLock){if(MobileState.pollObsolete(epoch,refreshVersion,requestedSelection,selection,owner==api))continue;previous=latest;merged=MobileState.merge(previous,incoming);
+                    if(catalogSynced)merged=MobileState.pruneCatalog(merged,catalogRows);
+                    else merged.put("catalog",catalogRows);
                     if((selection==null||selection.isEmpty())&&recoveredSelectionFrom.isEmpty()){JSONArray threads=merged.optJSONArray("threads");if(threads!=null&&threads.length()>0)selection=threads.getJSONObject(0).getString("id");}
-                    merged.put("selectedThreadId",selection).put("recoveredSelectionFrom",recoveredSelectionFrom).put("catalog",catalogRows).put("online",true).put("computer",api.fingerprint);latest=merged;}
+                    if(previous!=null&&previous.has("canManageThreads"))merged.put("canManageThreads",previous.optBoolean("canManageThreads"));
+                    merged.put("selectedThreadId",selection).put("recoveredSelectionFrom",recoveredSelectionFrom).put("online",true).put("computer",api.fingerprint);latest=merged;}
                 JSONArray arrived=incoming.optJSONArray("threads");if(arrived!=null)for(int i=0;i<arrived.length();i++){JSONObject row=arrived.getJSONObject(i);if(selection.equals(row.optString("id"))&&row.optBoolean("historyReady")){if(foregroundSyncedEpoch!=epoch||!selection.equals(foregroundSyncedSelection))catalogFetchedAt=0;foregroundSyncedEpoch=epoch;foregroundSyncedSelection=selection;break;}}
                 notifications.update(previous, merged); phase = ConnectionPhase.CONNECTED; syncConnectedMessage(); rememberConnectedLan(owner);
                 NatPierceVpnService.syncState(owner.address,true,"");
