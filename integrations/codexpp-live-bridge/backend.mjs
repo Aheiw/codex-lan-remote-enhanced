@@ -17,7 +17,7 @@ export default async function createBridge({root:overrideRoot}={}) {
   const token = randomBytes(32).toString('hex');
   const authorization = Buffer.from('Bearer ' + token);
   const watched = new Set(), watchers = new Map(), pending = new Map();
-  let events = [], sequence = 0, commandId = 0, heartbeat = 0, reason='等待桌面接口';
+  let events = [], sequence = 0, commandId = 0, heartbeat = 0, reason='等待桌面接口', requestLogs = [];
   const config = () => JSON.parse(fs.readFileSync(path.join(root, 'config.local.json'), 'utf8').replace(/^\uFEFF/, ''));
   function authorizeThread(id) {
     if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw Error('聊天标识无效');
@@ -34,6 +34,9 @@ export default async function createBridge({root:overrideRoot}={}) {
       if (request.method === 'GET' && url.pathname === '/events') {
         const after = Number(url.searchParams.get('after') || 0);
         return reply(200, {events:events.filter(event => event.sequence>after),cursor:sequence,gap:events.length>0 && after>0 && after<events[0].sequence-1});
+      }
+      if (request.method === 'GET' && url.pathname === '/usage-metrics') {
+        return reply(200, { requestLogs });
       }
       let bytes = 0, chunks = [];
       for await (const chunk of request) { bytes += chunk.length; if (bytes>8*1024*1024) return reply(413,{error:'请求过大'}); chunks.push(chunk); }
@@ -66,6 +69,7 @@ export default async function createBridge({root:overrideRoot}={}) {
     exchange(input={}) {
       if(input.ready) heartbeat=Date.now(); else heartbeat=0;
       reason=input.ready?'':String(input.reason||'等待桌面接口').slice(0,300);
+      if (Array.isArray(input.requestLogs)) requestLogs = input.requestLogs.slice(0, 100);
       for(const result of input.results||[]) {
         const entry=pending.get(result.id);if(!entry)continue;
         pending.delete(result.id);clearTimeout(entry.timer);

@@ -19,6 +19,7 @@ public final class SessionService extends Service {
     static final String ACTION_REFRESH_CATALOG = "refresh-catalog";
     static final String ACTION_THREAD_REMOVED = "thread-removed";
     static final String ACTION_THREAD_RENAMED = "thread-renamed";
+    static final String ACTION_THREAD_CREATED = "thread-created";
     static volatile JSONObject usage;
     static volatile String usageComputer="";
     private final ExecutorService usageWorker=Executors.newSingleThreadExecutor();
@@ -146,9 +147,44 @@ public final class SessionService extends Service {
                 saveHistory();
                 broadcast();
                 if (api != null && !stopped) refreshCatalog(api, refreshVersion);
+            } else if (ACTION_THREAD_CREATED.equals(intent.getAction())) {
+                String createdId = intent.getStringExtra("createdThreadId");
+                String createdName = intent.getStringExtra("name");
+                String baseId = intent.getStringExtra("baseThreadId");
+                synchronized (stateLock) {
+                    if (latest != null && createdId != null && !createdId.isEmpty()) {
+                        latest = MobileState.addCreatedThread(latest, createdId, createdName, baseId);
+                        JSONArray updatedCatalog = latest.optJSONArray("catalog");
+                        if (updatedCatalog != null) catalogRows = updatedCatalog;
+                        selection = createdId;
+                        recoveredSelectionFrom = "";
+                        refreshVersion++;
+                    }
+                }
+                saveHistory();
+                broadcast();
+            } else if (ACTION_THREAD_CREATED.equals(intent.getAction())) {
+                String createdId = intent.getStringExtra("createdThreadId");
+                String createdName = intent.getStringExtra("name");
+                String baseId = intent.getStringExtra("baseThreadId");
+                synchronized (stateLock) {
+                    if (latest != null && createdId != null && !createdId.isEmpty()) {
+                        latest = MobileState.addCreatedThread(latest, createdId, createdName, baseId);
+                        JSONArray updatedCatalog = latest.optJSONArray("catalog");
+                        if (updatedCatalog != null) catalogRows = updatedCatalog;
+                        selection = createdId;
+                        recoveredSelectionFrom = "";
+                        refreshVersion++;
+                    }
+                }
+                saveHistory();
+                broadcast();
             } else if (ACTION_REFRESH_CATALOG.equals(intent.getAction())) {
                 catalogFetchedAt = 0;
                 if (api != null && !stopped) refreshCatalog(api, refreshVersion);
+            } else if ("refresh-usage".equals(intent.getAction())) {
+                usageFetchedAt = 0;
+                if (api != null && !stopped) refreshUsage(api);
             }
             if ("refresh".equals(intent.getAction())) { refreshVersion++; catalogFetchedAt = 0; }
             // A refresh wakes only the read poll, never an approval submission.
@@ -277,6 +313,7 @@ public final class SessionService extends Service {
                 }
                 // One brief success notice per sync session; polling/reconnection never reposts it.
                 if (!connectionAnnounced) { connectionAnnounced = true; notifications.connected(); }
+                if (turnFinished(previous, merged)) usageFetchedAt = 0;
                 broadcast();refreshCatalog(owner,epoch);refreshUsage(owner);
             } catch (Exception error) {
                 if (stopped) break;
@@ -289,8 +326,24 @@ public final class SessionService extends Service {
             } finally { synchronized(pollLock){if(pollApi==polling)pollApi=null;}if(polling!=null)polling.cancel(); }
         }
     }
+    private static boolean turnFinished(JSONObject previous,JSONObject merged){
+        if(previous==null||merged==null)return false;
+        JSONArray prevThreads=previous.optJSONArray("threads"),nextThreads=merged.optJSONArray("threads");
+        if(prevThreads==null||nextThreads==null)return false;
+        for(int i=0;i<prevThreads.length();i++){
+            JSONObject prev=prevThreads.optJSONObject(i);if(prev==null)continue;
+            String prevActive=MobileState.activeTurnId(prev);
+            if(prevActive.isEmpty())continue;
+            String id=prev.optString("id");
+            for(int j=0;j<nextThreads.length();j++){
+                JSONObject next=nextThreads.optJSONObject(j);
+                if(next!=null&&id.equals(next.optString("id"))&&!prevActive.equals(MobileState.activeTurnId(next)))return true;
+            }
+        }
+        return false;
+    }
     private void refreshUsage(RemoteApi owner){
-        if(stopped||System.currentTimeMillis()-usageFetchedAt<60000||!usageLoading.compareAndSet(false,true))return;
+        if(stopped||System.currentTimeMillis()-usageFetchedAt<15000||!usageLoading.compareAndSet(false,true))return;
         usageWorker.execute(()->{RemoteApi channel=owner.readChannel();usageApi=channel;try{
             JSONObject value=channel.call("GET","/v1/usage",null,null);
             if(!stopped&&owner==api){usage=value;usageComputer=owner.fingerprint;sendBroadcast(new Intent(USAGE_UPDATE).setPackage(getPackageName()));}

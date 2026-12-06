@@ -697,4 +697,115 @@ public class MobileStateTest {
         assertTrue(md.contains("> 工具 (完成): rg -n ChatCatalog"));
         assertTrue(md.contains("## 助手\n\n已经修好了。"));
     }
+    @Test public void failedAndStoppedTurnsRenderNoticeRowsHeaderSummaryAndAlerts() throws Exception {
+        JSONObject failedThread = new JSONObject()
+            .put("id", "c1")
+            .put("ready", true)
+            .put("activeTurnId", "")
+            .put("turns", new JSONArray().put(new JSONObject()
+                .put("id", "t1")
+                .put("status", "failed")
+                .put("failureReason", "network")
+                .put("startedAtMs", 100L)
+                .put("timeline", new JSONArray().put(new JSONObject().put("type", "user").put("text", "跑一下")))));
+
+        java.util.List<ChatRows.Row> rows = ChatRows.build(failedThread);
+        assertEquals(2, rows.size());
+        assertEquals("notice", rows.get(1).type);
+        assertTrue(rows.get(1).data.getBoolean("error"));
+        assertEquals("网络异常，任务已中断", rows.get(1).data.getString("title"));
+        assertEquals("网络异常，任务已中断", MobileState.turnStopSummary(failedThread));
+
+        JSONObject interruptedThread = new JSONObject()
+            .put("id", "c2")
+            .put("ready", true)
+            .put("activeTurnId", "")
+            .put("turns", new JSONArray().put(new JSONObject().put("id", "t1").put("status", "interrupted").put("startedAtMs", 100L)));
+        java.util.List<ChatRows.Row> stoppedRows = ChatRows.build(interruptedThread);
+        assertEquals(1, stoppedRows.size());
+        assertEquals("notice", stoppedRows.get(0).type);
+        assertFalse(stoppedRows.get(0).data.getBoolean("error"));
+        assertEquals("任务已停止", MobileState.turnStopSummary(interruptedThread));
+
+        JSONObject systemErrorThread = new JSONObject()
+            .put("id", "c3")
+            .put("ready", true)
+            .put("activeTurnId", "")
+            .put("runtimeStatus", "systemError")
+            .put("turns", new JSONArray());
+        java.util.List<ChatRows.Row> sysRows = ChatRows.build(systemErrorThread);
+        assertEquals(1, sysRows.size());
+        assertEquals("notice", sysRows.get(0).type);
+        assertTrue(sysRows.get(0).data.getBoolean("error"));
+        assertEquals("电脑端运行异常", MobileState.turnStopSummary(systemErrorThread));
+
+        JSONObject prev = new JSONObject().put("online", true).put("threads", new JSONArray().put(new JSONObject()
+            .put("id", "c2").put("ready", true).put("historyReady", true)
+            .put("turns", new JSONArray().put(new JSONObject().put("id", "t1").put("status", "inProgress").put("startedAtMs", 100L)))).put(new JSONObject()
+            .put("id", "c1").put("ready", true).put("historyReady", true)
+            .put("turns", new JSONArray().put(new JSONObject().put("id", "t1").put("status", "inProgress").put("startedAtMs", 100L)))));
+
+        JSONObject currStopped = new JSONObject().put("online", true).put("threads", new JSONArray().put(interruptedThread));
+        assertEquals(0, MobileState.alerts(prev, currStopped).length());
+        JSONObject currFailed = new JSONObject().put("online", true).put("threads", new JSONArray().put(failedThread));
+        assertEquals(1, MobileState.alerts(prev, currFailed).length());
+        assertEquals("network", MobileState.alerts(prev, currFailed).getJSONObject(0).getString("failureReason"));
+    }
+    @Test public void createdThreadRetainsGroupAndQueuedRowsExposeQueueIdentity() throws Exception {
+        JSONObject state = new JSONObject()
+            .put("catalog", new JSONArray().put(new JSONObject().put("id", "base").put("groupId", "project:p").put("groupName", "Codex").put("groupOrder", 0)))
+            .put("threads", new JSONArray().put(new JSONObject().put("id", "base")))
+            .put("selectedThreadId", "base");
+        JSONObject next = MobileState.addCreatedThread(state, "new-1", "新聊天", "base");
+        assertEquals("new-1", next.getString("selectedThreadId"));
+        assertEquals(2, next.getJSONArray("catalog").length());
+        assertEquals("project:p", next.getJSONArray("catalog").getJSONObject(1).getString("groupId"));
+        assertEquals(2, ChatCatalog.rows(next).size());
+
+        JSONObject queuedThread = new JSONObject()
+            .put("id", "q-chat")
+            .put("queuedMessages", new JSONArray().put(new JSONObject().put("id", "q1").put("text", "你好").put("status", "queued")));
+        java.util.List<ChatRows.Row> rows = ChatRows.build(queuedThread);
+        assertEquals(1, rows.size());
+        assertEquals("q1", rows.get(0).data.getString("queuedId"));
+        assertTrue(rows.get(0).data.getString("delivery").contains("立即发送"));
+    }
+    @Test public void natPierceCidrParsesValidSubnetsAndRejectsInvalid() {
+        NatPierceProtocol.Cidr valid = NatPierceProtocol.cidr("10.6.22.0/24");
+        assertNotNull(valid);
+        assertEquals("10.6.22.0", valid.address);
+        assertEquals(24, valid.prefix);
+        assertNull(NatPierceProtocol.cidr(""));
+        assertNull(NatPierceProtocol.cidr("127.0.0.1/8"));
+        assertNull(NatPierceProtocol.cidr("10.6.22.0/5"));
+    }
+    @Test public void turnUsageShowsOnlyOnFinalCompletedTurnAndFormatsTodayStats() throws Exception {
+        JSONObject u1 = new JSONObject().put("total", 1000).put("input", 900).put("cached", 450).put("output", 100).put("cacheHitPercent", 50.0).put("calls", 1);
+        JSONObject u2 = new JSONObject().put("total", 39089621L).put("input", 38999059L).put("cached", 36297951L).put("output", 90562L)
+            .put("cacheHitPercent", 93.1).put("contextUsed", 30474L).put("contextLimit", 1048576L).put("contextPercent", 2.9)
+            .put("calls", 122).put("durationMs", 3378000L).put("ttftMs", 5000L).put("tps", 229);
+        JSONObject thread = new JSONObject().put("id", "chat-usage").put("turns", new JSONArray()
+            .put(new JSONObject().put("id", "t1").put("status", "completed").put("usage", u1).put("timeline", new JSONArray().put(new JSONObject().put("id", "m1").put("type", "message").put("text", "First"))))
+            .put(new JSONObject().put("id", "t2").put("status", "completed").put("usage", u2).put("timeline", new JSONArray().put(new JSONObject().put("id", "m2").put("type", "message").put("text", "Second")))));
+        java.util.List<ChatRows.Row> rows = ChatRows.build(thread);
+        int usageRows = 0;
+        String summary = "";
+        for (ChatRows.Row row : rows) {
+            if ("turn_usage".equals(row.type)) { usageRows++; summary = row.data.getString("summary"); }
+        }
+        assertEquals(1, usageRows);
+        assertTrue(summary.contains("本轮调用合计 39,089,621"));
+        assertTrue(summary.contains("缓存命中率 93.1%"));
+        assertTrue(summary.contains("耗时 56.3min"));
+        assertFalse(summary.contains("首 token"));
+        assertFalse(summary.contains("tok/s"));
+
+        // Active last turn hides completed turn_usage card until generation finishes.
+        thread.getJSONArray("turns").getJSONObject(1).put("status", "inProgress");
+        java.util.List<ChatRows.Row> liveRows = ChatRows.build(thread);
+        for (ChatRows.Row row : liveRows) assertNotEquals("turn_usage", row.type);
+
+        assertEquals("229 tok/s · 首 token 5.0s · 缓存命中 93.1% · 上下文 2.9%", UsagePresentation.composerStatusText(u2));
+        assertEquals("今日 6.88M", UsagePresentation.todayBadgeText(new JSONObject().put("tokenStats", new JSONObject().put("totalTokens", 6877335L))));
+    }
 }

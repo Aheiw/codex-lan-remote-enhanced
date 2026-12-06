@@ -107,6 +107,8 @@ final class NatPierceCore {
         try{return app.getMethod(name,types).invoke(null,args);}catch(Throwable failure){throw new Exception("皎月连内核调用失败，请重新连接");}
     }
     String text(String name)throws Exception{return (String)invoke(name,new Class<?>[0]);}
+    String serverCidr(){try{String value=text("getServerCIDR");return value==null?"":value.trim();}catch(Exception ignored){return "";}}
+    boolean connected(){try{return Boolean.TRUE.equals(invoke("connectioned",new Class<?>[0]));}catch(Exception ignored){return false;}}
     void close() {try{invoke("closeHole",new Class<?>[0]);}catch(Exception ignored){}}
     void logout(){close();try{invoke("logOut",new Class<?>[0]);}catch(Exception ignored){}account="";passwordDigest="";}
     static void logoutLoaded(){if(instance!=null)instance.logout();}
@@ -125,10 +127,13 @@ final class NatPierceCore {
         invoke("setLanIP",new Class<?>[]{String.class},local);
     }
     JSONObject login(Context context, JSONObject config)throws Exception{
+        return login(context,config,false);
+    }
+    JSONObject login(Context context, JSONObject config, boolean force)throws Exception{
         String user=config.optString("username"),password=config.optString("password");
         if(user.trim().isEmpty()||password.isEmpty())throw new Exception("请先填写皎月连账号和密码");
         String digest=hex(MessageDigest.getInstance("SHA-256").digest(password.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
-        if(!user.equals(account)||!digest.equals(passwordDigest)){
+        if(force||!user.equals(account)||!digest.equals(passwordDigest)){
             if(!account.isEmpty())logout();
             long result=((Number)invoke("login",new Class<?>[]{String.class,String.class,String.class,String.class},user,password,config.optString("pcid"),"Codex LAN · "+android.os.Build.MODEL)).longValue();
             if(result<0)throw new Exception("皎月连登录失败（"+result+"），请检查账号、密码和网络");
@@ -141,6 +146,7 @@ final class NatPierceCore {
     void penetrate(String target,String password,boolean shortId)throws Exception{
         long result=((Number)invoke("penetrate",new Class<?>[]{String.class,String.class,boolean.class},target,password,shortId)).longValue();
         if(result!=1)throw new Exception("皎月连连接未成功（"+result+"）。请确认电脑在线、识别码和访问密码正确。");
+        try{Thread.sleep(300);}catch(InterruptedException e){Thread.currentThread().interrupt();}
     }
     long localPort()throws Exception{return ((Number)invoke("getLoclPort",new Class<?>[0])).longValue();}
     byte[] xorKey()throws Exception{return ((byte[])invoke("getXorKey",new Class<?>[0])).clone();}

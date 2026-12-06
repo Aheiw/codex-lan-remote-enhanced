@@ -45,6 +45,13 @@ final class ChatExport {
                     if (!toolLabel.isEmpty()) out.append("\n> ").append(toolLabel).append("\n");
                 }
             }
+            String turnStatus = turn.optString("status");
+            String failure = turn.optString("failureReason");
+            if ("failed".equals(turnStatus) || !failure.isEmpty() || "interrupted".equals(turnStatus) || "cancelled".equals(turnStatus)) {
+                boolean isError = "failed".equals(turnStatus) || !failure.isEmpty();
+                String label = isError ? MobileState.failureTitle(failure.isEmpty() ? "failed" : failure) : "任务已停止";
+                out.append("\n> 状态: ").append(label).append("\n");
+            }
         }
 
         JSONArray queued = thread.optJSONArray("queuedMessages");

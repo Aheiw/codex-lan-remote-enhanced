@@ -60,6 +60,40 @@ final class MobileState {
         }
         return result;
     }
+    static JSONObject addCreatedThread(JSONObject state,String threadId,String name,String baseThreadId) throws Exception {
+        if(state==null||threadId==null||threadId.isEmpty())return state;
+        JSONObject result=copyFields(state);
+        JSONArray catalog=state.optJSONArray("catalog"),nextCatalog=new JSONArray();
+        JSONObject base=null;
+        boolean exists=false;
+        if(catalog!=null)for(int i=0;i<catalog.length();i++){
+            JSONObject row=catalog.optJSONObject(i);if(row==null)continue;
+            if(threadId.equals(row.optString("id")))exists=true;
+            if(baseThreadId!=null&&baseThreadId.equals(row.optString("id")))base=row;
+            nextCatalog.put(row);
+        }
+        String cleanName=(name==null||name.trim().isEmpty())?"新聊天":name.trim();
+        String baseGroup=base==null?"chats":base.optString("groupId","chats");
+        String groupId="pinned".equals(baseGroup)?"chats":baseGroup;
+        String groupName="pinned".equals(baseGroup)?"其他会话":(base==null?"其他会话":base.optString("groupName","其他会话"));
+        int groupOrder=base==null?Integer.MAX_VALUE:base.optInt("groupOrder",Integer.MAX_VALUE);
+        if(!exists){
+            nextCatalog.put(new JSONObject().put("id",threadId).put("name",cleanName).put("groupId",groupId).put("groupName",groupName).put("groupOrder",groupOrder).put("updatedAt",System.currentTimeMillis()/1000.0));
+        }
+        result.put("catalog",nextCatalog);
+        JSONArray threads=state.optJSONArray("threads"),nextThreads=new JSONArray();
+        boolean hasThread=false;
+        if(threads!=null)for(int i=0;i<threads.length();i++){
+            JSONObject row=threads.optJSONObject(i);if(row==null)continue;
+            if(threadId.equals(row.optString("id")))hasThread=true;
+            nextThreads.put(row);
+        }
+        if(!hasThread){
+            nextThreads.put(new JSONObject().put("id",threadId).put("name",cleanName).put("ready",false).put("historyReady",true).put("writable",true).put("turns",new JSONArray()).put("approvals",new JSONArray()).put("questions",new JSONArray()));
+        }
+        result.put("threads",nextThreads).put("selectedThreadId",threadId).put("recoveredSelectionFrom","");
+        return result;
+    }
     static JSONObject mergeHistory(JSONObject previous,JSONObject history) throws Exception {
         JSONObject result=copyFields(previous);JSONArray before=previous.optJSONArray("threads"),after=new JSONArray();boolean found=false;
         if(before!=null)for(int i=0;i<before.length();i++){
@@ -70,7 +104,7 @@ final class MobileState {
                     JSONObject live=row;
                     LinkedHashMap<String,JSONObject> turns=new LinkedHashMap<>();for(JSONObject source:new JSONObject[]{row,history}){JSONArray items=source.optJSONArray("turns");if(items!=null)for(int j=0;j<items.length();j++){JSONObject turn=items.getJSONObject(j);String id=turn.getString("id");turns.remove(id);turns.put(id,turn);}}
                     // Stored content fills the cache; the latest live status always wins.
-                    JSONArray liveTurns=live.optJSONArray("turns");if(live.optBoolean("ready")&&liveTurns!=null)for(int j=0;j<liveTurns.length();j++){JSONObject current=liveTurns.getJSONObject(j),cached=turns.get(current.optString("id"));if(cached!=null){cached=copyFields(cached);for(String field:new String[]{"status","failureReason","startedAtMs"})if(current.has(field))cached.put(field,current.get(field));turns.put(current.optString("id"),cached);}}
+                    JSONArray liveTurns=live.optJSONArray("turns");if(live.optBoolean("ready")&&liveTurns!=null)for(int j=0;j<liveTurns.length();j++){JSONObject current=liveTurns.getJSONObject(j),cached=turns.get(current.optString("id"));if(cached!=null){cached=copyFields(cached);for(String field:new String[]{"status","failureReason","startedAtMs","usage"})if(current.has(field))cached.put(field,current.get(field));turns.put(current.optString("id"),cached);}}
                     while(turns.size()>50)turns.remove(turns.keySet().iterator().next());row=copyFields(history).put("turns",new JSONArray(turns.values()));
                     if(live.optBoolean("ready"))for(String field:new String[]{"ready","writable","activeTurnId","approvals","questions","queueSupported","queueResumeSupported","queuedMessages","metadataOnly","model","reasoningEffort","serviceTier","revision","runtimeStatus","activity"})if(live.has(field))row.put(field,live.get(field));
                 }
@@ -226,6 +260,43 @@ final class MobileState {
         }
         return result;
     }
+    static String failureTitle(String failureReason) {
+        if (failureReason == null || failureReason.isEmpty()) return "";
+        switch (failureReason) {
+            case "quota": return "额度不足，任务已中断";
+            case "rateLimit": return "请求受限，任务已中断";
+            case "contextLimit": return "上下文已满，任务已中断";
+            case "auth": return "鉴权失效，任务已中断";
+            case "network": return "网络异常，任务已中断";
+            case "server": return "服务异常，任务已中断";
+            default: return "电脑端任务出错";
+        }
+    }
+    static String failureDetail(String failureReason) {
+        if (failureReason == null) return "";
+        switch (failureReason) {
+            case "quota": return "请检查电脑端账号额度或服务商余额后重试。";
+            case "rateLimit": return "触发接口速率限制，请稍等片刻再重试。";
+            case "contextLimit": return "当前会话上下文超出模型上限，可新建会话继续。";
+            case "auth": return "请在电脑端 Codex 检查登录状态或 API 密钥配置。";
+            case "network": return "电脑端请求连接超时或断开，请检查网络后重试。";
+            case "server": return "模型服务返回异常，可稍后重新发送任务。";
+            default: return "电脑端执行未能完成，请重试或查看电脑端详情。";
+        }
+    }
+    static String turnStopSummary(JSONObject thread) {
+        if (thread == null || !activeTurnId(thread).isEmpty()) return "";
+        if ("systemError".equals(thread.optString("runtimeStatus"))) return "电脑端运行异常";
+        JSONArray turns = thread.optJSONArray("turns");
+        JSONObject last = turns == null || turns.length() == 0 ? null : turns.optJSONObject(turns.length() - 1);
+        if (last == null) return "";
+        String status = last.optString("status");
+        String failure = last.optString("failureReason");
+        if (!failure.isEmpty()) return failureTitle(failure);
+        if ("failed".equals(status)) return failureTitle("failed");
+        if ("interrupted".equals(status) || "cancelled".equals(status)) return "任务已停止";
+        return "";
+    }
     static JSONArray alerts(JSONObject previous, JSONObject current) throws Exception {
         LinkedHashMap<String, String> statuses = new LinkedHashMap<>();
         LinkedHashMap<String, Long> liveBaselines = new LinkedHashMap<>();
@@ -244,8 +315,8 @@ final class MobileState {
             JSONArray turns = thread.optJSONArray("turns");
             if (turns != null) for (int j = 0; j < turns.length(); j++) {
                 JSONObject turn = turns.getJSONObject(j); String id = turn.getString("id"), status = turn.optString("status");
-                String failure=turn.optString("failureReason");boolean limited=failure.equals("quota")||failure.equals("rateLimit")||failure.equals("contextLimit");
-                boolean finished = status.equals("completed") || status.equals("failed") || limited&&(status.equals("interrupted")||status.equals("cancelled"));
+                String failure=turn.optString("failureReason");boolean failed=!failure.isEmpty()||status.equals("failed"),stopped=status.equals("interrupted")||status.equals("cancelled");
+                boolean finished = status.equals("completed") || status.equals("failed") || (!failure.isEmpty() && (status.equals("interrupted") || status.equals("cancelled")));
                 boolean newlyFinished = !statuses.containsKey(threadId + ":" + id) && liveBaselines.containsKey(threadId)
                     && turn.optLong("startedAtMs") > liveBaselines.get(threadId);
                 if (finished && ("inProgress".equals(statuses.get(threadId + ":" + id)) || newlyFinished))

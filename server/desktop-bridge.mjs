@@ -4,16 +4,18 @@ import { attachmentText } from './attachment-input.mjs';
 import { messageFiles } from './chat-files.mjs';
 import { ThreadState, getTurns, summarizeThread, activeTurn } from './thread-state.mjs';
 import { pendingQuestions, validateAnswers } from './user-questions.mjs';
+import { TokenStatsReader } from './token-stats.mjs';
 import { randomUUID } from 'node:crypto';
 
 export class DesktopBridge extends EventEmitter {
-  constructor(threads, { clientFactory = options => createDesktopClient(options), historyReader,backgroundHistoryReader=historyReader, allowSelectedChats = false,chatCreator } = {}) {
+  constructor(threads, { clientFactory = options => createDesktopClient(options), historyReader,backgroundHistoryReader=historyReader, allowSelectedChats = false,chatCreator, tokenStats } = {}) {
     super();
     this.entries = new Map(threads.map(thread => [thread.id, { ...thread, writable: true, history: [], store: new ThreadState(), ready: false, consumed: new Set() }]));
     this.historyReader = historyReader;
     this.backgroundHistoryReader=backgroundHistoryReader;
     this.allowSelectedChats = allowSelectedChats;
     this.chatCreator=chatCreator;
+    this.tokenStats = tokenStats || new TokenStatsReader({ requestLogProvider: () => this.client?.recentRequests?.() || [] });
     this.catalogRows = threads;
     this.catalogSynced = false;
     this.clientFactory = clientFactory;
@@ -36,7 +38,19 @@ export class DesktopBridge extends EventEmitter {
       if (generation !== this.generation) return;
       const entry = this.entries.get(conversationId);
       if (!entry) return;
-      try { entry.store.apply(change); entry.ready = true; this.emit('changed'); }
+      try {
+        entry.store.apply(change);
+        entry.ready = true;
+        this.emit('changed');
+        const latest = getTurns(entry.store.state).at(-1);
+        const status = latest?.status || '';
+        const completedTransition = entry.lastMetricsTurnId !== latest?.turnId || entry.lastMetricsStatus !== status;
+        if ((status && status !== 'inProgress' && completedTransition) || Date.now() - (entry.metricsAt || 0) > 2500) {
+          entry.lastMetricsTurnId = latest?.turnId;
+          entry.lastMetricsStatus = status;
+          void this.refreshTurnMetrics(entry, { force: status !== 'inProgress' });
+        }
+      }
       catch { this.repairEntry(entry, generation); }
     });
     client.on('disconnected', () => {
@@ -58,7 +72,8 @@ export class DesktopBridge extends EventEmitter {
     if (!this.historyReader || (!force && this.catalogAt && Date.now() - this.catalogAt <= 15000)) return;
     try {
       const listed = await this.historyReader.list();
-      this.catalogRows = listed;
+      const previousRows = new Map(this.catalogRows.map(row => [row.id, row]));
+      const nextRows = [...listed];
       this.catalogAt = Date.now();
       this.catalogSynced = true;
       const activeById = new Map(listed.map(row => [row.id, row]));
@@ -66,17 +81,24 @@ export class DesktopBridge extends EventEmitter {
       for (const [id, entry] of [...this.entries.entries()]) {
         const nextRow = activeById.get(id);
         if (!nextRow) {
-          if (entry.createdAt && Date.now() - entry.createdAt < 10000) continue;
+          if (entry.createdAt && !entry.seenInCatalog && Date.now() - entry.createdAt < 30 * 60 * 1000) {
+            nextRows.push(previousRows.get(id) || { id: entry.id, name: entry.name, groupId: entry.groupId, groupName: entry.groupName, groupOrder: entry.groupOrder, updatedAt: entry.updatedAt });
+            continue;
+          }
           this.client?.unfollowThread?.(id);
           clearTimeout(entry.repairTimer);
           this.entries.delete(id);
           changed = true;
-        } else if (nextRow.name && entry.name !== nextRow.name) {
-          entry.name = nextRow.name;
-          entry.autoName = false;
-          changed = true;
+        } else {
+          entry.seenInCatalog = true;
+          if (nextRow.name && entry.name !== nextRow.name) {
+            entry.name = nextRow.name;
+            entry.autoName = false;
+            changed = true;
+          }
         }
       }
+      this.catalogRows = nextRows;
       if (changed) this.emit('changed');
     } catch { /* Keep known chats available. */ }
   }
@@ -85,15 +107,44 @@ export class DesktopBridge extends EventEmitter {
     const rows = new Map(this.catalogRows.map(row => [row.id, row]));
     for (const entry of this.entries.values()) {
       // Once the desktop catalog has synced, never resurrect archived or deleted entries into ungrouped chats.
-      if (this.historyReader && this.catalogSynced && !rows.has(entry.id) && !(entry.createdAt && Date.now() - entry.createdAt < 10000)) continue;
+      const unmaterializedNew = entry.createdAt && !entry.seenInCatalog && Date.now() - entry.createdAt < 30 * 60 * 1000;
+      if (this.historyReader && this.catalogSynced && !rows.has(entry.id) && !unmaterializedNew) continue;
       const base = rows.get(entry.id);
       if (base?.name) entry.name = base.name;
-      rows.set(entry.id, { ...base, id: entry.id, name: base?.name || entry.name });
+      rows.set(entry.id, { ...(base || { groupId: entry.groupId, groupName: entry.groupName, groupOrder: entry.groupOrder, updatedAt: entry.updatedAt }), id: entry.id, name: base?.name || entry.name });
     }
     return [...rows.values()];
   }
-  async usage() {
-    return this.historyReader?.usage ? this.historyReader.usage() : {available:false,primary:null,secondary:null,updatedAt:null,stale:true};
+  async usage(date) {
+    const [quota, tokenStats] = await Promise.all([
+      this.historyReader?.usage ? this.historyReader.usage() : Promise.resolve({available:false,primary:null,secondary:null,updatedAt:null,stale:true}),
+      this.tokenStats ? this.tokenStats.dailySummary(date).catch(() => null) : Promise.resolve(null),
+    ]);
+    return {
+      ...quota,
+      available: !!(quota?.available || tokenStats),
+      updatedAt: quota?.updatedAt || Date.now(),
+      ...(tokenStats ? { tokenStats } : {}),
+    };
+  }
+  async refreshTurnMetrics(entry, { force = false } = {}) {
+    if (!this.tokenStats || !entry || this.closed) return;
+    if (entry.metricsLoading) return;
+    if (!force && entry.metricsAt && Date.now() - entry.metricsAt < 1500) return;
+    entry.metricsLoading = true;
+    try {
+      const next = await this.tokenStats.threadTurnMetrics(entry.id);
+      entry.metricsAt = Date.now();
+      const prevSig = entry.metricsSig || '';
+      const nextSig = JSON.stringify([...next.entries()]);
+      if (prevSig !== nextSig) {
+        entry.turnMetrics = next;
+        entry.metricsSig = nextSig;
+        entry.metricsEpoch = (entry.metricsEpoch || 0) + 1;
+        this.emit('changed');
+      }
+    } catch { /* Metrics stay optional if rollout file is absent. */ }
+    finally { entry.metricsLoading = false; }
   }
   async requireManagedThread(threadId) {
     if (!this.allowSelectedChats || !this.chatCreator) throw Error('请先在电脑允许手机控制和新建会话');
@@ -160,7 +211,7 @@ export class DesktopBridge extends EventEmitter {
     const title=typeof name==='string'?name.trim().slice(0,80):'';
     const created=await this.chatCreator.create({cwd,name:title,model:this.entries.get(baseThreadId)?.store.state?.latestModel});
     const row={id:created.id,name:created.name,groupId:base.groupId==='pinned'?'chats':base.groupId,groupName:base.groupId==='pinned'?'其他会话':base.groupName,groupOrder:base.groupOrder,updatedAt:Date.now()/1000};
-    this.catalogRows.push(row);this.entries.set(created.id,{...row,createdAt:Date.now(),autoName:!title,writable:true,history:[],store:new ThreadState(),ready:false,consumed:new Set()});this.client?.enableThreadControl(created.id);this.catalogAt=0;this.emit('changed');
+    this.catalogRows.push(row);this.entries.set(created.id,{...row,createdAt:Date.now(),seenInCatalog:false,autoName:!title,writable:true,history:[],store:new ThreadState(),ready:false,consumed:new Set()});this.client?.enableThreadControl(created.id);this.catalogAt=Date.now();this.emit('changed');
     try{await this.chatCreator.show(created.id);}catch{/* Keep the created chat; never create a duplicate because opening the window failed. */}
     await this.openThread(created.id);return {id:created.id,name:created.name};
   }
@@ -169,8 +220,12 @@ export class DesktopBridge extends EventEmitter {
     if(!row || !this.historyReader)throw Error('聊天不在可同步列表中');
     const bounded = Math.max(1, Math.min(50, Number(limit) || 10));
     // Background history reads never acquire desktop writer ownership or load media.
+    const [historyTurns, metricsMap] = await Promise.all([
+      this.backgroundHistoryReader.turns(threadId,{limit:bounded}),
+      this.tokenStats ? this.tokenStats.threadTurnMetrics(threadId).catch(() => new Map()) : Promise.resolve(new Map()),
+    ]);
     return {...row,ready:false,writable:false,historyReady:true,historyUpdatedAt:row.updatedAt??0,
-      turns:await this.backgroundHistoryReader.turns(threadId,{limit:bounded}),questions:[],approvals:[],activeTurnId:''};
+      turns:historyTurns.map(turn => { const usage = metricsMap.get(turn.id); return usage ? { ...turn, usage } : turn; }),questions:[],approvals:[],activeTurnId:''};
   }
   async openThread(id) {
     if (this.entries.has(id)) {
@@ -224,7 +279,7 @@ export class DesktopBridge extends EventEmitter {
         if (generation === this.generation) { if(history.status==='fulfilled')entry.historyReady = true; this.emit('changed'); }
       } catch { /* Stored history remains viewable without a live desktop owner. */ }
     };
-    try { await Promise.allSettled([persisted(), live()]); }
+    try { await Promise.allSettled([persisted(), live(), this.refreshTurnMetrics(entry, { force: true })]); }
     finally {
       if(entry.loadingGeneration===generation)entry.loadingGeneration=null;
       if(entry.repairPending&&!this.closed&&generation===this.generation){entry.repairTimer=setTimeout(()=>void this.hydrate(entry,generation),250);entry.repairTimer.unref();}
@@ -265,6 +320,7 @@ export class DesktopBridge extends EventEmitter {
       && cached.nativeQueue === entry.nativeQueue
       && cached.modelSettings === entry.modelSettings
       && cached.consumedEpoch === consumedEpoch
+      && cached.metricsEpoch === (entry.metricsEpoch || 0)
       && cached.queueSupported === queueSupported
       && cached.queueResumeSupported === queueResumeSupported) {
       return cached.value;
@@ -272,9 +328,13 @@ export class DesktopBridge extends EventEmitter {
     const liveTurn = entry.ready ? activeTurn(state) : null;
     if (!entry._turnSummaryCache) entry._turnSummaryCache = new WeakMap();
     const summary = summarizeThread(state, entry._turnSummaryCache);
-    const turns = new Map((entry.history || []).map(turn => [turn.id, Object.freeze({ ...turn })]));
+    const turns = new Map((entry.history || []).map(turn => {
+      const usage = entry.turnMetrics?.get(turn.id);
+      return [turn.id, Object.freeze(usage ? { ...turn, usage } : { ...turn })];
+    }));
     for (const turn of summary.turns) {
       const previous = turns.get(turn.id);
+      const usage = entry.turnMetrics?.get(turn.id) || previous?.usage;
       // Replacing a Map value preserves its old insertion position. Reinsert
       // live turns in canonical order so late history hydration cannot leave
       // an ancient turn at the tail and trim a recent one from the window.
@@ -285,6 +345,7 @@ export class DesktopBridge extends EventEmitter {
         agentMessages: turn.agentMessages?.length ? turn.agentMessages : previous?.agentMessages || [],
         timeline: turn.timeline?.length ? turn.timeline : previous?.timeline || [],
         toolResults: turn.toolResults?.length ? turn.toolResults : previous?.toolResults || [],
+        ...(usage ? { usage } : {}),
       }));
     }
     const value = {
@@ -363,6 +424,7 @@ export class DesktopBridge extends EventEmitter {
       nativeQueue: entry.nativeQueue,
       modelSettings: entry.modelSettings,
       consumedEpoch,
+      metricsEpoch: entry.metricsEpoch || 0,
       queueSupported,
       queueResumeSupported,
       value,
@@ -373,7 +435,7 @@ export class DesktopBridge extends EventEmitter {
     return [...this.entries.values()].map(entry => this.snapshotEntry(entry));
   }
   async command(threadId, command, serialized = false) {
-    if(!serialized&&['queue','queue-remove','queue-resume'].includes(command.op)){
+    if(!serialized&&['queue','queue-remove','queue-resume','queue-send-now','queue-edit'].includes(command.op)){
       const entry=this.entries.get(threadId);if(!entry)throw Error('聊天尚未就绪，请等待重新连接');
       const operation=(entry.queueOperation||Promise.resolve()).catch(()=>{}).then(()=>this.command(threadId,command,true));entry.queueOperation=operation;
       try{return await operation;}finally{if(entry.queueOperation===operation)delete entry.queueOperation;}
@@ -413,6 +475,42 @@ export class DesktopBridge extends EventEmitter {
     } else if(command.op==='queue-remove'){
       if(!(entry.nativeQueue||[]).some(row=>row.id===command.messageId))throw Error('排队消息已变化，请刷新');
       await this.client.removeQueuedMessage(threadId,command.messageId,entry.owner);this.emit('changed');
+    } else if(command.op==='queue-send-now'){
+      if(!this.client.refreshQueue&&!this.historyReader?.queuedMessages)throw Error('桌面排队状态暂不可读，请更新电脑插件');
+      if(this.client.refreshQueue){
+        const epoch=entry.queueEpoch||0,stored=await this.client.refreshQueue(threadId);
+        if((entry.queueEpoch||0)===epoch)entry.nativeQueue=stored;
+      }
+      const queued=(entry.nativeQueue||[]).find(row=>row.id===command.messageId);
+      if(!queued)throw Error('排队消息已变化，请刷新');
+      const text=queued.context?.prompt??queued.prompt??'';
+      if(active){
+        await this.client.steerTurn(threadId,text,{ownerId:entry.owner,cwd:state.cwd,attachments:queued.attachments||[],input:queued.input});
+        await this.client.removeQueuedMessage(threadId,command.messageId,entry.owner);
+      } else if(entry.nativeQueue?.[0]?.id===command.messageId&&typeof this.client.resumeQueue==='function'&&this.client.queueResumeAvailable!==false){
+        await this.client.resumeQueue(threadId,command.messageId);
+      } else {
+        await this.client.startTurn(threadId,text,{ownerId:entry.owner,attachments:queued.attachments||[],input:queued.input});
+        await this.client.removeQueuedMessage(threadId,command.messageId,entry.owner);
+      }
+      this.emit('changed');
+    } else if(command.op==='queue-edit'){
+      if(!this.client.refreshQueue&&!this.historyReader?.queuedMessages)throw Error('桌面排队状态暂不可读，请更新电脑插件');
+      if(this.client.refreshQueue){
+        const epoch=entry.queueEpoch||0,stored=await this.client.refreshQueue(threadId);
+        if((entry.queueEpoch||0)===epoch)entry.nativeQueue=stored;
+      }
+      const queue=entry.nativeQueue||[];
+      const index=queue.findIndex(row=>row.id===command.messageId);
+      if(index<0)throw Error('排队消息已变化，请刷新');
+      const nextText=command.text.trim();
+      if(typeof this.client.editQueuedMessage==='function'){
+        await this.client.editQueuedMessage(threadId,command.messageId,nextText,entry.owner);
+      } else {
+        const updated=queue.map((row,i)=>i===index?{...row,prompt:nextText,context:{...(row.context||{}),prompt:nextText}}:row);
+        await this.client.setQueuedFollowUps(threadId,updated,{ownerId:entry.owner});
+      }
+      this.emit('changed');
     } else if (command.op === 'start') {
       if (active) throw new Error('聊天正在执行，请等待完成或使用追加指令');
       await this.client.startTurn(threadId, command.text, { ownerId: entry.owner, attachments:command.attachments||[] });

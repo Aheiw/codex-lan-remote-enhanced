@@ -377,3 +377,17 @@ test('thread management endpoints validate payloads, enforce idempotency, and cl
   assert.equal(seenHistoryLimit, 50);
   assert.deepEqual(ops.map(item => item[0]), ['rename', 'pin', 'archive', 'delete']);
 });
+
+test('command endpoint validates queue-edit and queue-send-now payloads', async t => {
+  const f = await fixture(t);
+  const commands = [];
+  f.bridge.command = async (_id, command) => { commands.push(command); return { accepted: true }; };
+  const token = await f.pair();
+  const auth = { authorization: `Bearer ${token}` };
+
+  assert.equal((await f.request('POST', '/v1/command', { threadId: 'allowed-chat', op: 'queue-edit', messageId: 'q1', text: '   ' }, { ...auth, 'idempotency-key': 'queue-op-key-00001' })).status, 400);
+  assert.equal((await f.request('POST', '/v1/command', { threadId: 'allowed-chat', op: 'queue-send-now', messageId: '' }, { ...auth, 'idempotency-key': 'queue-op-key-00002' })).status, 400);
+  assert.equal((await f.request('POST', '/v1/command', { threadId: 'allowed-chat', op: 'queue-edit', messageId: 'q1', text: 'updated' }, { ...auth, 'idempotency-key': 'queue-op-key-00003' })).status, 200);
+  assert.equal((await f.request('POST', '/v1/command', { threadId: 'allowed-chat', op: 'queue-send-now', messageId: 'q1' }, { ...auth, 'idempotency-key': 'queue-op-key-00004' })).status, 200);
+  assert.deepEqual(commands.map(c => c.op), ['queue-edit', 'queue-send-now']);
+});

@@ -300,3 +300,56 @@ test('thread management enforces allowlist, updates catalog, and bounds history 
   await assert.rejects(bridge.renameThread('missing', 'Nope'), err => err.code === 'THREAD_NOT_FOUND');
   assert.deepEqual(calls.map(row => row[0]), ['rename', 'pin', 'archive', 'delete']);
 });
+
+test('newly created empty chats stay in catalog until materialized in desktop list', async t => {
+  let listed = [{ id: 'active', name: 'Active', groupId: 'project:p', groupName: 'Project', groupOrder: 0, order: 0 }];
+  const chatCreator = {
+    create: async ({ name }) => ({ id: '019a0000-0000-7000-8000-000000000001', name: name || '新聊天' }),
+    show: async () => {},
+  };
+  const { bridge } = fixture([{ id: 'active' }], { allowSelectedChats: true, chatCreator });
+  t.after(() => bridge.close());
+  bridge.historyReader.list = async () => listed;
+  bridge.historyReader.threadDirectories = new Map([['active', 'test-project']]);
+  await bridge.connect();
+
+  const created = await bridge.createThread({ baseThreadId: 'active' });
+  bridge.entries.get(created.id).createdAt = Date.now() - 60000;
+  await bridge.refreshCatalog({ force: true });
+  assert.equal(bridge.entries.has(created.id), true);
+  assert.equal((await bridge.catalog()).some(row => row.id === created.id), true);
+
+  listed = [...listed, { id: created.id, name: 'First Message', groupId: 'project:p', groupName: 'Project', groupOrder: 0, order: 1 }];
+  await bridge.refreshCatalog({ force: true });
+  assert.equal(bridge.entries.get(created.id).seenInCatalog, true);
+
+  listed = listed.filter(row => row.id !== created.id);
+  await bridge.refreshCatalog({ force: true });
+  assert.equal(bridge.entries.has(created.id), false);
+});
+
+test('queued messages can be edited in place and sent immediately via steer or start', async t => {
+  const { bridge, client } = fixture([{ id: 'active' }]);
+  t.after(() => bridge.close());
+  let queue = [
+    { id: 'q1', prompt: 'first', context: { prompt: 'first' } },
+    { id: 'q2', prompt: 'second', context: { prompt: 'second' } },
+  ];
+  const steered = [], removed = [];
+  let editedQueue;
+  client.refreshQueue = async () => structuredClone(queue);
+  client.setQueuedFollowUps = async (_id, next) => { queue = next; editedQueue = next; client.emit('queuedMessages', { conversationId: 'active', messages: queue }); };
+  client.removeQueuedMessage = async (_id, messageId) => { removed.push(messageId); queue = queue.filter(row => row.id !== messageId); client.emit('queuedMessages', { conversationId: 'active', messages: queue }); };
+  client.steerTurn = async (_id, text) => { steered.push(text); };
+
+  await bridge.connect();
+  client.emit('threadState', { conversationId: 'active', change: { type: 'snapshot', revision: 2, conversationState: { turns: [{ turnId: 't1', status: 'inProgress', items: [] }], requests: [] } } });
+
+  await bridge.command('active', { op: 'queue-edit', messageId: 'q2', text: 'second edited' });
+  assert.deepEqual(editedQueue.map(row => row.prompt), ['first', 'second edited']);
+
+  await bridge.command('active', { op: 'queue-send-now', messageId: 'q2' });
+  assert.deepEqual(steered, ['second edited']);
+  assert.deepEqual(removed, ['q2']);
+  assert.deepEqual(queue.map(row => row.id), ['q1']);
+});

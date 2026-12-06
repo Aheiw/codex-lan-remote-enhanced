@@ -1,4 +1,4 @@
-param([string]$NodePath, [string]$ReuseInstalledPlugin, [string]$Version = '0.5.0-render.6')
+param([string]$NodePath, [string]$ReuseInstalledPlugin, [string]$Version = '0.5.0-render.9')
 $ErrorActionPreference = 'Stop'
 $taskRoot = Split-Path -Parent $PSScriptRoot
 if ($Version -notmatch '^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$') { throw '无效的发布版本号' }

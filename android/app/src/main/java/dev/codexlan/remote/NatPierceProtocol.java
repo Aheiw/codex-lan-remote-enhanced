@@ -35,6 +35,27 @@ final class NatPierceProtocol {
             throw new IllegalArgumentException("虚拟 IPv4 无效");
         return result;
     }
+    static final class Cidr {
+        final String address;
+        final int prefix;
+        Cidr(String address, int prefix) { this.address = address; this.prefix = prefix; }
+    }
+    static Cidr cidr(String value) {
+        if (value == null) return null;
+        String trimmed = value.trim();
+        int slash = trimmed.indexOf('/');
+        if (slash < 7 || slash >= trimmed.length() - 1) return null;
+        String host = trimmed.substring(0, slash);
+        int prefix;
+        try {
+            ipv4(host);
+            prefix = Integer.parseInt(trimmed.substring(slash + 1));
+        } catch (Exception invalid) {
+            return null;
+        }
+        if (prefix < 8 || prefix > 32) return null;
+        return new Cidr(host, prefix);
+    }
     static InetSocketAddress endpoint(String value) throws Exception {
         if (value == null) throw new IllegalArgumentException("未获得打洞地址");
         String host; int port; int split = value.lastIndexOf(':');

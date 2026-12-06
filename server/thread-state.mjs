@@ -76,7 +76,7 @@ export function getTurns(state) {
 }
 
 import { projectTurnItems } from './turn-timeline.mjs';
-import { taskFailure } from './task-failure.mjs';
+import { classifyError, taskFailure, transientFailure } from './task-failure.mjs';
 export function activeTurn(state) {
   // Older turns can retain stale inProgress flags after desktop recovery.
   // Only the latest canonical turn can still be running.
@@ -104,7 +104,9 @@ export function summarizeThread(state, turnCache = null) {
     const items=active.items||[],last=items.at(-1),reasoning=items.findLast(item=>item.type==='reasoning');
     const visible=reasoning?.summary;
     const summary=(typeof visible==='string'?visible:Array.isArray(visible)?visible.map(part=>typeof part==='string'?part:typeof part?.text==='string'?part.text:'').join('\n'):'').slice(0,2400);
-    activity={label:state?.requests?.length?'等待处理审批或输入…':last?.type==='commandExecution'&&last.status==='inProgress'?'正在执行工具…':'正在思考…',summary};
+    const retrying=transientFailure(active)||(state?.liveError?.willRetry?classifyError(state.liveError):'');
+    const retryLabel={rateLimit:'请求受限，正在自动重试…',network:'网络或连接波动，正在自动重试…',server:'模型服务暂时异常，正在自动重试…',quota:'额度受限，正在等待重试…',auth:'鉴权异常，正在重试…'}[retrying];
+    activity={label:retrying?(retryLabel||'遇到临时错误，正在自动重试…'):state?.requests?.length?'等待处理审批或输入…':last?.type==='commandExecution'&&last.status==='inProgress'?'正在执行工具…':'正在思考…',summary};
   }
   const summarizedTurns = turns.map(turn => {
     if (!turnCache) return summarizeTurn(turn);

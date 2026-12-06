@@ -80,11 +80,13 @@ public final class MainActivity extends Activity {
 
     private LaunchAnimationView launchAnimation;
     private LinearLayout root;
-    private TextView status, sendStatus;
+    private TextView status, sendStatus, usageStrip;
     private UsageRingsView usageRings;
+    private TextView usageBadge;
     private GradientDrawable connectionDot;
     private PopupWindow usagePopup;
-    private TextView usagePrimary, usageSecondary, usageUpdated;
+    private TextView usageSummary, usageUpdated;
+    private LinearLayout usageBreakdown;
     private EditText composer;
     private ComposeAttachments attachments;
     private Button addAttachment;
@@ -486,8 +488,23 @@ public final class MainActivity extends Activity {
 
         header.addView(heading, new LinearLayout.LayoutParams(0, ui.dp(56), 1));
         usageRings = new UsageRingsView(this);
+        usageRings.setVisibility(View.GONE);
         header.addView(usageRings, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
         usageRings.setOnClickListener(v -> usageDialog());
+
+        usageBadge = ui.text("今日 --", 12, ui.accent);
+        usageBadge.setTextIsSelectable(false);
+        usageBadge.setSingleLine(true);
+        usageBadge.setGravity(Gravity.CENTER);
+        usageBadge.setPadding(ui.dp(10), ui.dp(6), ui.dp(10), ui.dp(6));
+        GradientDrawable badgeBg = ui.rounded(palette.dark ? Color.argb(38, 48, 209, 88) : Color.argb(24, 22, 128, 61), 16);
+        badgeBg.setStroke(Math.max(1, ui.dp(1)), palette.dark ? Color.argb(90, 48, 209, 88) : Color.argb(70, 22, 128, 61));
+        usageBadge.setBackground(ui.pressable(badgeBg, 16, false));
+        usageBadge.setContentDescription("查看今日 Token 消耗明细");
+        usageBadge.setOnClickListener(v -> usageDialog());
+        LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(-2, ui.dp(34));
+        badgeParams.gravity = Gravity.CENTER_VERTICAL;
+        header.addView(usageBadge, badgeParams);
         updateUsageIndicator();
         root.addView(header);
 
@@ -635,6 +652,19 @@ public final class MainActivity extends Activity {
         send = ui.icon("send", "发送消息", true);
         controls.addView(send, new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
         dock.addView(controls);
+
+        usageStrip = ui.text("", 11, ui.muted);
+        usageStrip.setTextIsSelectable(false);
+        usageStrip.setSingleLine(true);
+        usageStrip.setEllipsize(TextUtils.TruncateAt.END);
+        usageStrip.setGravity(Gravity.CENTER);
+        usageStrip.setPadding(ui.dp(8), ui.dp(2), ui.dp(8), ui.dp(2));
+        usageStrip.setVisibility(View.GONE);
+        usageStrip.setOnClickListener(v -> {
+            String full = UsagePresentation.turnSummaryText(UsagePresentation.latestTurnUsage(currentThread));
+            if (!full.isEmpty()) ui.toast(full);
+        });
+        dock.addView(usageStrip);
         root.addView(dock);
 
         send.setOnLongClickListener(v -> {
@@ -1023,29 +1053,116 @@ public final class MainActivity extends Activity {
         for (int i = 0; i < messages.length(); i++) {
             JSONObject message = messages.optJSONObject(i);
             if (message == null) continue;
+            String messageId = message.optString("id");
+            String messageText = message.optString("text");
+            String state = message.optString("status");
+            boolean editable = !"sending".equals(state) && !"outcome-unknown".equals(state) && !isSending();
+            boolean sendable = editable && currentThread.optBoolean("ready");
+
             LinearLayout card = ui.vertical();
             card.setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12));
             card.setBackground(ui.cardSurface(38, 38, 38, 18));
-            TextView label = ui.text((i + 1) + ". " + message.optString("text"), 14, ui.foreground);
-            label.setMaxLines(5);
+            TextView label = ui.text((i + 1) + ". " + messageText, 14, ui.foreground);
+            label.setMaxLines(6);
             card.addView(label);
-            Button remove = ui.button("移出队列");
-            String state = message.optString("status");
-            remove.setEnabled(!"sending".equals(state) && !"outcome-unknown".equals(state));
-            remove.setOnClickListener(v -> {
+
+            LinearLayout rowTop = new LinearLayout(this);
+            rowTop.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams topSpace = new LinearLayout.LayoutParams(-1, -2);
+            topSpace.topMargin = ui.dp(8);
+            card.addView(rowTop, topSpace);
+
+            addQueueActionButton(rowTop, "立即发送", true, sendable, false, v -> {
                 try {
-                    command(new JSONObject().put("op", "queue-remove").put("messageId", message.getString("id")), false, dialog::dismiss);
+                    command(new JSONObject().put("op", "queue-send-now").put("messageId", messageId), false, dialog::dismiss);
                 } catch (Exception e) {
                     ui.toast(ui.error(e));
                 }
             });
-            card.addView(remove);
+            addQueueActionButton(rowTop, "编辑", false, editable, true, v -> editQueuedDialog(messageId, messageText, dialog));
+
+            LinearLayout rowBottom = new LinearLayout(this);
+            rowBottom.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams bottomSpace = new LinearLayout.LayoutParams(-1, -2);
+            bottomSpace.topMargin = ui.dp(8);
+            card.addView(rowBottom, bottomSpace);
+
+            addQueueActionButton(rowBottom, "撤回编辑", false, editable, false, v -> {
+                try {
+                    command(new JSONObject().put("op", "queue-remove").put("messageId", messageId), false, () -> {
+                        restoreTextToComposer(messageText);
+                        dialog.dismiss();
+                        ui.toast("已撤回到输入框");
+                    });
+                } catch (Exception e) {
+                    ui.toast(ui.error(e));
+                }
+            });
+            addQueueActionButton(rowBottom, "移出队列", false, editable, true, v -> {
+                try {
+                    command(new JSONObject().put("op", "queue-remove").put("messageId", messageId), false, dialog::dismiss);
+                } catch (Exception e) {
+                    ui.toast(ui.error(e));
+                }
+            });
+
             LinearLayout.LayoutParams space = new LinearLayout.LayoutParams(-1, -2);
             space.bottomMargin = ui.dp(10);
             items.addView(card, space);
         }
 
         dialog.show();
+    }
+
+    private void addQueueActionButton(LinearLayout row, String label, boolean primary, boolean enabled, boolean gapStart, View.OnClickListener listener) {
+        Button button = primary ? ui.button(label) : ui.secondaryButton(label);
+        button.setEnabled(enabled);
+        button.setAlpha(enabled ? 1f : .4f);
+        button.setOnClickListener(listener);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, ui.dp(42), 1);
+        if (gapStart) params.leftMargin = ui.dp(8);
+        row.addView(button, params);
+    }
+
+    private void editQueuedDialog(String messageId, String initialText, Dialog parentDialog) {
+        LinearLayout container = ui.vertical();
+        container.setPadding(ui.dp(20), ui.dp(8), ui.dp(20), 0);
+        EditText input = ui.field("输入修改后的内容");
+        input.setSingleLine(false);
+        input.setMaxLines(6);
+        input.setText(initialText);
+        input.setSelection(input.getText().length());
+        container.addView(input);
+
+        new AlertDialog.Builder(this)
+            .setTitle("编辑排队消息")
+            .setView(container)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("保存", (d, w) -> {
+                String updated = input.getText().toString().trim();
+                if (updated.isEmpty() || updated.length() > 16000) {
+                    ui.toast("请输入 1 到 16000 个字符的内容");
+                    return;
+                }
+                try {
+                    command(new JSONObject().put("op", "queue-edit").put("messageId", messageId).put("text", updated), false, () -> {
+                        parentDialog.dismiss();
+                        ui.toast("已更新排队消息");
+                    });
+                } catch (Exception e) {
+                    ui.toast(ui.error(e));
+                }
+            })
+            .show();
+    }
+
+    private void restoreTextToComposer(String text) {
+        if (composer == null || text == null || text.isEmpty()) return;
+        String current = composer.getText().toString();
+        String merged = current.trim().isEmpty() ? text : text + "\n" + current;
+        composer.setText(merged);
+        composer.setSelection(Math.min(text.length(), merged.length()));
+        composer.requestFocus();
     }
 
     private void render(JSONObject state) throws Exception {
@@ -1099,6 +1216,7 @@ public final class MainActivity extends Activity {
         if (currentThread == null) {
             status.setText(state.optBoolean("online") ? "正在加载所选聊天历史…" : "离线 · " + SessionService.message);
             setButtons(false);
+            updateUsageStrip();
             if (!selectedThreadId.isEmpty() && selectedThreadId.equals(displayedChat) && chatAdapter.getCount() > 0) {
                 return;
             }
@@ -1115,13 +1233,17 @@ public final class MainActivity extends Activity {
         }
 
         selectChat.setText(currentThread.optString("name", "Codex"));
+        String stopSummary = MobileState.turnStopSummary(currentThread);
         status.setText(
             !state.optBoolean("online") ? "离线 · 显示本地保存记录 · " + SessionService.message
                 : currentThread.optBoolean("ready")
                 ? (currentThread.optJSONArray("approvals") != null && currentThread.optJSONArray("approvals").length() > 0 ? "等待审批"
                     : currentThread.optJSONArray("questions") != null && currentThread.optJSONArray("questions").length() > 0 ? "等待回复"
-                    : !MobileState.activeTurnId(currentThread).isEmpty() ? "正在处理" : "已连接电脑")
-                : "已连接 · 历史可读，桌面聊天尚未就绪"
+                    : !MobileState.activeTurnId(currentThread).isEmpty() ? "正在处理"
+                    : !stopSummary.isEmpty() ? stopSummary : "已连接电脑")
+                : ("systemError".equals(currentThread.optString("runtimeStatus"))
+                    ? "电脑端运行异常 · 点击重新同步"
+                    : "已连接 · 历史可读，桌面聊天尚未就绪")
         );
         if (!SessionService.cacheFailure.isEmpty()) status.append(" · " + SessionService.message);
         status.append(" · " + connection.networkModeLabel());
@@ -1135,6 +1257,7 @@ public final class MainActivity extends Activity {
                 : ModelPresentation.name(selectedModel) + (effort.isEmpty() ? "" : " · " + ModelPresentation.effort(effort)) + "  ⌄"
         );
         setButtons(currentThread.optBoolean("ready"));
+        updateUsageStrip();
         modelPicker.loadModels(false);
 
         renderRevision++;
@@ -1188,11 +1311,35 @@ public final class MainActivity extends Activity {
         return api != null && api.fingerprint.equals(SessionService.usageComputer) ? SessionService.usage : null;
     }
 
+    private void updateUsageStrip() {
+        if (usageStrip == null) return;
+        String text = UsagePresentation.composerStatusText(UsagePresentation.latestTurnUsage(currentThread));
+        if (text.isEmpty()) {
+            usageStrip.setVisibility(View.GONE);
+        } else {
+            usageStrip.setText(text);
+            usageStrip.setVisibility(View.VISIBLE);
+        }
+    }
+
     private void updateUsageIndicator() {
         JSONObject value = visibleUsage();
         boolean online = currentState != null && currentState.optBoolean("online");
-        if (usageRings != null) usageRings.quota(value, online);
-        if (usagePrimary != null && usagePopup != null && usagePopup.isShowing()) fillUsageDetails(value, online);
+        JSONObject tokenStats = value == null ? null : value.optJSONObject("tokenStats");
+        boolean hasQuota = value != null && (value.optJSONObject("primary") != null || value.optJSONObject("secondary") != null);
+        if (usageRings != null && usageBadge != null) {
+            if (tokenStats == null && hasQuota) {
+                usageRings.setVisibility(View.VISIBLE);
+                usageBadge.setVisibility(View.GONE);
+                usageRings.quota(value, online);
+            } else {
+                usageRings.setVisibility(View.GONE);
+                usageBadge.setVisibility(View.VISIBLE);
+                usageBadge.setText(UsagePresentation.todayBadgeText(value));
+                usageBadge.setAlpha(!online || value == null || value.optBoolean("stale") ? 0.65f : 1f);
+            }
+        }
+        if (usageSummary != null && usagePopup != null && usagePopup.isShowing()) fillUsageDetails(value, online);
     }
 
     private String usageLine(JSONObject window, String fallback) {
@@ -1207,11 +1354,83 @@ public final class MainActivity extends Activity {
     }
 
     private void fillUsageDetails(JSONObject value, boolean online) {
-        usagePrimary.setText("外环 · " + usageLine(value == null ? null : value.optJSONObject("primary"), "短周期"));
-        usageSecondary.setText("内环 · " + usageLine(value == null ? null : value.optJSONObject("secondary"), "长周期"));
+        JSONObject stats = value == null ? null : value.optJSONObject("tokenStats");
+        if (stats != null) {
+            String date = stats.optString("date", "今天");
+            long total = stats.optLong("totalTokens");
+            long input = stats.optLong("inputTokens");
+            long cached = stats.optLong("cachedInputTokens");
+            long output = stats.optLong("outputTokens");
+            long calls = stats.optLong("calls");
+            usageSummary.setText(
+                date + " · 共 " + UsagePresentation.fullCount(total) + " tokens（" + calls + " 次）\n"
+                    + "输入 " + UsagePresentation.fullCount(input)
+                    + " · 缓存 " + UsagePresentation.fullCount(cached)
+                    + " (" + UsagePresentation.percentText(stats.optDouble("cacheHitPercent")) + ")"
+                    + " · 输出 " + UsagePresentation.fullCount(output)
+            );
+            usageBreakdown.removeAllViews();
+            JSONArray providers = stats.optJSONArray("providers");
+            if (providers == null || providers.length() == 0) {
+                usageBreakdown.addView(ui.text("今天还没有记录到模型调用。", 13, ui.muted));
+            } else {
+                for (int i = 0; i < providers.length(); i++) {
+                    JSONObject p = providers.optJSONObject(i);
+                    if (p == null) continue;
+                    LinearLayout box = ui.vertical();
+                    box.setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10));
+                    box.setBackground(ui.cardSurface(48, 48, 52, 14));
+                    boolean autoRouted = p.optBoolean("autoRouted");
+                    String titleText = p.optString("provider", "未知")
+                        + (autoRouted ? "（按模型）" : "")
+                        + "  ·  " + UsagePresentation.fullCount(p.optLong("totalTokens"));
+                    TextView pTitle = ui.text(titleText, 13, ui.foreground);
+                    pTitle.setTypeface(null, Typeface.BOLD);
+                    box.addView(pTitle);
+                    TextView pSub = ui.text(
+                        "输入 " + UsagePresentation.compactCount(p.optLong("inputTokens"))
+                            + " · 缓存 " + UsagePresentation.percentText(p.optDouble("cacheHitPercent"))
+                            + " · 输出 " + UsagePresentation.compactCount(p.optLong("outputTokens"))
+                            + " · " + p.optLong("calls") + " 次",
+                        11,
+                        ui.muted
+                    );
+                    box.addView(pSub);
+
+                    JSONArray models = p.optJSONArray("models");
+                    if (models != null && !autoRouted) {
+                        for (int j = 0; j < models.length(); j++) {
+                            JSONObject m = models.optJSONObject(j);
+                            if (m == null) continue;
+                            TextView mLine = ui.text(
+                                "  · " + m.optString("model") + "  " + UsagePresentation.fullCount(m.optLong("totalTokens"))
+                                    + "（入 " + UsagePresentation.compactCount(m.optLong("inputTokens"))
+                                    + " / 缓 " + UsagePresentation.compactCount(m.optLong("cachedInputTokens"))
+                                    + " / 出 " + UsagePresentation.compactCount(m.optLong("outputTokens"))
+                                    + " · " + m.optLong("calls") + " 次）",
+                                11,
+                                ui.foreground
+                            );
+                            mLine.setPadding(0, ui.dp(4), 0, 0);
+                            box.addView(mLine);
+                        }
+                    }
+                    LinearLayout.LayoutParams space = new LinearLayout.LayoutParams(-1, -2);
+                    if (i > 0) space.topMargin = ui.dp(8);
+                    usageBreakdown.addView(box, space);
+                }
+            }
+        } else {
+            usageSummary.setText("暂未取得今日 Token 统计，请保持电脑连接。");
+            usageBreakdown.removeAllViews();
+            if (value != null && (value.optJSONObject("primary") != null || value.optJSONObject("secondary") != null)) {
+                usageBreakdown.addView(ui.text("外环 · " + usageLine(value.optJSONObject("primary"), "短周期"), 13, UsageRingsView.OUTER));
+                usageBreakdown.addView(ui.text("内环 · " + usageLine(value.optJSONObject("secondary"), "长周期"), 13, UsageRingsView.INNER));
+            }
+        }
         long at = value == null ? 0 : value.optLong("updatedAt");
         usageUpdated.setText(
-            value == null || !value.optBoolean("available") ? "暂未取得额度，请保持电脑连接。"
+            value == null || !value.optBoolean("available") ? "暂未取得统计数据，请保持电脑连接。"
                 : (!online ? "离线 · " : value.optBoolean("stale") ? "上次读取 · " : "更新于 ")
                 + (at > 0 ? usageTimeFormat.format(new Date(at)) : "未知时间")
         );
@@ -1219,27 +1438,39 @@ public final class MainActivity extends Activity {
 
     private void usageDialog() {
         if (usagePopup != null) usagePopup.dismiss();
+        if (api != null) {
+            try { startForegroundService(new Intent(this, SessionService.class).setAction("refresh-usage")); }
+            catch (Exception ignored) {}
+        }
         LinearLayout card = ui.vertical();
-        card.setPadding(ui.dp(20), ui.dp(18), ui.dp(20), ui.dp(18));
+        card.setPadding(ui.dp(18), ui.dp(16), ui.dp(18), ui.dp(16));
         card.setBackground(ui.cardSurface(37, 37, 39, 24));
-        TextView title = ui.text("剩余额度", 17, ui.foreground);
+        TextView title = ui.text("今日 Token 消耗", 17, ui.foreground);
         title.setTypeface(null, Typeface.BOLD);
         card.addView(title);
-        usagePrimary = ui.text("", 14, UsageRingsView.OUTER);
-        usagePrimary.setPadding(0, ui.dp(16), 0, ui.dp(12));
-        card.addView(usagePrimary);
-        usageSecondary = ui.text("", 14, UsageRingsView.INNER);
-        usageSecondary.setPadding(0, 0, 0, ui.dp(14));
-        card.addView(usageSecondary);
-        usageUpdated = ui.text("", 12, ui.muted);
+        usageSummary = ui.text("", 12, ui.accent);
+        usageSummary.setPadding(0, ui.dp(8), 0, ui.dp(10));
+        card.addView(usageSummary);
+
+        ScrollView listScroll = new ScrollView(this);
+        listScroll.setVerticalScrollBarEnabled(true);
+        usageBreakdown = ui.vertical();
+        listScroll.addView(usageBreakdown);
+        int maxListHeight = Math.min(ui.dp(340), (int) (getResources().getDisplayMetrics().heightPixels * 0.48));
+        card.addView(listScroll, new LinearLayout.LayoutParams(-1, maxListHeight));
+
+        usageUpdated = ui.text("", 11, ui.muted);
+        usageUpdated.setPadding(0, ui.dp(10), 0, 0);
         card.addView(usageUpdated);
-        card.addView(ui.text("额度按账号共享，每分钟自动更新。", 12, ui.muted));
+        card.addView(ui.text("默认统计今日消耗；自动路由未指定供应商时按模型汇总。", 11, ui.muted));
         fillUsageDetails(visibleUsage(), currentState != null && currentState.optBoolean("online"));
-        usagePopup = AnchoredMenu.show(this, usageRings, card, ui.dp(292), false);
+        View anchor = usageBadge != null && usageBadge.getVisibility() == View.VISIBLE ? usageBadge : usageRings;
+        int popupWidth = Math.min(ui.dp(336), getResources().getDisplayMetrics().widthPixels - ui.dp(24));
+        usagePopup = AnchoredMenu.show(this, anchor, card, popupWidth, false);
         usagePopup.setOnDismissListener(() -> {
             usagePopup = null;
-            usagePrimary = null;
-            usageSecondary = null;
+            usageSummary = null;
+            usageBreakdown = null;
             usageUpdated = null;
         });
     }
@@ -1652,7 +1883,7 @@ public final class MainActivity extends Activity {
                 String bodyText = isUser
                     ? (row.data.optString("text").isEmpty() ? "" : ChatRows.userText(row.data.optString("text")))
                     : ChatRows.displayText(row.data.optString("text"));
-                wrapper.addView(bubble(isUser ? "" : row.key, bodyText, isUser, row.data.optJSONArray("files"), row.data.optString("delivery"), row.data.optBoolean("streaming")));
+                wrapper.addView(bubble(isUser ? "" : row.key, bodyText, isUser, row.data.optJSONArray("files"), row.data.optString("delivery"), row.data.optBoolean("streaming"), !row.data.optString("queuedId").isEmpty()));
             } else if ("activity".equals(row.type)) {
                 LinearLayout activity = ui.vertical();
                 activity.addView(ui.text(row.data.optString("label", "正在思考…"), 13, ui.muted));
@@ -1672,6 +1903,10 @@ public final class MainActivity extends Activity {
                 reviewButton.setEnabled(!approval.optBoolean("submitting"));
                 reviewButton.setOnClickListener(v -> approvalAndQuestionUi.reviewApproval(approval, threadId));
                 wrapper.addView(reviewButton);
+            } else if ("notice".equals(row.type)) {
+                wrapper.addView(noticeCard(row.data));
+            } else if ("turn_usage".equals(row.type)) {
+                wrapper.addView(turnUsageCard(row.data));
             } else {
                 TextView welcome = ui.text("一起把想法变成现实\n发送任务，继续电脑上的工作。", 20, ui.foreground);
                 welcome.setPadding(ui.dp(8), ui.dp(90), ui.dp(8), ui.dp(32));
@@ -1691,7 +1926,7 @@ public final class MainActivity extends Activity {
         parent.addView(horizontal);
     }
 
-    private View bubble(String key, String content, boolean user, JSONArray files, String delivery, boolean streaming) {
+    private View bubble(String key, String content, boolean user, JSONArray files, String delivery, boolean streaming, boolean queued) {
         LinearLayout card = ui.vertical();
         card.setPadding(ui.dp(14), ui.dp(8), ui.dp(14), ui.dp(10));
         card.setBackground(
@@ -1711,14 +1946,75 @@ public final class MainActivity extends Activity {
         }
         chatFiles.add(card, files, currentThread.optString("id"), api);
         if (!delivery.isEmpty()) {
-            TextView state = ui.text(delivery, 11, ui.muted);
+            TextView state = ui.text(delivery, 11, queued ? ui.accent : ui.muted);
             state.setGravity(Gravity.END);
+            if (queued) {
+                state.setTextIsSelectable(false);
+                state.setOnClickListener(v -> queueDialog());
+                card.setOnClickListener(v -> queueDialog());
+            }
             card.addView(state);
         }
         LinearLayout wrapper = ui.vertical();
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(user ? -2 : -1, -2);
         params.gravity = user ? Gravity.END : Gravity.START;
         params.setMargins(user ? ui.dp(32) : 0, ui.dp(10), user ? 0 : ui.dp(12), ui.dp(10));
+        wrapper.addView(card, params);
+        return wrapper;
+    }
+
+    private View noticeCard(JSONObject data) {
+        boolean isError = data.optBoolean("error");
+        LinearLayout card = ui.vertical();
+        card.setPadding(ui.dp(14), ui.dp(10), ui.dp(14), ui.dp(10));
+        GradientDrawable shape = ui.rounded(
+            isError ? (palette.dark ? 0xff362224 : 0xfffdecea) : (palette.dark ? 0xff2b2a24 : 0xfff6f3e8),
+            14
+        );
+        shape.setStroke(
+            Math.max(1, ui.dp(1)),
+            isError ? (palette.dark ? 0xff7a3438 : 0xffe5a8a6) : (palette.dark ? 0xff5a5544 : 0xffdcd3b8)
+        );
+        card.setBackground(shape);
+
+        TextView title = ui.text(data.optString("title", "任务已停止"), 14, isError ? (palette.dark ? 0xffff9e99 : 0xffb3261e) : ui.foreground);
+        title.setTypeface(null, Typeface.BOLD);
+        title.setPadding(0, 0, 0, ui.dp(2));
+        card.addView(title);
+
+        String detail = data.optString("detail");
+        if (!detail.isEmpty()) {
+            TextView body = ui.text(detail, 13, ui.muted);
+            body.setPadding(0, ui.dp(2), 0, 0);
+            card.addView(body);
+        }
+
+        LinearLayout wrapper = ui.vertical();
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.setMargins(0, ui.dp(6), ui.dp(12), ui.dp(6));
+        wrapper.addView(card, params);
+        return wrapper;
+    }
+
+    private View turnUsageCard(JSONObject data) {
+        LinearLayout card = ui.vertical();
+        card.setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(8));
+        GradientDrawable shape = ui.rounded(
+            palette.dark ? 0xff162920 : 0xffedf9f3,
+            12
+        );
+        shape.setStroke(
+            Math.max(1, ui.dp(1)),
+            palette.dark ? 0xff2b5c44 : 0xff9ed9b9
+        );
+        card.setBackground(shape);
+        TextView text = ui.text(data.optString("summary"), 11, palette.dark ? 0xffb6e3ca : 0xff1f573b);
+        text.setLineSpacing(ui.dp(2), 1.0f);
+        card.addView(text);
+
+        LinearLayout wrapper = ui.vertical();
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.setMargins(0, ui.dp(2), ui.dp(12), ui.dp(8));
         wrapper.addView(card, params);
         return wrapper;
     }
@@ -1923,10 +2219,26 @@ public final class MainActivity extends Activity {
                 drawer.dismiss();
                 settingsDialogs.openSettings();
             });
+            if (panel.getParent() instanceof ViewGroup) {
+                ((ViewGroup) panel.getParent()).removeView(panel);
+            }
+            LinearLayout shell = new LinearLayout(this);
+            shell.setOrientation(LinearLayout.HORIZONTAL);
+            shell.setBackgroundColor(Color.TRANSPARENT);
+            int drawerWidth = Math.min(getResources().getDisplayMetrics().widthPixels - ui.dp(52), ui.dp(380));
+            panel.setClickable(true);
+            shell.addView(panel, new LinearLayout.LayoutParams(drawerWidth, -1));
+            View outside = new View(this);
+            outside.setBackgroundColor(Color.argb(96, 0, 0, 0));
+            outside.setContentDescription("关闭会话侧边栏");
+            outside.setOnClickListener(v -> drawer.dismiss());
+            shell.addView(outside, new LinearLayout.LayoutParams(0, -1, 1f));
+            drawer.setContentView(shell);
+            drawer.setCanceledOnTouchOutside(true);
             drawer.show();
             if (drawer.getWindow() != null) {
                 drawer.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
-                drawer.getWindow().setLayout(Math.min(getResources().getDisplayMetrics().widthPixels - ui.dp(28), ui.dp(400)), -1);
+                drawer.getWindow().setLayout(-1, -1);
                 drawer.getWindow().setGravity(Gravity.START);
             }
         } catch (Exception error) {
@@ -1953,7 +2265,16 @@ public final class MainActivity extends Activity {
                     drafts.put(selectedThreadId, composer == null ? "" : composer.getText().toString());
                     selectedThreadId = response.optString("id");
                     if (composer != null) composer.setText("");
-                    beginPolling(true);
+                    try {
+                        startForegroundService(
+                            new Intent(this, SessionService.class)
+                                .setAction(SessionService.ACTION_THREAD_CREATED)
+                                .putExtra("createdThreadId", selectedThreadId)
+                                .putExtra("name", response.optString("name", "新聊天"))
+                                .putExtra("baseThreadId", base)
+                        );
+                    } catch (Exception ignored) {}
+                    beginPolling(false);
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {
@@ -2371,6 +2692,9 @@ public final class MainActivity extends Activity {
         if (usagePopup != null) {
             usagePopup.dismiss();
             usagePopup = null;
+            usageSummary = null;
+            usageBreakdown = null;
+            usageUpdated = null;
         }
         if (jumpRail != null) jumpRail.cancel();
         super.onStop();

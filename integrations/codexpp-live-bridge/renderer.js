@@ -2,13 +2,15 @@
 // https://github.com/BigPizzaV3/CodexPlusPlus (read-only discovery, local host).
 codexPlus.extension((ctx) => {
   let client, subscription, handle, disposed=false, timer, busy=false, atom;
-  let outgoing=[], results=[], connecting;
+  let outgoing=[], results=[], connecting, lastLogFetchAt=0, cachedLogs=[];
   const methods=new Set(['thread/read','thread/resume','thread/turns/list','thread/settings/update','turn/start','turn/steer','turn/interrupt','thread/queue/start','thread/queue/list','thread/queue/add','thread/queue/delete']);
   const notifications=['turn/started','turn/completed','item/started','item/completed','item/agentMessage/delta','item/reasoning/summaryTextDelta','item/reasoning/summaryPartAdded','item/commandExecution/outputDelta','thread/settings/updated','thread/status/changed','thread/queue/changed','error'];
   function scope() {
     for(const node of document.querySelectorAll('[data-app-action-sidebar-thread-id], [data-codex-composer-root], main, aside')){
       const key=Object.getOwnPropertyNames(node).find(name=>name.startsWith('__reactFiber$'));
-      for(let fiber=key?node[key]:null,depth=0;fiber&&depth<40;fiber=fiber.return,depth++){
+      for(let fiber=key?node[key]:null,depth=0;fiber&&depth<128;fiber=fiber.return,depth++){
+        const contextValue=fiber.memoizedProps?.value;
+        if(contextValue?.node&&typeof contextValue.get==='function')return contextValue;
         for(let hook=fiber.memoizedState,index=0;hook&&index<64;hook=hook.next,index++){
           const value=hook.memoizedState?.current;if(value?.node&&typeof value.get==='function')return value;
         }
@@ -55,8 +57,26 @@ codexPlus.extension((ctx) => {
     try{
       try{await connect();}catch(error){await ctx.backend.call('exchange',{ready:false,reason:String(error?.message||error)});throw error;}
       const eventBatch=outgoing.splice(0),resultBatch=results.splice(0);
+      let requestLogsPayload;
+      if (Date.now() - lastLogFetchAt > 1500) {
+        lastLogFetchAt = Date.now();
+        try {
+          const logResp = await ctx.call('/request-log/recent', { limit: 60 });
+          if (logResp?.status === 'ok' && Array.isArray(logResp.entries)) {
+            cachedLogs = logResp.entries.slice(0, 60).map(entry => ({
+              threadId: String(entry?.threadId || ''),
+              success: entry?.success === true,
+              durationMs: Number(entry?.durationMs) || 0,
+              firstTokenMs: entry?.firstTokenMs == null ? null : Number(entry.firstTokenMs),
+              outputTokens: Number(entry?.usage?.outputTokens) || 0,
+              timestamp: entry?.timestamp || entry?.createdAt || '',
+            }));
+            requestLogsPayload = cachedLogs;
+          }
+        } catch { /* Optional telemetry route; keep chat bridge functional without it. */ }
+      }
       let work;
-      try{work=await ctx.backend.call('exchange',{ready:!!client,events:eventBatch,results:resultBatch});}
+      try{work=await ctx.backend.call('exchange',{ready:!!client,events:eventBatch,results:resultBatch,...(requestLogsPayload ? { requestLogs: requestLogsPayload } : {})});}
       catch(error){results.unshift(...resultBatch);outgoing.unshift(...eventBatch);throw error;}
       for(const command of work.commands||[]){
         void(async()=>{try{
