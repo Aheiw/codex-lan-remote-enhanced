@@ -74,6 +74,13 @@ final class TranscriptListView extends ListView {
         // Keep the first reading anchor through every coalesced height/data update.
         if(!pendingJump&&!userScrolling&&!layingOut&&!restoring&&!anchor.following&&anchor.id==Long.MIN_VALUE)remember();
     }
+    void keepRowInPlace(View view) {
+        int position = getPositionForView(view);
+        View row = getChildAt(position - getFirstVisiblePosition());
+        if (row != null && position >= 0) {
+            anchor.read(false, getAdapter().getItemId(position), position, row.getTop());
+        }
+    }
     void showLatest(){
         userScrolling=false;removeCallbacks(settleWatchdog);smoothScrollBy(0,0);
         pendingJump=true;anchor.latest();requestLayout();postOnAnimation(restore);

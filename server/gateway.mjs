@@ -2,7 +2,8 @@ import https from 'node:https';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { mobileStateWindow,prioritizeThreads } from './state-sync.mjs';
-import { findChatFile, openChatFile } from './chat-files.mjs';
+import { fileReference, findChatFile, openChatFile } from './chat-files.mjs';
+import { ComputerFiles } from './computer-files.mjs';
 import { pipeline } from 'node:stream/promises';
 import { lanPeer } from './lan-access.mjs';
 
@@ -34,7 +35,7 @@ function reply(response, status, value) {
 }
 
 // No generic RPC proxy. Only explicitly configured chats and supported operations.
-export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', deviceName = 'Codex 电脑', deviceId, connectionAddresses = {}, lanNoPair = false, lanHost = '', directHosts = [], devices = [], saveDevices = async () => {}, pairingCode = randomBytes(16).toString('hex'), pairingTtlMs = 600000, maxIdempotencyEntries = 2000, idempotencyTtlMs = 86400000, maxCommandBytes = 16 * 1024 * 1024, now = Date.now }) {
+export function createGateway({ tls, bridge, uploadStore, computerFiles = new ComputerFiles(), desktopVersion = '', deviceName = 'Codex 电脑', deviceId, connectionAddresses = {}, lanNoPair = false, lanHost = '', directHosts = [], devices = [], saveDevices = async () => {}, pairingCode = randomBytes(16).toString('hex'), pairingTtlMs = 600000, maxIdempotencyEntries = 2000, idempotencyTtlMs = 86400000, maxCommandBytes = 16 * 1024 * 1024, now = Date.now }) {
   const allowsDirect = request => lanNoPair && [lanHost,...directHosts].some(host => lanPeer(request.socket.remoteAddress,request.socket.localAddress,host));
   const sessions = new Map(devices.map(device => [device.tokenHash, device]));
   const syncWindows = new Map();
@@ -91,14 +92,16 @@ export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', d
   };
   let version = 0, fileReads = 0, historyReads = 0;
   const waiters = new Set();
-  let publishTimer;
+  let publishTimer, pendingUrgent = false;
   // Full mobile snapshots are coalesced; never resend the last 50 turns per token.
-  const changed = () => {
-    if (publishTimer) return;
+  const changed = (urgent = false) => {
+    if (publishTimer && (pendingUrgent || urgent !== true)) return;
+    if (publishTimer) clearTimeout(publishTimer);
+    pendingUrgent = urgent === true;
     publishTimer = setTimeout(() => {
-      publishTimer = null; version++;
+      publishTimer = null; pendingUrgent = false; version++;
       for (const wake of [...waiters]) wake();
-    }, 250);
+    }, urgent === true ? 0 : 250);
     publishTimer.unref();
   };
   bridge.on('changed', changed);
@@ -109,7 +112,7 @@ export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', d
       const url = new URL(request.url, 'https://localhost');
       if (request.method === 'GET' && url.pathname === '/v1/info') {
         reply(response, 200, { protocol: 1, desktopVersion, deviceName, deviceId, pairingOpen: now() < pairingUntil,
-          lanNoPair: allowsDirect(request), capabilities:{uploads:!!uploadStore,maxUploadBytes:null,maxAttachments:null,unlimitedUploads:true} }); return;
+          lanNoPair: allowsDirect(request), capabilities:{uploads:!!uploadStore,computerFiles:!!uploadStore,maxUploadBytes:null,maxAttachments:null,unlimitedUploads:true} }); return;
       }
       if (request.method === 'POST' && ['/v1/pair','/v1/lan-connect'].includes(url.pathname)) {
         const direct = url.pathname === '/v1/lan-connect';
@@ -138,6 +141,31 @@ export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', d
       const sessionHash = token && hash(token);
       if (!sessionHash || !sessions.has(sessionHash)) throw fail(401, '请先配对');
       sessions.get(sessionHash).lastSeen = now();
+      if (request.method === 'POST' && ['/v1/computer-files/list', '/v1/computer-files/attach'].includes(url.pathname)) {
+        if (!uploadStore) throw fail(503, '电脑端尚未启用附件');
+        const { threadId, id, offset } = await body(request);
+        const thread = bridge.thread ? bridge.thread(threadId) : bridge.snapshot().find(row => row.id === threadId);
+        if (typeof threadId !== 'string' || !thread?.writable) throw fail(403, '请先连接可发送消息的会话');
+        const cwd = bridge.fileRoot?.(threadId);
+        const scope = JSON.stringify([sessionHash, threadId, cwd]);
+        const authorized = () => sessions.has(sessionHash) && !response.destroyed;
+        try {
+          if (url.pathname.endsWith('/list')) {
+            const listing = await computerFiles.list(scope, cwd, id, offset);
+            if (!authorized()) throw fail(401, '设备授权已撤销');
+            reply(response, 200, listing);
+          } else {
+            const file = await computerFiles.attach(scope, id, uploadStore, {
+              session: sessionHash, threadId, key: request.headers['idempotency-key'], authorized,
+            });
+            reply(response, 200, { file });
+          }
+        } catch (error) {
+          if (error.status) throw error;
+          throw fail(409, '电脑文件无法读取或已移动，请重新选择');
+        }
+        return;
+      }
       if (url.pathname === '/v1/upload' && ['POST','DELETE'].includes(request.method)) {
         if(!uploadStore)throw fail(503,'电脑端尚未启用附件上传');
         const threadId=url.searchParams.get('threadId'),thread=bridge.thread?bridge.thread(threadId):bridge.snapshot().find(row=>row.id===threadId);
@@ -151,7 +179,14 @@ export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', d
         const threadId=url.searchParams.get('threadId');
         const thread=bridge.thread?bridge.thread(threadId):bridge.snapshot().find(thread=>thread.id===threadId);
         if(!thread)throw fail(403,'聊天不在授权范围内');
-        const reference=findChatFile(thread,url.searchParams.get('id'));
+        const id = url.searchParams.get('id');
+        let reference;
+        if (url.searchParams.get('draft') === '1') {
+          if (!uploadStore || !thread.writable) throw fail(403, '当前聊天无法查看附件草稿');
+          const [draft] = await uploadStore.resolve([id], sessionHash, threadId);
+          if (draft.kind !== 'image' || draft.committed) throw fail(403, '请选择草稿中的图片');
+          reference = fileReference(draft.path);
+        } else reference = findChatFile(thread, id);
         if(fileReads>=2)throw fail(429,'文件正在读取，请稍后重试');
         fileReads++;
         try{
@@ -227,8 +262,67 @@ export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', d
         }
         catch(error){throw fail(error.status||403,error.message);}finally{historyReads--;}return;
       }
+      if (request.method === 'GET' && url.pathname === '/v1/tool-detail') {
+        const threadId = url.searchParams.get('threadId');
+        const turnId = url.searchParams.get('turnId'), itemId = url.searchParams.get('itemId');
+        const thread = bridge.thread ? bridge.thread(threadId) : bridge.snapshot().find(row => row.id === threadId);
+        const turn = thread?.turns?.find(row => row.id === turnId);
+        if (!threadId || !turnId || !itemId || !turn?.timeline?.some(row => row.id === itemId && row.type === 'tool')) {
+          throw fail(403, '此工具记录不在当前聊天中');
+        }
+        const item = await bridge.toolDetail(threadId, turnId, itemId);
+        if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
+        if (!item) throw fail(404, '工具记录暂不可用');
+        reply(response, 200, item); return;
+      }
       if (request.method === 'GET' && url.pathname === '/v1/usage') {
-        reply(response, 200, await bridge.usage(url.searchParams.get('date') || undefined)); return;
+        const requestedThreadId = url.searchParams.get('threadId');
+        if (requestedThreadId) {
+          const known = bridge.hasThread ? bridge.hasThread(requestedThreadId) : bridge.snapshot().some(thread => thread.id === requestedThreadId);
+          if (!known) throw fail(403, '聊天不在授权范围内');
+        }
+        const effectiveThreadId = requestedThreadId || selections.get(sessionHash) || undefined;
+        reply(response, 200, await bridge.usage(url.searchParams.get('date') || undefined, effectiveThreadId)); return;
+      }
+      if (request.method === 'GET' && url.pathname === '/v1/prompts') {
+        if (typeof bridge.listPrompts !== 'function') throw fail(501, '当前版本不支持提示词管理');
+        reply(response, 200, await bridge.listPrompts()); return;
+      }
+      if (request.method === 'POST' && ['/v1/prompts/activate', '/v1/prompts/disable', '/v1/prompts/save', '/v1/prompts/delete', '/v1/prompts/builtin-override', '/v1/prompts/builtin-reset'].includes(url.pathname)) {
+        const op = url.pathname.slice('/v1/prompts/'.length);
+        const input = await body(request, (op === 'save' || op === 'builtin-override') ? 256 * 1024 : 65536);
+        const id = request.headers['idempotency-key'];
+        if (typeof id !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(id)) throw fail(400, '缺少有效操作编号');
+        const handlers = {
+          activate: () => typeof bridge.activatePrompt === 'function' ? bridge.activatePrompt(input) : null,
+          disable: () => typeof bridge.disablePrompt === 'function' ? bridge.disablePrompt() : null,
+          save: () => typeof bridge.savePrompt === 'function' ? bridge.savePrompt(input) : null,
+          delete: () => typeof bridge.deletePrompt === 'function' ? bridge.deletePrompt(input) : null,
+          'builtin-override': () => typeof bridge.saveBuiltinPromptOverride === 'function' ? bridge.saveBuiltinPromptOverride(input) : null,
+          'builtin-reset': () => typeof bridge.resetBuiltinPromptOverride === 'function' ? bridge.resetBuiltinPromptOverride(input) : null,
+        };
+        const key = `${sessionHash}:${id}`;
+        const payloadHash = hash(JSON.stringify({ operation: 'prompt-' + op, ...input }));
+        try {
+          const result = await runIdempotent(key, payloadHash, () => {
+            const lockKey = '__codexx_prompts__';
+            const prior = locks.get(lockKey) || Promise.resolve();
+            const queued = prior.catch(() => {}).then(async () => {
+              if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
+              const action = { at: new Date().toISOString(), deviceName: sessions.get(sessionHash)?.name, op: 'prompt-' + op };
+              try {
+                const outcome = await handlers[op]();
+                if (!outcome) throw fail(501, '当前版本不支持提示词管理');
+                server.emit('controlAction', { ...action, ok: true });
+                return outcome;
+              } catch (error) { server.emit('controlAction', { ...action, ok: false }); throw error; }
+            }).finally(() => { if (locks.get(lockKey) === queued) locks.delete(lockKey); });
+            locks.set(lockKey, queued);
+            return queued;
+          });
+          reply(response, 200, result);
+        } catch (error) { throw fail(error.status || 409, error.message); }
+        return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/models') {
         const threadId=url.searchParams.get('threadId');
@@ -261,9 +355,13 @@ export function createGateway({ tls, bridge, uploadStore, desktopVersion = '', d
       }
       if (request.method === 'POST' && url.pathname === '/v1/command') {
         const input = await body(request, maxCommandBytes);
-        if (typeof input.threadId !== 'string' || !['start', 'steer', 'queue', 'queue-remove', 'queue-resume', 'queue-send-now', 'queue-edit', 'interrupt', 'approve', 'model', 'answer'].includes(input.op)) throw fail(400, '不支持的操作');
+        if (typeof input.threadId !== 'string' || !['start', 'steer', 'queue', 'queue-remove', 'queue-resume', 'queue-send-now', 'queue-edit', 'history-edit', 'interrupt', 'approve', 'model', 'answer'].includes(input.op)) throw fail(400, '不支持的操作');
+        if (input.op === 'history-edit') {
+          if (['turnId','messageId','latestTurnId'].some(field => typeof input[field] !== 'string' || !input[field].trim() || input[field].length > 256)) throw fail(400, '缺少历史消息位置，请刷新后重试');
+          if (input.confirmReplace !== true) throw fail(400, '请确认从这一轮重新生成');
+        }
         if(['queue-resume','queue-send-now','queue-edit'].includes(input.op)&&(typeof input.messageId!=='string'||!input.messageId||input.messageId.length>160))throw fail(400,'缺少队列消息编号');
-        if (['start', 'steer','queue','queue-edit'].includes(input.op) && (typeof input.text !== 'string' || input.text.length > 16000 || !input.text.trim() && (input.op==='queue-edit'||!input.attachments?.length))) throw fail(400, '请输入消息或选择附件，文字最多 16000 字符');
+        if (['start', 'steer','queue','queue-edit','history-edit'].includes(input.op) && (typeof input.text !== 'string' || input.text.length > 16000 || !input.text.trim() && (input.op==='queue-edit'||!input.attachments?.length))) throw fail(400, '请输入消息或选择附件，文字最多 16000 字符');
 
 
         if(input.attachments!==undefined&&(!['start','steer','queue'].includes(input.op)||!Array.isArray(input.attachments)||input.attachments.some(id=>typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id))))throw fail(400,'附件列表无效');

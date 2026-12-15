@@ -21,6 +21,10 @@ public final class EasyTierVpnService extends VpnService {
     public static volatile String state = "未连接";
     public static volatile boolean running;
     public static boolean isReady() { return running && status == Status.CONNECTED; }
+    static boolean releasing() {
+        EasyTierVpnService current = instance;
+        return current != null && current.stopping && !current.cleanupComplete;
+    }
     private static volatile EasyTierVpnService instance;
     private ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private ParcelFileDescriptor tun;
@@ -28,6 +32,13 @@ public final class EasyTierVpnService extends VpnService {
     private volatile boolean stopping;
     private volatile boolean cleanupComplete;
     private EasyTierProfile profile;
+    private volatile EasyTierProfile assignedProfile;
+    static boolean ownsAddress(String address) {
+        EasyTierVpnService service = instance;
+        try {
+            return isReady() && service != null && service.assignedProfile != null && service.assignedProfile.containsComputer(address);
+        } catch (Exception invalid) { return false; }
+    }
     private long startedAt;
     private String notifiedState = "";
     private String tunCidr = "";
@@ -35,13 +46,22 @@ public final class EasyTierVpnService extends VpnService {
     @Override public void onCreate(){super.onCreate();instance=this;}
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent == null || "stop".equals(intent.getAction())) { stopNetwork(Status.DISCONNECTED, "已断开"); return START_NOT_STICKY; }
+        if (intent == null || "stop".equals(intent.getAction())) {
+            if (intent != null) NetworkSettings.pauseVpn(this, "easytier");
+            stopNetwork(Status.DISCONNECTED, "已断开"); return START_NOT_STICKY;
+        }
+        if ("restore".equals(intent.getAction()) && !NetworkSettings.canRestore(this,"easytier")) {
+            if (!running) stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        NetworkSettings.resumeVpn(this, "easytier");
         if(stopping){
             if(!cleanupComplete)return START_NOT_STICKY;
             // The system may retain its VPN binding after disconnection.
             worker=Executors.newSingleThreadScheduledExecutor();stopping=false;cleanupComplete=false;
         }
         if (running) return START_NOT_STICKY;
+        NetworkSettings.pauseVpn(this,"natpierce");
         NatPierceVpnService.disconnect(this);
         running = true; status = Status.CONNECTING; state = "正在启动 EasyTier…";
         NotificationManager notifications = getSystemService(NotificationManager.class);
@@ -55,7 +75,7 @@ public final class EasyTierVpnService extends VpnService {
                 JSONObject saved = new SecureSession(this, "easytier").load();
                 if (saved == null) throw new Exception();
                 boolean dhcp = saved.optBoolean("dhcp");
-                profile = new EasyTierProfile(saved.getString("name"), saved.optString("secret"), saved.getString(dhcp?"networkCidr":"cidr"), saved.getString("peers"),dhcp);
+                profile = new EasyTierProfile(saved.getString("name"), saved.optString("secret"), saved.getString(dhcp?"networkCidr":"cidr"), EasyTierProfile.updatedPeers(saved.getString("peers")),dhcp);
                 if (stopping) return;
                 // Never log config or native error strings: they may contain network credentials.
                 if (EasyTierJNI.INSTANCE.parseConfig(profile.toml()) != 0 || EasyTierJNI.INSTANCE.runNetworkInstance(profile.toml()) != 0) throw new Exception();
@@ -75,6 +95,7 @@ public final class EasyTierVpnService extends VpnService {
     }
     private void monitor() {
         if (stopping) return;
+        String stage = "读取网络状态";
         try {
             JSONObject map = new JSONObject(EasyTierJNI.INSTANCE.collectNetworkInfos()).optJSONObject("map");
             JSONObject instance = map == null ? null : map.optJSONObject(EasyTierProfile.INSTANCE);
@@ -89,9 +110,11 @@ public final class EasyTierVpnService extends VpnService {
                 if(System.currentTimeMillis()-startedAt>60000)stopNetwork(Status.ERROR, "未获得虚拟地址，请检查网络节点及电脑是否在线");
                 return;
             }
+            stage = "校验虚拟地址";
             EasyTierProfile assigned=profile.assigned(node.getJSONObject("virtual_ipv4"));
             String cidr=assigned.address+"/"+assigned.prefix;
             if (tun == null || !cidr.equals(tunCidr)) {
+                stage = "创建 VPN 接口";
                 Builder builder = new Builder().setSession("Codex LAN EasyTier").setMtu(1380).setBlocking(false)
                     .addAddress(assigned.address, assigned.prefix).addRoute(assigned.subnet, assigned.prefix);
                 if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false);
@@ -99,18 +122,22 @@ public final class EasyTierVpnService extends VpnService {
                 tun = builder.establish(); if (tun == null) {tun=previous;throw new Exception();}
                 // EasyTier borrows this FD (close_fd_on_drop=false). Java owns it.
                 // A detached duplicate would survive both native shutdown and tun.close().
+                stage = "绑定 EasyTier 接口";
                 try { if (EasyTierJNI.INSTANCE.setTunFd(EasyTierProfile.INSTANCE, tun.getFd()) != 0) throw new Exception(); }
                 finally { if(previous!=null)previous.close(); }
                 tunCidr=cidr;
             }
             int peers = instance.optJSONArray("routes") == null ? 0 : instance.optJSONArray("routes").length();
+            assignedProfile = assigned;
             status = Status.CONNECTED;
             state = "虚拟接口 " + cidr + (profile.dhcp?" · DHCP":"") + " · 路由节点 " + peers;
             if (!state.equals(notifiedState)) {
                 notifiedState = state;
                 getSystemService(NotificationManager.class).notify(7, notification());
             }
-        } catch (Throwable error) { stopNetwork(Status.ERROR, "虚拟网络连接异常，请检查配置后重连"); }
+        } catch (Throwable error) {
+            stopNetwork(Status.ERROR, stage + "失败（" + error.getClass().getSimpleName() + "）");
+        }
     }
     public static void disconnect(android.content.Context context){
         EasyTierVpnService service=instance;
@@ -129,7 +156,7 @@ public final class EasyTierVpnService extends VpnService {
         });
         worker.shutdown();
     }
-    @Override public void onRevoke(){stopNetwork(Status.ERROR, "VPN 授权已撤销");}
+    @Override public void onRevoke(){if(!stopping)NetworkSettings.pauseVpn(this,"easytier");stopNetwork(Status.ERROR, "VPN 授权已撤销");}
     @Override public void onDestroy(){
         if (status == Status.CONNECTED || status == Status.CONNECTING) stopNetwork(Status.DISCONNECTED, "已断开");
         else stopNetwork(status, state);

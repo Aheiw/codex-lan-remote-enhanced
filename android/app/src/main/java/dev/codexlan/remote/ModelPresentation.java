@@ -1,9 +1,35 @@
 package dev.codexlan.remote;
 
 final class ModelPresentation {
-    static org.json.JSONArray sliderEfforts(org.json.JSONArray available,String current){
-        boolean hasUltra=false;for(int i=0;i<available.length();i++)if("ultra".equals(available.optString(i)))hasUltra=true;
-        org.json.JSONArray result=new org.json.JSONArray();for(int i=0;i<available.length();i++){String value=available.optString(i);if(hasUltra&&"max".equals(value)&&!"max".equals(current))continue;result.put(value);}return result;
+    static org.json.JSONArray sliderEfforts(org.json.JSONArray available, String current, String defaultEffort) {
+        boolean hasUltra = false;
+        boolean persistent = false;
+        for (int i = 0; i < available.length(); i++) {
+            if ("ultra".equals(available.optString(i))) hasUltra = true;
+        }
+        org.json.JSONArray result = new org.json.JSONArray();
+        for (int i = 0; i < available.length(); i++) {
+            String value = available.optString(i);
+            if ("persistent".equals(value)) {
+                persistent = true;
+                continue;
+            }
+            if (hasUltra && "max".equals(value) && !"max".equals(current) && !"max".equals(defaultEffort)) continue;
+            result.put(value);
+        }
+        if (persistent) result.put("persistent");
+        return result;
+    }
+    static String compactName(String value) {
+        int suffix = value.indexOf('（');
+        int slash = value.indexOf('/');
+        String model = suffix < 0 ? value : value.substring(0, suffix).trim();
+        String provider = suffix < 0 ? "" : value.substring(suffix);
+        if (slash > 0 && slash < model.length() && model.substring(slash + 1).matches("(?i)gpt-\\d.*")) {
+            if (provider.isEmpty()) provider = "（" + model.substring(0, slash) + "）";
+            model = model.substring(slash + 1);
+        }
+        return name(model).replaceFirst("^GPT-(?=\\d)", "") + provider;
     }
     static String name(String value){return value.replaceFirst("(?i)^gpt-","GPT-").replaceFirst("-(?i:sol|astra|luna|terra)$"," "+family(value));}
     private static String family(String value){String last=value.substring(value.lastIndexOf('-')+1);return last.isEmpty()?last:Character.toUpperCase(last.charAt(0))+last.substring(1).toLowerCase(java.util.Locale.ROOT);}

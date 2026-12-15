@@ -4,6 +4,8 @@ package dev.codexlan.remote;
 final class ConnectionFailure {
     static String describe(Exception error){
         for(Throwable cause=error;cause!=null;cause=cause.getCause()){
+            if(cause instanceof javax.net.ssl.SSLException && ReconnectPolicy.transportFailed(error))
+                return "电脑连接中断，正在重新连接…";
             if(cause instanceof javax.net.ssl.SSLException||cause instanceof java.security.cert.CertificateException)
                 return "电脑证书验证失败，请核对已配对电脑及证书有效期";
             if(cause instanceof RemoteApi.ApiException){

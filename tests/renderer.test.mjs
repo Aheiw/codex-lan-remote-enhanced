@@ -6,6 +6,28 @@ const context=vm.createContext({});
 vm.runInContext(fs.readFileSync(new URL('../android/app/src/main/assets/renderer/rich-message.js',import.meta.url),'utf8'),context);
 const scan=text=>context.CodexMath.scan(text);
 
+test('Chinese bold phrases beside punctuation render without altering code, escapes, or the source', () => {
+  const sandbox = vm.createContext({});
+  const base = new URL('../android/app/src/main/assets/renderer/', import.meta.url);
+  for (const file of ['marked.min.js', 'rich-message.js']) {
+    vm.runInContext(fs.readFileSync(new URL(file, base), 'utf8'), sandbox);
+  }
+  const render = text => sandbox.marked.parseInline(text, {gfm:true, breaks:true});
+  const phrase = '她一个人独自待在院子和窗边，从白天熬到黄昏的一场“窒息式独处”';
+  assert.equal(render(`就是**${phrase}**喵。`), `就是<strong>${phrase}</strong>喵。`);
+  assert.equal(render('**这是示例**'), '<strong>这是示例</strong>');
+  assert.equal(render('前**“引用”**后，**说明：**正文'), '前<strong>“引用”</strong>后，<strong>说明：</strong>正文');
+  assert.equal(render('她**测试。**然后**下一个**呀。'), '她<strong>测试。</strong>然后<strong>下一个</strong>呀。');
+  assert.equal(render('甲**A**，**B**乙'), '甲<strong>A</strong>，<strong>B</strong>乙');
+  assert.equal(render('好**开心🙂**喵'), '好<strong>开心🙂</strong>喵');
+  assert.equal(render('看**「[链接](https://example.com)」**喵'), '看<strong>「<a href="https://example.com">链接</a>」</strong>喵');
+  assert.equal(render('**前缀 `x**y` 和 *斜体*。**后面'), '<strong>前缀 <code>x**y</code> 和 <em>斜体</em>。</strong>后面');
+  assert.equal(render('`**示例**`'), '<code>**示例**</code>');
+  assert.equal(render(String.raw`\*\*示例\*\*`), '**示例**');
+  assert.equal(render('**未写完'), '**未写完');
+  assert.match(sandbox.marked.parse('```txt\n**示例**\n```'), /<code[^>]*>\*\*示例\*\*/);
+});
+
 test('math delimiters support inline, display, matrices and fenced LaTeX',()=>{
   const value=scan(String.raw`行内 $a_1^2$，以及 \(\frac{1}{2}\)。
 
@@ -122,8 +144,8 @@ test('streaming updates reuse math/code caches, deduplicate height notifications
   assert.equal(katexCalls,1);
   assert.equal(hljsCalls,1);
   assert.equal(heights.length,2);
-  const copyPlainBtn=content.childNodes.at(-1).childNodes[0];
-  copyPlainBtn.click();
+  assert.ok(!content.childNodes.some(child=>child.className==='message-copy'));
+  sandbox.CodexRich.copyBody();
   assert.equal(streamFinishCalls,1);
   assert.match(copied[0],/x\^2/);
   assert.doesNotMatch(copied[0],/复制正文|python/);

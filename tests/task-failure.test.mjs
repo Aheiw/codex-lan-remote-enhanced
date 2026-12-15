@@ -1,9 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {taskFailure} from '../server/task-failure.mjs';
+import {taskFailure,taskFailureDetail} from '../server/task-failure.mjs';
 import {summarizeThread} from '../server/thread-state.mjs';
 import {applyNativeEvent} from '../server/modern-desktop.mjs';
 import {prioritizeThreads,mobileStateWindow} from '../server/state-sync.mjs';
+import { HistoryReader } from '../server/history-reader.mjs';
+
+test('persisted desktop errors expose the message and status without the response envelope', async () => {
+  const reader = new HistoryReader();
+  const error = {message:JSON.stringify({error:{message:'Upstream request failed (HTTP 400)', info:'private'}}),codexErrorInfo:'other'};
+  reader.rawTurns = async () => [{id:'t', status:'failed', error, items:[]}];
+  const [saved] = await reader.turns('chat');
+  assert.equal(saved.failureDetail, 'Upstream request failed (HTTP 400)');
+  assert.equal(taskFailureDetail({error:{codexErrorInfo:{httpConnectionFailed:{httpStatusCode:503}}}}), 'httpConnectionFailed HTTP 503');
+});
 
 test('quota failures are classified without exposing provider error bodies',()=>{
   assert.equal(taskFailure({error:{codexErrorInfo:'usageLimitExceeded',message:'private provider body'}}),'quota');
@@ -17,6 +27,19 @@ test('quota failures are classified without exposing provider error bodies',()=>
   assert.equal(taskFailure({status:'interrupted'}),'');
   const result=summarizeThread({turns:[{turnId:'limited',status:'failed',error:{message:'insufficient quota; private provider body'},items:[]}]});
   assert.equal(result.turns[0].failureReason,'quota');assert.equal(JSON.stringify(result).includes('private provider body'),false);
+});
+test('terminal failure details explain the cause while redacting credentials and URL parameters',()=>{
+  const turn={error:{code:'AUTH_FAILED',message:'Request rejected: api_key=top-secret Bearer access-secret at https://api.example.test/v1/check?token=url-secret'}};
+  const detail=taskFailureDetail(turn);
+  assert.ok(detail.includes('api_key=[已隐藏]'));
+  assert.ok(detail.includes('Bearer [已隐藏]'));
+  assert.ok(detail.includes('https://api.example.test'));
+  assert.ok(!detail.includes('top-secret'));
+  assert.ok(!detail.includes('access-secret'));
+  assert.ok(!detail.includes('url-secret'));
+  assert.ok(detail.endsWith('AUTH_FAILED'));
+  assert.equal(taskFailureDetail({error:{message:'temporary',willRetry:true}}),'');
+  assert.equal(taskFailureDetail({error:{message:'x'.repeat(500)}}).length,360);
 });
 test('selected chat is first and other chats do not transmit their history or erase cache order',()=>{
   const rows=prioritizeThreads([{id:'other',turns:[{id:'old',input:'large history'},{id:'recent',status:'failed',failureReason:'quota',input:'private body'}]},{id:'current',turns:[{id:'now',input:'selected content'}]}],'current');

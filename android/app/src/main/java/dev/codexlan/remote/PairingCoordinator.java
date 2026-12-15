@@ -33,7 +33,10 @@ final class PairingCoordinator {
             for(String key:new String[]{"name","secret","cidr","networkCidr","peers"})same &= prior!=null&&prior.optString(key).equals(info.easytier.optString(key));
             same &= prior!=null&&prior.optBoolean("dhcp")==info.easytier.optBoolean("dhcp");
             if(EasyTierVpnService.running&&!same)throw new Exception("请先断开当前 EasyTier，再导入新网络");
-            if(!EasyTierVpnService.running){settings.save(info.easytier);activity.startForegroundService(new Intent(activity,EasyTierVpnService.class));}
+            NetworkSettings.pauseVpn(context, "natpierce");
+            if (NatPierceVpnService.running) NatPierceVpnService.disconnect(context);
+            settings.save(info.easytier.put("computer", new java.net.URI(info.address).getAuthority()));
+            if (!EasyTierVpnService.running) activity.startForegroundService(new Intent(activity, EasyTierVpnService.class));
             pending.put("phase","waiting");new SecureSession(context,"pending-pairing").save(pending);
             failed=false;announce(context,"正在加入 EasyTier 网络…");
             worker.execute(()->{

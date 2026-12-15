@@ -50,24 +50,77 @@
   function normalizeMath(latex){return latex.replace(/\\([\u3400-\u9fff]+)/g,(_,text)=>'\\text{'+text+'}');}
   root.CodexMath={scan:scanMath,normalize:normalizeMath};
   if(typeof module==='object'&&module.exports)module.exports={scanMath};
+  if (root.marked?.Tokenizer) {
+    const emStrong = root.marked.Tokenizer.prototype.emStrong;
+    const cjk = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+    root.marked.use({tokenizer: {
+      emStrong(source, mask, previous) {
+        if (!source.startsWith('**') || source.startsWith('***')) return false;
+        // The mask skips escaped stars, code and link destinations. Treat the
+        // closing pair in **“引用”**喵 as a boundary without changing the text.
+        const start = mask.length - source.length;
+        const preceding = start > 0 ? mask.slice(0, start) : previous;
+        const before = cjk.test(preceding.slice(-1)) ? '' : previous;
+        const end = mask.indexOf('**', start + 2);
+        if (end > start + 2) {
+          const next = mask.slice(end + 2, end + 4);
+          const chineseEnding = /[。！？；：，、”’）】》」』〕…]/u.test(mask[end - 1]);
+          if (cjk.test(next) || (chineseEnding && /^[\p{L}\p{N}]/u.test(next))) {
+            const raw = source.slice(0, end + 2 - start);
+            const text = raw.slice(2, -2);
+            return {type: 'strong', raw, text, tokens: this.lexer.inlineTokens(text)};
+          }
+        }
+        return before === previous ? false : emStrong.call(this, source, mask, before);
+      }
+    }});
+  }
   if(!root.document||!root.marked)return;
   const document=root.document;
   const escape=value=>String(value).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
   root.marked.use({renderer:{html(token){const raw=typeof token==='string'?token:token.text||token.raw||'';return /^\s*<svg[\s>]/i.test(raw)&&/<\/svg>\s*$/i.test(raw)?'<pre><code class="language-svg">'+escape(raw)+'</code></pre>':escape(raw);}}});
   const tags=new Set('P BR HR H1 H2 H3 H4 H5 H6 STRONG B EM I DEL S BLOCKQUOTE UL OL LI PRE CODE A TABLE THEAD TBODY TFOOT TR TH TD SPAN DIV SUP SUB KBD INPUT'.split(' '));
   function safeUrl(value){try{const parsed=new URL(value);return /^(https?:|mailto:)$/.test(parsed.protocol)?parsed.href:null;}catch{return value?.startsWith('#')?value:null;}}
+  function bindLink(link,target,image=false){
+    const url=safeUrl(target);
+    link.setAttribute('rel','noreferrer noopener');
+    if(url){
+      link.setAttribute('href',url);
+      if(image&&url.startsWith('https:')&&root.CodexNative?.openRemoteImage){
+        link.addEventListener('click',event=>{event.preventDefault();root.CodexNative.openRemoteImage(url);});
+      }
+      return;
+    }
+    if(!target||!root.CodexNative?.openChatFile)return;
+    let path;
+    try{path=decodeURIComponent(target);}catch{return;}
+    if(/^[\\/]{2}|[\x00-\x1f]/.test(path))return;
+    if(/^[a-z][\w+.-]*:/i.test(path)&&! /^(?:[a-z]:[\\/]|file:\/\/\/)/i.test(path))return;
+    const revision=version;
+    link.setAttribute('href','#');
+    link.addEventListener('click',event=>{
+      event.preventDefault();
+      event.stopPropagation();
+      root.CodexNative.openChatFile(path,revision);
+    });
+  }
   function sanitize(html) {
     const template=document.createElement('template');template.innerHTML=html;
     function clean(node) {
       if(node.nodeType===3)return document.createTextNode(node.textContent);
       if(node.nodeType!==1)return document.createTextNode('');
       if(/^(SCRIPT|STYLE|IFRAME|OBJECT|EMBED|SVG|MATH|FORM|META|LINK|BASE)$/.test(node.tagName))return document.createTextNode('');
-      if(node.tagName==='IMG') {const link=document.createElement('a'),url=safeUrl(node.getAttribute('src'));link.textContent='查看图片：'+(node.getAttribute('alt')||'点击加载');if(url){link.setAttribute('href',url);if(url.startsWith('https:'))link.addEventListener('click',event=>{if(root.CodexNative?.openRemoteImage){event.preventDefault();root.CodexNative.openRemoteImage(url);}});}return link;}
+      if(node.tagName==='IMG') {
+        const link=document.createElement('a');
+        link.textContent='查看图片：'+(node.getAttribute('alt')||'点击加载');
+        bindLink(link,node.getAttribute('src'),true);
+        return link;
+      }
       const fragment=document.createDocumentFragment();
       if(!tags.has(node.tagName)){for(const child of node.childNodes)fragment.append(clean(child));return fragment;}
       if(node.tagName==='INPUT'&&node.getAttribute('type')!=='checkbox')return fragment;
       const element=document.createElement(node.tagName.toLowerCase());
-      if(node.tagName==='A'){const url=safeUrl(node.getAttribute('href'));if(url)element.setAttribute('href',url);element.setAttribute('rel','noreferrer noopener');}
+      if(node.tagName==='A')bindLink(element,node.getAttribute('href'));
       if(node.tagName==='CODE'){const language=/\blanguage-([a-zA-Z0-9_+-]{1,30})\b/.exec(node.className);if(language)element.className='language-'+language[1];}
       if(node.tagName==='OL'&&/^\d{1,8}$/.test(node.getAttribute('start')||''))element.start=Number(node.getAttribute('start'));
       if(node.tagName==='TD'||node.tagName==='TH'){const align=/text-align:\s*(left|center|right)/.exec(node.getAttribute('style')||'');if(align)element.style.textAlign=align[1];}
@@ -83,15 +136,32 @@
   function button(label,value){const node=document.createElement('button');node.type='button';node.textContent=label;node.addEventListener('click',()=>{copy(typeof value==='function'?value():value);node.textContent='已复制';setTimeout(()=>node.textContent=label,1000);});return node;}
   function extractPlain(node,inVisual=false){
     if(node.nodeType===3)return node.nodeValue||'';
-    if(node.nodeType!==1)return '';
+    if(node.nodeType!==1||node.tagName==='BUTTON')return '';
+    if(node.tagName==='BR')return '\n';
     const list=node.classList;
     if(list&&(list.contains('message-copy')||list.contains('code-bar')))return '';
     if(inVisual&&node.tagName==='PRE'&&node.hidden)return '';
     if(node.hasAttribute('data-latex'))return node.getAttribute('data-latex')||'';
     const nextVisual=inVisual||!!(list&&list.contains('visual-block'));
-    let out='';for(let child=node.firstChild;child;child=child.nextSibling)out+=extractPlain(child,nextVisual);return out;
+    let out='';
+    for(let child=node.firstChild;child;child=child.nextSibling){
+      let value=extractPlain(child,nextVisual);
+      if(child.nodeType===3 && out.endsWith('\n') && value.startsWith('\n'))value=value.slice(1);
+      if((child.tagName==='TD'||child.tagName==='TH')&&out)out+='\t';
+      out+=value;
+    }
+    return out;
   }
   let version=0,lastHeight=-1,lastVersion=-1;
+  function copyBody() {
+    root.CodexStream?.finish?.();
+    copy(extractPlain(document.getElementById('content')).replace(/\n+$/, ''));
+  }
+  document.getElementById('content').addEventListener('click', event => {
+    if (document.documentElement.dataset.preview === 'true' || event.defaultPrevented) return;
+    if (event.target.closest('a,button,input,summary,.code-bar,.visual-block') || root.getSelection?.()?.isCollapsed === false) return;
+    root.CodexNative?.messageTapped?.(version);
+  });
   function notifyHeight(){const el=document.getElementById('content');if(!el)return;const height=Math.max(1,Math.ceil(el.getBoundingClientRect().height));if(height===lastHeight&&version===lastVersion)return;lastHeight=height;lastVersion=version;root.CodexNative?.heightChanged(height,version);}
   function update(source,dark,revision,preview,streaming) {
     version=revision||0;document.documentElement.dataset.theme=dark?'dark':'light';
@@ -136,13 +206,15 @@
         const wrap=document.createElement('section');wrap.className='code-block';const bar=document.createElement('div');bar.className='code-bar';const label=document.createElement('span');label.textContent=language||'代码';bar.append(label,button('复制',raw));pre.replaceWith(wrap);wrap.append(bar,pre);
       }
       content.replaceChildren(fragment);
-      const tools=document.createElement('div');tools.className='message-copy';
-      tools.append(button('复制正文',()=>{root.CodexStream?.finish?.();return extractPlain(content);}),button('复制 Markdown',String(source)));
-      content.append(tools);
+      if (preview) {
+        const tools=document.createElement('div');tools.className='message-copy';
+        tools.append(button('复制正文',()=>{root.CodexStream?.finish?.();return extractPlain(content);}),button('复制 Markdown',String(source)));
+        content.append(tools);
+      }
       root.CodexStream?.update(content,String(source),!!streaming,notifyHeight);
     }catch {content.textContent=String(source);}
     notifyHeight();requestAnimationFrame(notifyHeight);document.fonts?.ready.then(notifyHeight);
   }
-  root.CodexRich={update,sanitize,safeUrl,extractPlain};
+  root.CodexRich={update,sanitize,safeUrl,extractPlain,copyBody};
   new ResizeObserver(notifyHeight).observe(document.body);
 })(globalThis);

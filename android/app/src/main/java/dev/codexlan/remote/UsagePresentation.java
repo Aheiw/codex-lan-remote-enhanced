@@ -1,11 +1,22 @@
 package dev.codexlan.remote;
 
 import java.text.NumberFormat;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 final class UsagePresentation {
+    static final String VIEW_TOKENS = "tokens";
+    static final String VIEW_BALANCE = "balance";
+    static final String SCOPE_ALL_TODAY = "all_today";
+    static final String SCOPE_CHAT_TODAY = "chat_today";
+    static final String SCOPE_CHAT_TOTAL = "chat_total";
+    static final String GROUP_PROVIDER = "provider";
+    static final String GROUP_MODEL = "model";
     static float remaining(JSONObject window) {
         Object value = window == null ? null : window.opt("remainingPercent");
         if (!(value instanceof Number)) return -1;
@@ -57,11 +68,123 @@ final class UsagePresentation {
         return String.format(Locale.US, "%.1f%%", Math.max(0.0, Math.min(100.0, value)));
     }
 
+    static JSONObject statsForScope(JSONObject usageResponse, String scope) {
+        if (usageResponse == null) return null;
+        JSONObject root = usageResponse.optJSONObject("tokenStats");
+        if (root == null) return null;
+        if (SCOPE_CHAT_TODAY.equals(scope)) {
+            JSONObject current = root.optJSONObject("currentThread");
+            return current == null ? null : current.optJSONObject("today");
+        }
+        if (SCOPE_CHAT_TOTAL.equals(scope)) {
+            JSONObject current = root.optJSONObject("currentThread");
+            return current == null ? null : current.optJSONObject("total");
+        }
+        return root;
+    }
+
+    static String badgeText(JSONObject usageResponse, String scope) {
+        String prefix = SCOPE_CHAT_TODAY.equals(scope) ? "今聊 "
+            : SCOPE_CHAT_TOTAL.equals(scope) ? "本聊 "
+            : "今日 ";
+        JSONObject stats = statsForScope(usageResponse, scope);
+        if (stats == null) return prefix + "--";
+        return prefix + compactCount(stats.optLong("totalTokens"));
+    }
+
     static String todayBadgeText(JSONObject usageResponse) {
-        if (usageResponse == null) return "今日 --";
-        JSONObject stats = usageResponse.optJSONObject("tokenStats");
-        if (stats == null) return "今日 --";
-        return "今日 " + compactCount(stats.optLong("totalTokens"));
+        return badgeText(usageResponse, SCOPE_ALL_TODAY);
+    }
+
+    static String currentProvider(JSONObject usageResponse) {
+        return usageResponse == null ? "" : usageResponse.optString("currentProvider").trim();
+    }
+
+    static boolean isCodexProvider(String provider) {
+        String normalized = provider == null ? "" : provider.trim().toLowerCase(Locale.ROOT);
+        return normalized.equals("openai") || normalized.equals("codex") || normalized.equals("chatgpt");
+    }
+
+    static String balanceAmount(JSONObject balance) {
+        if (balance == null || !(balance.opt("amount") instanceof Number)) return "";
+        double value = balance.optDouble("amount");
+        if (!Double.isFinite(value)) return "";
+        String currency = balance.optString("currency");
+        String symbol = "CNY".equals(currency) ? "¥" : "USD".equals(currency) ? "$" : currency + " ";
+        int decimals = value != 0 && Math.abs(value) < 0.01 ? 6 : 2;
+        return symbol + String.format(Locale.US, "%,." + decimals + "f", value);
+    }
+
+    static String balanceBadgeText(JSONObject usageResponse) {
+        String provider = currentProvider(usageResponse);
+        JSONObject balance = usageResponse == null ? null : usageResponse.optJSONObject("balance");
+        String amount = balanceAmount(balance);
+        if (!amount.isEmpty()) return "余额 " + amount;
+        if (balance != null && "unlimited".equals(balance.optString("kind"))) return "Key 不限额";
+        if (isCodexProvider(provider) || usageResponse != null && !usageResponse.has("currentProvider")) {
+            JSONObject primary = usageResponse == null ? null : usageResponse.optJSONObject("primary");
+            JSONObject secondary = usageResponse == null ? null : usageResponse.optJSONObject("secondary");
+            float remaining = remaining(primary);
+            if (remaining < 0) remaining = remaining(secondary);
+            if (remaining >= 0) return "额度 " + Math.round(remaining) + "%";
+        }
+        if (provider.isEmpty()) return "余额 --";
+        String shortName = provider.length() <= 8 ? provider : provider.substring(0, 7) + "…";
+        return shortName + " --";
+    }
+
+    static List<JSONObject> aggregateModels(JSONArray providers) {
+        Map<String, long[]> buckets = new LinkedHashMap<>();
+        if (providers != null) {
+            for (int i = 0; i < providers.length(); i++) {
+                JSONObject provider = providers.optJSONObject(i);
+                if (provider == null) continue;
+                JSONArray models = provider.optJSONArray("models");
+                if (models == null || models.length() == 0) {
+                    String name = provider.optString("provider", "unknown");
+                    accumulateModel(buckets, name, provider);
+                    continue;
+                }
+                for (int j = 0; j < models.length(); j++) {
+                    JSONObject model = models.optJSONObject(j);
+                    if (model == null) continue;
+                    String name = model.optString("model", "unknown");
+                    accumulateModel(buckets, name, model);
+                }
+            }
+        }
+        List<JSONObject> list = new ArrayList<>(buckets.size());
+        for (Map.Entry<String, long[]> entry : buckets.entrySet()) {
+            long[] sums = entry.getValue();
+            long input = sums[1];
+            long cached = Math.min(sums[2], input);
+            double hit = input > 0 ? Math.round(Math.min(100.0, (cached * 100.0) / input) * 10.0) / 10.0 : 0.0;
+            try {
+                list.add(new JSONObject()
+                    .put("model", entry.getKey())
+                    .put("totalTokens", sums[0])
+                    .put("inputTokens", input)
+                    .put("cachedInputTokens", cached)
+                    .put("outputTokens", sums[3])
+                    .put("calls", sums[4])
+                    .put("cacheHitPercent", hit));
+            } catch (Exception ignored) {}
+        }
+        list.sort((a, b) -> Long.compare(b.optLong("totalTokens"), a.optLong("totalTokens")));
+        return list;
+    }
+
+    private static void accumulateModel(Map<String, long[]> buckets, String name, JSONObject source) {
+        long[] sums = buckets.get(name);
+        if (sums == null) {
+            sums = new long[5];
+            buckets.put(name, sums);
+        }
+        sums[0] += Math.max(0L, source.optLong("totalTokens"));
+        sums[1] += Math.max(0L, source.optLong("inputTokens"));
+        sums[2] += Math.max(0L, source.optLong("cachedInputTokens"));
+        sums[3] += Math.max(0L, source.optLong("outputTokens"));
+        sums[4] += Math.max(0L, source.optLong("calls"));
     }
 
     static String turnSummaryText(JSONObject usage) {
@@ -132,8 +255,10 @@ final class UsagePresentation {
     }
 
     static String connection(JSONObject state, JSONObject thread, SessionService.ConnectionPhase phase) {
+        if (phase == SessionService.ConnectionPhase.ERROR) return "error";
+        if (phase == SessionService.ConnectionPhase.CONNECTING) return "waiting";
         if (state == null) return "connecting";
-        if (!state.optBoolean("online")) return phase == SessionService.ConnectionPhase.ERROR ? "error" : "offline";
+        if (!state.optBoolean("online")) return "offline";
         if (thread == null || !thread.optBoolean("ready")) return "waiting";
         if ((thread.optJSONArray("approvals") != null && thread.optJSONArray("approvals").length() > 0)
             || (thread.optJSONArray("questions") != null && thread.optJSONArray("questions").length() > 0)) {

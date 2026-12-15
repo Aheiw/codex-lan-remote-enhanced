@@ -5,7 +5,7 @@ import { projectTurnItems } from './turn-timeline.mjs';
 import { accountUsage } from './account-usage.mjs';
 import { desktopSidebar, groupThreads, PINNED_SECTION_ID } from './sidebar.mjs';
 import { resolveDesktopBinary } from './desktop-binary.mjs';
-import { taskFailure } from './task-failure.mjs';
+import { taskFailure, taskFailureDetail } from './task-failure.mjs';
 export class HistoryReader {
   constructor(binary, {sidebarReader = desktopSidebar} = {}) { this.binary = binary; this.sidebarReader=sidebarReader;this.pending = new Map(); this.sequence = 0; }
   async connect() {
@@ -98,11 +98,16 @@ export class HistoryReader {
     })();
     try { return await this.usageLoading; } finally { this.usageLoading = null; }
   }
-  async turns(threadId, {limit=50} = {}) {
+  async rawTurns(threadId, limit) {
     await this.connect();
     const value = await this.request('thread/turns/list', { threadId, limit, sortDirection: 'desc', itemsView: 'full' });
-    return (value.data || []).reverse().map(turn => ({
+    return value.data || [];
+  }
+  async turns(threadId, {limit=50} = {}) {
+    const data = await this.rawTurns(threadId,limit);
+    return data.reverse().map(turn => ({
       id: turn.id, status: turn.status, startedAtMs: turn.startedAt ? turn.startedAt * 1000 : undefined,failureReason:taskFailure(turn),
+      failureDetail: taskFailureDetail(turn),
       ...projectTurnItems(turn),
     }));
   }

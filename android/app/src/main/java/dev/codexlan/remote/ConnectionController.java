@@ -7,13 +7,13 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.text.InputType;
 import android.text.SpannableString;
 import android.text.Spanned;
@@ -21,6 +21,9 @@ import android.text.style.DynamicDrawableSpan;
 import android.text.style.ImageSpan;
 import android.view.Gravity;
 import android.view.View;
+import android.view.Window;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -69,9 +72,9 @@ final class ConnectionController {
     private Button pairingContinue, pairingRescan;
     private Runnable pairingRefreshControls;
     private Consumer<String> pairingInput;
-    private Consumer<Boolean> switchVpnPermission;
     private PopupWindow activePopup;
     private Dialog activeDialog;
+    private Consumer<String> easyTierScan;
     private Handler easyTierHandler;
     private Runnable easyTierRefresh;
 
@@ -100,7 +103,6 @@ final class ConnectionController {
             activePopup.dismiss();
             activePopup = null;
         }
-        switchVpnPermission = null;
     }
 
     void close() {
@@ -176,7 +178,14 @@ final class ConnectionController {
         easytier.setOnClickListener(v -> easyTierDialog());
         form.addView(network, networkSpace);
 
-        addLanConnection(form, page);
+        LinearLayout lanCard = ui.vertical();
+        lanCard.setPadding(ui.dp(16), ui.dp(14), ui.dp(16), ui.dp(16));
+        lanCard.setBackground(ui.cardSurface(28, 28, 28, 22));
+        LinearLayout.LayoutParams lanSpace = new LinearLayout.LayoutParams(-1, -2);
+        lanSpace.topMargin = ui.dp(14);
+        form.addView(lanCard, lanSpace);
+        lanCard.addView(ui.text("局域网直连", 18, ui.foreground));
+        addLanConnection(lanCard, page);
 
         LinearLayout natCard = ui.vertical();
         natCard.setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(16));
@@ -403,7 +412,7 @@ final class ConnectionController {
 
         if (host.api() != null) {
             pair.setEnabled(false);
-            footer.setText("正在预览连接引导，当前配对保持不变。");
+            footer.setText("已配对电脑，可在上方扫描并切换局域网连接。");
             Button back = ui.secondaryButton("返回当前对话");
             back.setBackground(ui.rounded(ui.surface(42, 42, 42), 16));
             form.addView(back);
@@ -411,149 +420,284 @@ final class ConnectionController {
         }
     }
 
-    private void addLanConnection(LinearLayout form, LinearLayout page) {
-        LinearLayout card = ui.vertical();
-        card.setPadding(ui.dp(16), ui.dp(14), ui.dp(16), ui.dp(16));
-        card.setBackground(ui.cardSurface(28, 28, 28, 22));
-        LinearLayout.LayoutParams space = new LinearLayout.LayoutParams(-1, -2);
-        space.topMargin = ui.dp(14);
-        form.addView(card, space);
+    private void showLanComputers() {
+        dismissPopups();
+        Dialog dialog = new Dialog(activity);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout card = new LinearLayout(activity) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                // Leave a full line for the address even with a landscape keyboard.
+                boolean tight = MeasureSpec.getMode(heightSpec) != MeasureSpec.UNSPECIFIED
+                    && MeasureSpec.getSize(heightSpec) < ui.dp(150);
+                setPadding(0, tight ? 0 : ui.dp(10), 0, tight ? 0 : ui.dp(12));
+                super.onMeasure(widthSpec, heightSpec);
+            }
+        };
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(ui.rounded(ui.background, 24));
+        card.setClipToOutline(true);
+        card.setFocusableInTouchMode(true);
 
-        card.addView(ui.text("局域网免扫码连接", 18, ui.foreground));
-        card.addView(ui.text("手机与电脑连接同一路由器，电脑开启“局域网免扫码连接”后，点击发现的电脑即可连接。首次连接会记住电脑证书。", 13, ui.muted));
+        LinearLayout header = new LinearLayout(activity);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(ui.dp(20), 0, ui.dp(8), 0);
+        TextView title = ui.text("局域网直连", 18, ui.foreground);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        title.setTextIsSelectable(false);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        Button close = ui.icon("close", "关闭", false);
+        close.setStateListAnimator(null);
+        close.setOnClickListener(view -> dialog.dismiss());
+        header.addView(close, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
+        card.addView(header);
 
-        Button discover = ui.button("查找局域网电脑");
+        ScrollView scroll = new ScrollView(activity);
+        LinearLayout form = ui.vertical();
+        form.setPadding(ui.dp(20), 0, ui.dp(20), ui.dp(8));
+        Button discover = addLanConnection(form, host.currentRoot());
+        scroll.addView(form);
+        card.addView(scroll, new LinearLayout.LayoutParams(-1, -2, 1));
+        dialog.setContentView(card);
+        dialog.setCanceledOnTouchOutside(true);
+        activeDialog = dialog;
+        dialog.setOnDismissListener(d -> { if (activeDialog == dialog) activeDialog = null; });
+        Window window = dialog.getWindow();
+        if (window != null) {
+            int screenWidth = activity.getResources().getDisplayMetrics().widthPixels;
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.setDimAmount(.45f);
+            window.setLayout(Math.min(ui.dp(440), screenWidth - ui.dp(32)), WindowManager.LayoutParams.WRAP_CONTENT);
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
+        }
+        card.requestFocus();
+        dialog.show();
+        discover.performClick();
+    }
+
+    private Button addLanConnection(LinearLayout card, LinearLayout page) {
+        return addDirectConnection(card, page, null);
+    }
+
+    private Button addDirectConnection(LinearLayout card, LinearLayout page, EditText virtualAddress) {
+        boolean easyTier = virtualAddress != null;
+        TextView hint = ui.text("两台设备需在同一局域网，电脑端开启免扫码连接。", 13, ui.muted);
+        hint.setPadding(0, 0, 0, ui.dp(6));
+        hint.setTextIsSelectable(false);
+        card.addView(hint);
+        Button discover = ui.button("扫描局域网电脑");
+        discover.setStateListAnimator(null);
         card.addView(discover);
-        LinearLayout results = ui.vertical();
-        card.addView(results);
-
-        EditText address = ui.field("或输入电脑 IP:端口");
-        address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        card.addView(address);
-
-        Button direct = ui.secondaryButton("直接连接（免扫码）");
-        card.addView(direct);
         TextView feedback = ui.text("", 13, ui.muted);
+        feedback.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         feedback.setVisibility(View.GONE);
         card.addView(feedback);
-
-        final boolean[] connecting = {false};
-        Consumer<RemoteApi> connect = candidate -> {
-            if (connecting[0]) return;
-            if (host.api() != null || PairingCoordinator.busy()) {
-                setFeedback(feedback, "请先断开当前连接或等待配对结束");
-                direct.setEnabled(true);
-                return;
-            }
-            connecting[0] = true;
-            discover.setEnabled(false);
-            direct.setEnabled(false);
-            setFeedback(feedback, "正在连接电脑…");
-            worker.execute(() -> {
-                try {
-                    JSONObject info = candidate.call("GET", "/v1/info", null, null);
-                    if (!info.optBoolean("lanNoPair")) {
-                        throw new Exception("请在电脑端开启“局域网免扫码连接”，并确认处于同一子网");
-                    }
-                    if (Thread.currentThread().isInterrupted()) return;
-                    JSONObject result = candidate.call(
-                        "POST",
-                        "/v1/lan-connect",
-                        new JSONObject().put("name", Build.MODEL),
-                        null
-                    );
-                    candidate.token = result.getString("token");
-                    String mode = NatPierceVpnService.ownsAddress(candidate.address) ? "natpierce" : "lan";
-                    storage.save(new JSONObject()
-                        .put("address", candidate.address)
-                        .put("fingerprint", candidate.fingerprint)
-                        .put("token", candidate.token)
-                        .put("addresses", new JSONObject().put(mode, candidate.address)));
-                    NatPierceVpnService.computerConnected(candidate.address);
-                    activity.runOnUiThread(() -> {
-                        if (activity.isDestroyed()) return;
-                        NetworkSettings.preferences(activity).edit().putString("networkMode", mode).apply();
-                        PairingCoordinator.discard(activity);
-                        pairingInput = null;
-                        if ("lan".equals(mode) && EasyTierVpnService.running) {
-                            EasyTierVpnService.disconnect(activity);
-                        }
-                        host.onPaired(candidate);
-                    });
-                } catch (Exception error) {
-                    activity.runOnUiThread(() -> {
-                        connecting[0] = false;
-                        if (activity.isDestroyed() || host.currentRoot() != page) return;
-                        discover.setEnabled(true);
-                        direct.setEnabled(true);
-                        setFeedback(feedback, "连接失败：" + ui.error(error));
-                    });
-                }
-            });
-        };
-
-        discover.setOnClickListener(v -> {
-            discover.setEnabled(false);
-            setFeedback(feedback, "正在查找同一局域网的电脑…");
-            results.removeAllViews();
-            worker.execute(() -> {
-                try {
-                    List<JSONObject> computers = LanDiscovery.find();
-                    activity.runOnUiThread(() -> {
-                        if (activity.isDestroyed() || host.currentRoot() != page) return;
-                        discover.setEnabled(true);
-                        setFeedback(feedback, computers.isEmpty()
-                            ? "未发现电脑。确认电脑端已开启免扫码连接；也可输入电脑 IP 直接连接。"
-                            : "点击电脑即可连接，无需配对码。");
-                        for (JSONObject computer : computers) {
-                            Button item = ui.button(computer.optString("deviceName", "Codex 电脑") + "\n" + computer.optString("address"));
-                            results.addView(item);
-                            item.setOnClickListener(w -> {
-                                try {
-                                    connect.accept(new RemoteApi(computer.getString("address"), computer.getString("fingerprint"), null));
-                                } catch (Exception error) {
-                                    setFeedback(feedback, ui.error(error));
-                                }
-                            });
-                        }
-                    });
-                } catch (Exception error) {
-                    activity.runOnUiThread(() -> {
-                        if (activity.isDestroyed() || host.currentRoot() != page) return;
-                        discover.setEnabled(true);
-                        setFeedback(feedback, ui.error(error));
-                    });
-                }
-            });
-        });
-
-        direct.setOnClickListener(v -> {
-            if (host.api() != null || PairingCoordinator.busy() || connecting[0]) return;
-            String selectedAddress = address.getText().toString();
-            direct.setEnabled(false);
-            setFeedback(feedback, "正在读取所选电脑的身份…");
-            worker.execute(() -> {
-                try {
-                    RemoteApi candidate = LanDiscovery.candidate(selectedAddress);
-                    activity.runOnUiThread(() -> {
-                        if (!activity.isDestroyed() && host.currentRoot() == page) {
-                            connect.accept(candidate);
-                        }
-                    });
-                } catch (Exception error) {
-                    activity.runOnUiThread(() -> {
-                        if (activity.isDestroyed() || host.currentRoot() != page) return;
-                        direct.setEnabled(true);
-                        setFeedback(feedback, ui.error(error));
-                    });
-                }
-            });
-        });
-
-        if (host.api() != null) {
-            discover.setEnabled(false);
-            direct.setEnabled(false);
+        LinearLayout results = ui.vertical();
+        card.addView(results);
+        EditText address = easyTier ? virtualAddress : ui.field("手动输入电脑 IP:端口");
+        if (!easyTier && host.api() != null) {
+            try {
+                List<String> remembered = ConnectionHistory.addresses(storage.load());
+                JSONObject state = host.currentState();
+                JSONObject hints = state == null ? null : state.optJSONObject("connectionAddresses");
+                String saved = remembered.isEmpty() ? (hints == null ? "" : hints.optString("lan")) : remembered.get(0);
+                if (!saved.isEmpty()) address.setText(saved.replace("https://", ""));
+            } catch (Exception ignored) { /* Discovery and manual entry still work. */ }
         }
+        address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        address.setImeOptions(EditorInfo.IME_ACTION_GO | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        address.setBackground(ui.cardSurface(38, 38, 38, 14));
+        card.addView(address);
+        Button direct = ui.secondaryButton("直接连接");
+        direct.setStateListAnimator(null);
+        card.addView(direct);
+        if (easyTier) {
+            hint.setVisibility(View.GONE);
+            discover.setVisibility(View.GONE);
+            direct.setText("一键连接并返回聊天");
+            direct.setBackground(ui.rounded(ui.accent, 14));
+            direct.setTextColor(ui.background);
+        }
+
+        class LanPicker {
+            boolean busy;
+            boolean visible() {
+                return !activity.isDestroyed() && host.currentRoot() == page && card.isAttachedToWindow();
+            }
+            void status(boolean working, String text) {
+                busy = working;
+                discover.setEnabled(!working);
+                direct.setEnabled(!working);
+                for (int i = 0; i < results.getChildCount(); i++) results.getChildAt(i).setEnabled(!working);
+                setFeedback(feedback, text);
+            }
+            void scan() {
+                if (busy) return;
+                results.removeAllViews();
+                status(true, "正在扫描同一局域网的电脑…");
+                worker.execute(() -> {
+                    try {
+                        List<JSONObject> computers = LanDiscovery.find(activity, null);
+                        activity.runOnUiThread(() -> {
+                            if (!visible()) return;
+                            discover.setText("重新扫描");
+                            status(false, computers.isEmpty() ? "未发现电脑，可手动输入地址。" : "点选电脑即可连接");
+                            for (JSONObject computer : computers) {
+                                String target = computer.optString("address");
+                                String fingerprint = computer.optString("fingerprint");
+                                boolean known = host.api() != null && host.api().fingerprint.equals(fingerprint);
+                                String name = computer.optString("deviceName", "Codex 电脑").replaceAll("[\\p{Cntrl}]", " ");
+                                Button item = ui.secondaryButton(name + (known ? " · 已配对" : "") + "\n" + target.substring(8));
+                                item.setSingleLine(false);
+                                item.setMaxLines(3);
+                                item.getLayoutParams().height = LinearLayout.LayoutParams.WRAP_CONTENT;
+                                item.setMinHeight(ui.dp(56));
+                                item.setOnClickListener(v -> choose(target, fingerprint));
+                                results.addView(item);
+                            }
+                        });
+                    } catch (Exception error) {
+                        activity.runOnUiThread(() -> { if (visible()) status(false, ui.error(error)); });
+                    }
+                });
+            }
+            volatile boolean detached;
+            RemoteApi waitForComputer(String target, RemoteApi original) throws Exception {
+                // DHCP can complete several seconds before the peer accepts HTTPS.
+                // Only retry read-only requests, never repeat an authorization POST.
+                RemoteApi candidate = original == null ? null
+                    : new RemoteApi(MobileState.connectionAddress(target), original.fingerprint, original.token);
+                for (int attempt = 0; ; attempt++) {
+                    if (detached || !EasyTierVpnService.ownsAddress(target)) throw new Exception("EasyTier 连接已取消");
+                    try {
+                        if (candidate == null) candidate = LanDiscovery.candidate(target, 3000);
+                        candidate.probe("/v1/info", 3500);
+                        return candidate;
+                    } catch (Exception error) {
+                        if (attempt >= ReconnectPolicy.LIMIT || !ReconnectPolicy.transportFailed(error)) throw error;
+                        int retry = attempt + 1;
+                        activity.runOnUiThread(() -> {
+                            if (visible()) status(true, "正在等待电脑响应… " + retry + "/" + ReconnectPolicy.LIMIT);
+                        });
+                        Thread.sleep(ReconnectPolicy.lanDelay(retry));
+                    }
+                }
+            }
+            void choose(String target, String fingerprint) {
+                if (busy) return;
+                if (easyTier && !EasyTierVpnService.ownsAddress(target)) {
+                    status(false, "请填写同一 EasyTier 子网内的电脑地址，并等待组网就绪");
+                    return;
+                }
+                if (host.isSending() || PairingCoordinator.busy()) {
+                    status(false, "请等待当前发送或配对结束");
+                    return;
+                }
+                RemoteApi original = host.api();
+                int epoch = host.generation();
+                status(true, easyTier ? "正在等待电脑响应…" : "正在验证电脑身份…");
+                worker.execute(() -> {
+                    try {
+                        RemoteApi candidate = easyTier ? waitForComputer(target, original)
+                            : fingerprint == null ? LanDiscovery.candidate(target) : new RemoteApi(target, fingerprint, null);
+                        activity.runOnUiThread(() -> {
+                            if (!valid(original, epoch)) return;
+                            if (original == null || original.fingerprint.equals(candidate.fingerprint)) {
+                                if (original != null) candidate.token = original.token;
+                                connect(original, epoch, candidate);
+                                return;
+                            }
+                            new AlertDialog.Builder(activity).setTitle("切换到另一台电脑？")
+                                .setMessage(candidate.address + "\n这会替换当前手机配对并清空未发送的文字草稿。返回原电脑时需重新连接。")
+                                .setPositiveButton("切换电脑", (d, w) -> { if (valid(original, epoch)) connect(original, epoch, candidate); })
+                                .setNegativeButton("取消", (d, w) -> status(false, "请选择电脑"))
+                                .setOnCancelListener(d -> status(false, "请选择电脑")).show();
+                        });
+                    } catch (Exception error) {
+                        activity.runOnUiThread(() -> { if (visible()) status(false, ui.error(error)); });
+                    }
+                });
+            }
+            boolean valid(RemoteApi original, int epoch) {
+                if (!visible()) return false;
+                if (host.api() == original && host.generation() == epoch && !host.isSending() && !PairingCoordinator.busy()) return true;
+                status(false, "连接状态已变化，请重新选择");
+                return false;
+            }
+            void connect(RemoteApi original, int epoch, RemoteApi candidate) {
+                status(true, "正在连接电脑…");
+                boolean newPairing = candidate.token == null;
+                worker.execute(() -> {
+                    try {
+                        if (newPairing) {
+                            JSONObject info = candidate.call("GET", "/v1/info", null, null);
+                            if (!info.optBoolean("lanNoPair")) throw new Exception(easyTier ? "请在电脑插件开启局域网和组网免扫码连接" : "请在电脑端开启局域网免扫码连接");
+                            if (Thread.currentThread().isInterrupted() || detached) return;
+                            candidate.token = candidate.call("POST", "/v1/lan-connect", new JSONObject().put("name", Build.MODEL), null).getString("token");
+                        }
+                        JSONObject verified = easyTier ? candidate.probe("/v1/threads", 10000)
+                            : candidate.call("GET", "/v1/state?delta=1", null, null);
+                        if (!easyTier) verified.getLong("version");
+                        verified.getJSONArray("threads");
+                        activity.runOnUiThread(() -> {
+                            if (!valid(original, epoch)) {
+                                if (newPairing) releaseUnusedPairing(candidate);
+                                return;
+                            }
+                            boolean saved = false;
+                            try {
+                                if (easyTier && !EasyTierVpnService.ownsAddress(candidate.address)) throw new Exception("EasyTier 连接已变化，请重试");
+                                String mode = EasyTierVpnService.ownsAddress(candidate.address) ? "easytier"
+                                    : NatPierceVpnService.ownsAddress(candidate.address) ? "natpierce" : "lan";
+                                NetworkSettings.saveVerified(activity, original, candidate, mode);
+                                saved = true;
+                                if ("lan".equals(mode)) {
+                                    EasyTierVpnService.disconnect(activity);
+                                    NatPierceVpnService.disconnect(activity);
+                                } else if ("natpierce".equals(mode)) NatPierceVpnService.computerConnected(candidate.address);
+                                PairingCoordinator.discard(activity);
+                                pairingInput = null;
+                                if (activeDialog != null && activeDialog.isShowing()) activeDialog.dismiss();
+                                if (original == null || !original.fingerprint.equals(candidate.fingerprint)) host.onPaired(candidate);
+                                else {
+                                    original.cancel();
+                                    if (host.isGuideVisible()) host.onLeaveGuide();
+                                    host.onConnectionSwitched(candidate, easyTier ? MobileState.offline(host.currentState()) : verified.put("online", true), mode);
+                                }
+                                ui.toast("电脑验证成功，正在同步聊天");
+                            } catch (Exception error) {
+                                if (newPairing && !saved) releaseUnusedPairing(candidate);
+                                status(false, ui.error(error));
+                            }
+                        });
+                    } catch (Exception error) {
+                        if (newPairing && candidate.token != null) releaseUnusedPairing(candidate);
+                        activity.runOnUiThread(() -> { if (visible()) status(false, "连接失败：" + (easyTier && (error instanceof java.io.IOException || error instanceof RemoteApi.ApiException) ? ConnectionFailure.describe(error) : ui.error(error))); });
+                    }
+                });
+            }
+        }
+        LanPicker picker = new LanPicker();
+        if (easyTier) card.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            public void onViewAttachedToWindow(View view) { picker.detached = false; }
+            public void onViewDetachedFromWindow(View view) { picker.detached = true; }
+        });
+        discover.setOnClickListener(v -> picker.scan());
+        direct.setOnClickListener(v -> picker.choose(address.getText().toString(), null));
+        address.setOnEditorActionListener((view, action, event) -> {
+            if (action != EditorInfo.IME_ACTION_GO) return false;
+            if (direct.isEnabled()) direct.performClick();
+            return true;
+        });
+        return easyTier ? direct : discover;
+    }
+
+    private void releaseUnusedPairing(RemoteApi candidate) {
+        java.util.concurrent.CompletableFuture.runAsync(() -> {
+            try { candidate.call("DELETE", "/v1/session", null, null, 3000, 3000); }
+            catch (Exception ignored) {}
+            finally { candidate.cancel(); }
+        });
     }
 
     private static void setFeedback(TextView view, String message) {
@@ -622,171 +766,125 @@ final class ConnectionController {
         }
         if (host.isSending()) return;
         dismissPopups();
-
-        final RemoteApi original = host.api();
-        final int epoch = host.generation();
-        try {
-            JSONObject saved = storage.load();
-            JSONObject profiles = saved == null ? null : saved.optJSONObject("addresses");
-            if (profiles == null) profiles = new JSONObject();
-            final JSONObject addresses = profiles;
-            JSONObject currentState = host.currentState();
-            JSONObject advertised = currentState == null ? null : currentState.optJSONObject("connectionAddresses");
-            final JSONObject hints = advertised == null ? new JSONObject() : advertised;
-            String previous = NetworkSettings.preferences(activity).getString("networkMode", "lan");
-
-            LinearLayout card = ui.vertical();
-            card.setPadding(ui.dp(10), ui.dp(8), ui.dp(10), ui.dp(10));
-            card.setBackground(ui.cardSurface(40, 40, 40, 22));
-            TextView title = ui.text("连接方式", 12, ui.muted);
-            title.setPadding(ui.dp(10), ui.dp(4), ui.dp(10), ui.dp(6));
-            card.addView(title);
-
-            final PopupWindow[] menu = {null};
-            final boolean[] busy = {false};
-            final boolean[] startedEt = {false};
-            Runnable cleanup = () -> {
-                if (startedEt[0] && host.api() == original && "lan".equals(previous)) {
-                    EasyTierVpnService.disconnect(activity);
-                    startedEt[0] = false;
-                }
-            };
-            TextView feedback = ui.text("", 12, ui.muted);
-            feedback.setPadding(ui.dp(10), ui.dp(4), ui.dp(10), ui.dp(6));
-            feedback.setVisibility(View.GONE);
-
-            for (String mode : new String[]{"lan", "easytier"}) {
-                boolean direct = "lan".equals(mode);
-                TextView row = ui.text((direct ? "局域网直连" : "EasyTier 网络") + (previous.equals(mode) ? "    ✓" : ""), 15, ui.foreground);
-                row.setTextIsSelectable(false);
-                row.setPadding(ui.dp(12), ui.dp(12), ui.dp(12), ui.dp(12));
-                row.setBackground(ui.pressable(ui.rounded(previous.equals(mode) ? ui.surface(52, 52, 52) : Color.TRANSPARENT, 12), 12, false));
-                card.addView(row, new LinearLayout.LayoutParams(-1, ui.dp(48)));
-                row.setOnClickListener(v -> {
-                    if (busy[0]) return;
-                    String address = addresses.optString(mode, hints.optString(direct ? "lan" : "primary", previous.equals(mode) ? original.address : ""));
-                    if (address.isEmpty()) {
-                        ui.toast("请先在设置 → 连接方式中配置电脑地址");
-                        return;
-                    }
-                    final RemoteApi candidate;
-                    try {
-                        candidate = new RemoteApi(MobileState.connectionAddress(address), original.fingerprint, original.token);
-                    } catch (Exception e) {
-                        ui.toast("请在设置中检查电脑地址");
-                        return;
-                    }
-                    busy[0] = true;
-                    feedback.setVisibility(View.VISIBLE);
-                    feedback.setText("正在验证连接…");
-                    AnchoredMenu.resize(activity, anchor, card, menu[0]);
-
-                    Runnable verify = () -> {
-                        if (!direct && !EasyTierVpnService.running) {
-                            try {
-                                startedEt[0] = true;
-                                activity.startForegroundService(new Intent(activity, EasyTierVpnService.class));
-                            } catch (Exception e) {
-                                busy[0] = false;
-                                feedback.setText("无法启动组网，请在设置中检查 EasyTier");
-                                return;
-                            }
-                        }
-                        worker.execute(() -> {
-                            try {
-                                if (!direct) {
-                                    long until = SystemClock.uptimeMillis() + 20000;
-                                    while (!EasyTierVpnService.isReady() && SystemClock.uptimeMillis() < until) {
-                                        Thread.sleep(200);
-                                    }
-                                    if (!EasyTierVpnService.isReady()) {
-                                        throw new Exception("EasyTier 未就绪，请在设置中检查组网");
-                                    }
-                                }
-                                JSONObject verified = candidate.call("GET", "/v1/state", null, null);
-                                activity.runOnUiThread(() -> {
-                                    if (activity.isDestroyed() || host.api() != original || host.generation() != epoch || !menu[0].isShowing()) return;
-                                    try {
-                                        JSONObject connection = storage.load();
-                                        if (connection == null) throw new Exception("配对信息已清除");
-                                        addresses.put(previous, original.address).put(mode, candidate.address);
-                                        connection.put("address", candidate.address).put("addresses", addresses);
-                                        storage.save(ConnectionHistory.remember(connection, candidate.address, mode));
-                                        if (direct) {
-                                            EasyTierVpnService.disconnect(activity);
-                                            NatPierceVpnService.disconnect(activity);
-                                        }
-                                        original.cancel();
-                                        NetworkSettings.preferences(activity).edit().putString("networkMode", mode).apply();
-                                        verified.put("online", true);
-                                        host.onConnectionSwitched(candidate, verified, mode);
-                                        menu[0].dismiss();
-                                    } catch (Exception e) {
-                                        busy[0] = false;
-                                        feedback.setText("切换未确认，请重试");
-                                    }
-                                });
-                            } catch (Exception e) {
-                                activity.runOnUiThread(() -> {
-                                    cleanup.run();
-                                    if (menu[0].isShowing()) {
-                                        busy[0] = false;
-                                        feedback.setText("连接未确认，请在设置中检查网络和地址");
-                                    }
-                                });
-                            }
-                        });
-                    };
-
-                    if (!direct && !EasyTierVpnService.running) {
-                        try {
-                            if (new SecureSession(activity, "easytier").load() == null) {
-                                busy[0] = false;
-                                feedback.setText("请先在设置 → EasyTier 组网中保存配置");
-                                return;
-                            }
-                            Intent permission = VpnService.prepare(activity);
-                            if (permission != null) {
-                                switchVpnPermission = allowed -> {
-                                    if (allowed && menu[0].isShowing()) verify.run();
-                                    else {
-                                        busy[0] = false;
-                                        feedback.setText("未授予 VPN 权限");
-                                    }
-                                };
-                                activity.startActivityForResult(permission, 202);
-                                return;
-                            }
-                        } catch (Exception e) {
-                            busy[0] = false;
-                            feedback.setText("无法读取组网配置，请在设置中检查");
-                            return;
-                        }
-                    }
-                    verify.run();
-                });
-            }
-
-            TextView nat = ui.text("皎月连网络  ›", 15, ui.foreground);
-            nat.setTextIsSelectable(false);
-            nat.setBackground(ui.pressable(ui.rounded(Color.TRANSPARENT, 12), 12, false));
-            nat.setPadding(ui.dp(12), ui.dp(12), ui.dp(12), ui.dp(12));
-            card.addView(nat);
-            nat.setOnClickListener(v -> {
-                menu[0].dismiss();
-                host.onOpenNatPierce();
+        LinearLayout card = ui.vertical();
+        card.setPadding(ui.dp(10), ui.dp(8), ui.dp(10), ui.dp(10));
+        card.setBackground(ui.cardSurface(40, 40, 40, 22));
+        TextView title = ui.text("连接方式", 12, ui.muted);
+        title.setTextIsSelectable(false);
+        title.setPadding(ui.dp(12), ui.dp(6), ui.dp(10), ui.dp(6));
+        card.addView(title);
+        String current = NetworkSettings.preferences(activity).getString("networkMode", "lan");
+        addRoute(card, "局域网直连", "lan", current, this::showLanComputers);
+        addRoute(card, "皎月连网络", "natpierce", current, host::onOpenNatPierce);
+        addRoute(card, "EasyTier 网络", "easytier", current, this::easyTierDialog);
+        if (NetworkSettings.canRestore(activity, current) && SessionService.phase != SessionService.ConnectionPhase.CONNECTED) {
+            addNetworkRow(card, "停止重连", false, () -> {
+                NetworkSettings.pauseVpn(activity, current);
+                if ("natpierce".equals(current)) NatPierceVpnService.disconnect(activity);
+                else EasyTierVpnService.disconnect(activity);
+                ui.toast("已停止自动重连");
             });
-            card.addView(feedback);
-            menu[0] = AnchoredMenu.show(activity, anchor, card, ui.dp(240), false);
-            activePopup = menu[0];
-            menu[0].setOnDismissListener(() -> {
-                if (activePopup == menu[0]) activePopup = null;
-                switchVpnPermission = null;
-                cleanup.run();
-            });
-        } catch (Exception e) {
-            ui.toast("无法读取连接方式");
         }
+        PopupWindow popup = AnchoredMenu.show(activity, anchor, card, ui.dp(240), false);
+        activePopup = popup;
+        popup.setOnDismissListener(() -> { if (activePopup == popup) activePopup = null; });
+    }
+
+    private void addRoute(LinearLayout card, String name, String mode, String current, Runnable settings) {
+        LinearLayout line = new LinearLayout(activity);
+        card.addView(line);
+        TextView label = ui.text(name, 15, ui.foreground);
+        label.setTextIsSelectable(false);
+        label.setGravity(Gravity.CENTER_VERTICAL);
+        label.setPadding(ui.dp(12), 0, 0, 0);
+        boolean selected = mode.equals(current);
+        label.setSelected(selected);
+        label.setBackground(ui.pressable(ui.rounded(selected ? ui.surface(52, 52, 52) : Color.TRANSPARENT, 12), 12, false));
+        line.addView(label, new LinearLayout.LayoutParams(0, ui.dp(48), 1));
+        Button configure = ui.icon("chevron", name + "设置", false);
+        UiIcon arrow = new UiIcon("chevron", ui.muted);
+        arrow.setBounds(0, 0, ui.dp(16), ui.dp(16));
+        configure.setPadding(ui.dp(16), 0, ui.dp(16), 0);
+        configure.setCompoundDrawables(arrow, null, null, null);
+        line.addView(configure, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
+        configure.setOnClickListener(v -> {
+            dismissPopups();
+            settings.run();
+        });
+        label.setOnClickListener(v -> {
+            dismissPopups();
+            connectSavedRoute(mode);
+        });
+    }
+
+    private static final int VPN_NAT = 209;
+    private static final int VPN_ET = 210;
+
+    private void connectSavedRoute(String mode) {
+        if (host.isSending() || PairingCoordinator.busy()) {
+            ui.toast("请等待当前发送或配对结束");
+            return;
+        }
+        try {
+            RemoteApi original = host.api();
+            JSONObject session = storage.load();
+            if (original == null || !ConnectionProfile.matches(session, original.address, original.fingerprint, original.token)) {
+                ui.toast("连接已变化，请重新选择线路");
+                return;
+            }
+            JSONObject profiles = session.optJSONObject("addresses");
+            String current = NetworkSettings.preferences(activity).getString("networkMode", "lan");
+            String address = profiles == null ? "" : profiles.optString(mode);
+            if (mode.equals(current)) address = original.address;
+            boolean lan = "lan".equals(mode);
+            boolean nat = "natpierce".equals(mode);
+            if (lan && address.isEmpty()) {
+                List<String> history = ConnectionHistory.addresses(session);
+                if (!history.isEmpty()) address = history.get(0);
+            }
+            JSONObject vpn = lan ? null : new SecureSession(activity, mode).load();
+            if (address.isEmpty() || (!lan && vpn == null)) {
+                ui.toast("首次连接请点右侧箭头设置线路");
+                return;
+            }
+            if (!lan) {
+                if (nat && NatPierceProfile.restoreTarget(vpn, session).optString("target").isEmpty()) {
+                    ui.toast("请点右侧箭头选择皎月连电脑");
+                    return;
+                }
+                Intent permission = VpnService.prepare(activity);
+                if (permission != null) {
+                    activity.startActivityForResult(permission, nat ? VPN_NAT : VPN_ET);
+                    return;
+                }
+            }
+            RemoteApi candidate = new RemoteApi(MobileState.connectionAddress(address), original.fingerprint, original.token);
+            JSONObject offline = MobileState.offline(host.currentState());
+            NetworkSettings.saveVerified(activity, original, candidate, mode);
+            if (!nat) NatPierceVpnService.disconnect(activity);
+            if (lan || nat) EasyTierVpnService.disconnect(activity);
+            original.cancel();
+            host.onConnectionSwitched(candidate, offline, mode);
+        } catch (Exception error) {
+            ui.toast(ui.error(error));
+        }
+    }
+
+    private void addNetworkRow(LinearLayout card, String name, boolean current, Runnable open) {
+        TextView row = ui.text(name, 15, ui.foreground);
+        row.setTextIsSelectable(false);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(ui.dp(12), 0, ui.dp(12), 0);
+        row.setBackground(ui.pressable(ui.rounded(current ? ui.surface(52, 52, 52) : Color.TRANSPARENT, 12), 12, false));
+        UiIcon arrow = new UiIcon("chevron", ui.muted);
+        arrow.setBounds(0, 0, ui.dp(16), ui.dp(16));
+        row.setCompoundDrawablesRelative(null, null, arrow, null);
+        row.setSelected(current);
+        row.setOnClickListener(view -> {
+            dismissPopups();
+            open.run();
+        });
+        card.addView(row, new LinearLayout.LayoutParams(-1, ui.dp(48)));
     }
 
     void connectionSettingsDialog(View anchor) {
@@ -836,6 +934,9 @@ final class ConnectionController {
             address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
             form.addView(address);
 
+            Button discover = ui.secondaryButton("扫描局域网电脑");
+            form.addView(discover);
+            discover.setOnClickListener(v -> showLanComputers());
             List<String> remembered = ConnectionHistory.addresses(saved);
             if (!remembered.isEmpty()) {
                 TextView history = ui.text("历史局域网地址  ⌄", 13, ui.accent);
@@ -921,19 +1022,12 @@ final class ConnectionController {
                         activity.runOnUiThread(() -> {
                             if (activity.isDestroyed() || host.api() != original || host.generation() != epoch || !dialog.isShowing()) return;
                             try {
-                                JSONObject connection = storage.load();
-                                if (connection == null) throw new Exception("配对信息已清除");
-                                String previous = NetworkSettings.preferences(activity).getString("networkMode", "");
-                                if (!previous.isEmpty()) profiles.put(previous, original.address);
-                                profiles.put(mode, candidate.address);
-                                connection.put("address", candidate.address).put("addresses", profiles);
-                                storage.save(ConnectionHistory.remember(connection, candidate.address, mode));
+                                NetworkSettings.saveVerified(activity, original, candidate, mode);
                                 if ("lan".equals(mode)) {
                                     EasyTierVpnService.disconnect(activity);
                                     NatPierceVpnService.disconnect(activity);
                                 }
                                 original.cancel();
-                                NetworkSettings.preferences(activity).edit().putString("networkMode", mode).apply();
                                 verified.put("online", true);
                                 host.onConnectionSwitched(candidate, verified, mode);
                                 dialog.dismiss();
@@ -985,7 +1079,10 @@ final class ConnectionController {
             LinearLayout statusCard = easyTierCard(form, "连接状态");
             TextView networkStatus = ui.text(EasyTierVpnService.state, 16, ui.accent);
             statusCard.addView(networkStatus);
-            statusCard.addView(ui.text("通过虚拟网络连接电脑，首次启动需允许 Android VPN。", 13, ui.muted));
+            boolean configured = !saved.optString("name").isEmpty();
+            Button scan = ui.secondaryButton("扫码导入");
+            if (!configured) form.addView(scan);
+            Button edit = ui.secondaryButton("修改网络");
 
             LinearLayout identityCard = easyTierCard(form, "网络身份");
             identityCard.addView(ui.text("与电脑填写相同的网络名称和密钥。密钥加密保存在本机。", 12, ui.muted));
@@ -995,8 +1092,9 @@ final class ConnectionController {
             EditText peers = ui.field("节点地址，每行一个，例如 tcp://节点IP:11010");
             name.setText(saved.optString("name"));
             secret.setText(saved.optString("secret"));
-            cidr.setText(saved.optString(saved.optBoolean("dhcp") ? "networkCidr" : "cidr"));
-            peers.setText(saved.optString("peers"));
+            boolean automatic = saved.optBoolean("dhcp", !saved.has("cidr"));
+            cidr.setText(saved.optString(automatic ? "networkCidr" : "cidr", "192.168.101.1/24"));
+            peers.setText(EasyTierProfile.updatedPeers(saved.optString("peers")));
             secret.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
             peers.setSingleLine(false);
             peers.setMinLines(2);
@@ -1004,11 +1102,37 @@ final class ConnectionController {
             easyTierField(identityCard, "网络名称", name);
             easyTierField(identityCard, "网络密钥", secret);
 
-            LinearLayout addressCard = easyTierCard(form, "虚拟地址与节点");
+            identityCard.setVisibility(configured ? View.GONE : View.VISIBLE);
+            if (configured) {
+                statusCard.addView(ui.text(saved.optString("name"), 15, ui.foreground));
+                edit.setOnClickListener(v -> {
+                    identityCard.setVisibility(View.VISIBLE);
+                    edit.setVisibility(View.GONE);
+                });
+            }
+            Button connect = ui.button("一键连接并返回聊天");
+            Button disconnect = ui.secondaryButton("断开 EasyTier");
+            form.addView(connect);
+            form.addView(disconnect);
+            if (configured) {
+                form.addView(edit);
+                form.addView(scan);
+            }
+            Button more = ui.secondaryButton("高级设置  ▾");
+            form.addView(more);
+            LinearLayout advanced = ui.vertical();
+            form.addView(advanced);
+            advanced.setVisibility(View.GONE);
+            more.setOnClickListener(v -> {
+                boolean expand = advanced.getVisibility() != View.VISIBLE;
+                advanced.setVisibility(expand ? View.VISIBLE : View.GONE);
+                more.setText(expand ? "收起设置  ▴" : "高级设置  ▾");
+            });
+            LinearLayout addressCard = easyTierCard(advanced, "虚拟地址与节点");
             Switch dhcp = new Switch(activity);
             dhcp.setText("自动分配手机地址（DHCP）");
             dhcp.setTextColor(ui.foreground);
-            dhcp.setChecked(saved.optBoolean("dhcp"));
+            dhcp.setChecked(automatic);
             addressCard.addView(dhcp);
             TextView addressLabel = ui.text(dhcp.isChecked() ? "电脑虚拟 IPv4 / 前缀（用于校验子网）" : "手机虚拟 IPv4 / 前缀", 13, ui.muted);
             addressCard.addView(addressLabel);
@@ -1018,14 +1142,14 @@ final class ConnectionController {
             addressCard.addView(ui.text("扫码入网默认自动分配。仅路由电脑虚拟子网；关闭 DHCP 时需确保静态手机地址不重复。", 12, ui.muted));
             easyTierField(addressCard, "组网节点 · 每行一个", peers);
 
-            Button official = ui.secondaryButton("添加官方公共节点");
+            String node = EasyTierProfile.PUBLIC_PEER;
+            Button official = ui.secondaryButton("添加公共节点");
             addressCard.addView(official);
             official.setOnClickListener(v -> {
-                String node = "tcp://public.easytier.cn:11010";
                 String current = peers.getText().toString().trim();
                 for (String entry : current.split("\\r?\\n")) {
                     if (node.equals(entry.trim())) {
-                        ui.toast("已包含官方公共节点");
+                        ui.toast("已包含公共节点");
                         return;
                     }
                 }
@@ -1034,15 +1158,51 @@ final class ConnectionController {
             });
             addressCard.addView(ui.text("公共节点用于发现和中转，可保留自己的节点。公共节点负载和可用性可能变化。", 12, ui.muted));
 
-            Button connect = ui.button("保存并连接");
+            EditText computer = ui.field("电脑 EasyTier 虚拟 IP:端口");
+            Button direct = addDirectConnection(statusCard, host.currentRoot(), computer);
+            statusCard.removeView(computer);
+            easyTierField(addressCard, "电脑地址（默认取上方电脑 IP，端口 9443）", computer);
+            String targetAddress = saved.optString("computer");
+            if (EasyTierVpnService.running && targetAddress.isEmpty() && automatic) {
+                targetAddress = cidr.getText().toString().split("/", 2)[0];
+            }
+            computer.setText(targetAddress);
+            if (automatic && computer.getText().toString().isEmpty()) computer.setHint("自动使用电脑虚拟 IP");
+            boolean[] pending = {false};
             Button saveOnly = ui.secondaryButton("仅保存配置");
-            Button disconnect = ui.secondaryButton("断开 EasyTier");
-            form.addView(connect);
-            form.addView(saveOnly);
-            form.addView(disconnect);
-
-            LinearLayout helpCard = easyTierCard(form, "使用帮助");
-            helpCard.addView(ui.text("1. 手机与电脑使用相同的网络名称、密钥和可达节点。\n2. 启用 DHCP 自动分配手机地址，再保存并连接。\n3. 返回主页选择 EasyTier，通过电脑虚拟 IP 连接。", 13, ui.muted));
+            advanced.addView(saveOnly);
+            scan.setOnClickListener(v -> activity.startActivityForResult(new Intent(activity, PairingScanActivity.class), 208));
+            easyTierScan = text -> {
+                try {
+                    PairingInfo info = PairingInfo.parse(text, System.currentTimeMillis());
+                    JSONObject et = info.easytier;
+                    if (et == null) throw new Exception("请扫描电脑插件的内置 EasyTier 配对码");
+                    if (host.api() == null) {
+                        new AlertDialog.Builder(activity).setTitle("加入并配对电脑？")
+                            .setMessage(et.getString("name") + "\n" + info.address + "\n" + info.fingerprint)
+                            .setNegativeButton("取消", null)
+                            .setPositiveButton("加入并配对", (d, w) -> {
+                                dialog.dismiss();
+                                joinPairingNetwork(info, ui::toast);
+                            }).show();
+                        return;
+                    }
+                    if (!info.fingerprint.equals(host.api().fingerprint)) throw new Exception("电脑证书与当前配对不一致，请从添加电脑入口配对");
+                    name.setText(et.getString("name"));
+                    secret.setText(et.getString("secret"));
+                    dhcp.setChecked(et.optBoolean("dhcp"));
+                    cidr.setText(et.getString(dhcp.isChecked() ? "networkCidr" : "cidr"));
+                    peers.setText(EasyTierProfile.updatedPeers(et.getString("peers")));
+                    computer.setText(new java.net.URI(info.address).getAuthority());
+                    identityCard.setVisibility(View.VISIBLE);
+                    edit.setVisibility(View.GONE);
+                    ui.toast("已导入，点击一键连接并返回聊天");
+                } catch (Exception error) {
+                    ui.toast(ui.error(error));
+                }
+            };
+            LinearLayout helpCard = easyTierCard(advanced, "使用帮助");
+            helpCard.addView(ui.text("在电脑插件启用 EasyTier 和两项免扫码开关。填写相同的网络名称、密钥和节点。开启 DHCP 时，电脑地址可直接从下方虚拟 IPv4 / 前缀读取，默认端口 9443。", 13, ui.muted));
             ui.settingRow(helpCard, "官方使用说明", "打开 EasyTier 快速组网文档 ↗", () -> openEasyTierHelp("https://www.easytier.cn/guide/network/quick-networking.html"));
             ui.settingRow(helpCard, "官方节点说明", "查看共享节点的使用方式 ↗", () -> openEasyTierHelp("https://doc.easytier.cn/guide/network/fast-networking.html"));
 
@@ -1082,22 +1242,33 @@ final class ConnectionController {
                     if (EasyTierVpnService.running) {
                         throw new Exception("请先断开 EasyTier，再修改配置或重连");
                     }
-                    new EasyTierProfile(
+                    EasyTierProfile profile = new EasyTierProfile(
                         name.getText().toString(),
                         secret.getText().toString(),
                         cidr.getText().toString(),
                         peers.getText().toString(),
                         dhcp.isChecked()
                     );
-                    settings.save(new JSONObject()
+                    String target = computer.getText().toString().trim();
+                    if (target.isEmpty() && profile.dhcp) target = profile.address;
+                    if (target.isEmpty() && view == connect) {
+                        if (advanced.getVisibility() == View.GONE) more.performClick();
+                        throw new Exception("使用静态地址时，请在高级设置填写电脑地址");
+                    }
+                    if (!target.isEmpty() && !profile.containsComputer(target)) throw new Exception("电脑地址应在 EasyTier 子网内，且与手机地址不同");
+                    computer.setText(target);
+                    settings.save(new JSONObject().put("computer", target)
                         .put("name", name.getText().toString())
                         .put("secret", secret.getText().toString())
                         .put(dhcp.isChecked() ? "networkCidr" : "cidr", cidr.getText().toString())
                         .put("dhcp", dhcp.isChecked())
                         .put("peers", peers.getText().toString()));
                     boolean shouldConnect = view == connect;
-                    dialog.dismiss();
                     if (shouldConnect) {
+                        pending[0] = !target.isEmpty();
+                        NetworkSettings.pauseVpn(activity, "natpierce");
+                        if (NatPierceVpnService.running) NatPierceVpnService.disconnect(activity);
+                        settingsScroll.smoothScrollTo(0, 0);
                         if (Build.VERSION.SDK_INT >= 33
                             && activity.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
                             activity.requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 201);
@@ -1105,6 +1276,7 @@ final class ConnectionController {
                             prepareEasyTier();
                         }
                     } else {
+                        dialog.dismiss();
                         ui.toast("组网配置已加密保存");
                     }
                 } catch (Exception e) {
@@ -1114,6 +1286,7 @@ final class ConnectionController {
             connect.setOnClickListener(save);
             saveOnly.setOnClickListener(save);
             disconnect.setOnClickListener(view -> {
+                NetworkSettings.pauseVpn(activity, "easytier");
                 if (EasyTierVpnService.running) EasyTierVpnService.disconnect(activity);
                 dialog.dismiss();
             });
@@ -1122,11 +1295,19 @@ final class ConnectionController {
             Runnable refresh = new Runnable() {
                 @Override public void run() {
                     networkStatus.setText(EasyTierVpnService.state);
+                    direct.setVisibility(EasyTierVpnService.isReady() ? View.VISIBLE : View.GONE);
+                    if (pending[0] && EasyTierVpnService.isReady() && host.isVisible()) {
+                        pending[0] = false;
+                        direct.performClick();
+                    }
                     boolean editable = !EasyTierVpnService.running;
-                    for (View input : new View[]{name, secret, cidr, dhcp, peers, official, connect, saveOnly}) {
+                    for (View input : new View[]{name, secret, cidr, dhcp, peers, official, connect, saveOnly, scan, edit}) {
                         input.setEnabled(editable);
                         input.setAlpha(editable ? 1f : .45f);
                     }
+                    connect.setVisibility(editable ? View.VISIBLE : View.GONE);
+                    scan.setVisibility(editable ? View.VISIBLE : View.GONE);
+                    edit.setVisibility(editable && identityCard.getVisibility() == View.GONE ? View.VISIBLE : View.GONE);
                     disconnect.setVisibility(editable ? View.GONE : View.VISIBLE);
                     if (dialog.isShowing()) updater.postDelayed(this, 1000);
                 }
@@ -1135,6 +1316,7 @@ final class ConnectionController {
             easyTierRefresh = refresh;
             dialog.setOnDismissListener(ignored -> {
                 updater.removeCallbacks(refresh);
+                easyTierScan = null;
                 if (activeDialog == dialog) activeDialog = null;
             });
             dialog.show();
@@ -1184,7 +1366,7 @@ final class ConnectionController {
     private void startEasyTier() {
         try {
             activity.startForegroundService(new Intent(activity, EasyTierVpnService.class));
-            NetworkSettings.preferences(activity).edit().putString("networkMode", "easytier").apply();
+            if (host.api() == null) NetworkSettings.preferences(activity).edit().putString("networkMode", "easytier").apply();
             ui.toast("正在启动，请在 EasyTier 设置中查看状态");
         } catch (Exception e) {
             ui.toast("系统未允许启动 VPN 服务，请保持 App 在前台重试");
@@ -1198,6 +1380,17 @@ final class ConnectionController {
     }
 
     boolean handleActivityResult(int request, int result, Intent data) {
+        if (request == VPN_NAT || request == VPN_ET) {
+            if (result == Activity.RESULT_OK) connectSavedRoute(request == VPN_NAT ? "natpierce" : "easytier");
+            else ui.toast("未授予 VPN 权限");
+            return true;
+        }
+        if (request == 208) {
+            if (result == Activity.RESULT_OK && data != null && easyTierScan != null) {
+                easyTierScan.accept(data.getStringExtra("pairing"));
+            }
+            return true;
+        }
         if (request == 204) {
             if (result == Activity.RESULT_OK && data != null && pairingInput != null) {
                 pairingInput.accept(data.getStringExtra("pairing"));
@@ -1208,12 +1401,6 @@ final class ConnectionController {
             if (result == Activity.RESULT_OK) PairingCoordinator.start(activity);
             else PairingCoordinator.permissionDenied(activity);
             refreshPairingUi();
-            return true;
-        }
-        if (request == 202) {
-            Consumer<Boolean> callback = switchVpnPermission;
-            switchVpnPermission = null;
-            if (callback != null) callback.accept(result == Activity.RESULT_OK);
             return true;
         }
         if (request == 200) {

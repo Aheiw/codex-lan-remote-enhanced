@@ -4,7 +4,7 @@ import { EventEmitter, once } from 'node:events';
 import https from 'node:https';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { X509Certificate } from 'node:crypto';
@@ -15,6 +15,7 @@ import { fileReference } from '../server/chat-files.mjs';
 import { networkInterfaces } from 'node:os';
 import { privateV4 } from '../server/lan-access.mjs';
 import { UploadStore } from '../server/upload-store.mjs';
+import { ComputerFiles } from '../server/computer-files.mjs';
 
 
 
@@ -37,6 +38,20 @@ class FakeBridge extends EventEmitter {
   async modelOptions(){return {models:[{model:'available',efforts:['high']}],current:{model:'available',effort:'high'}};}
   async command(id, command) { this.count++; await new Promise(resolve => setTimeout(resolve, 20)); return { accepted: true, text: command.text }; }
 }
+
+test('history edit validates confirmed positions and deduplicates replacement requests', async t => {
+  const f = await fixture(t);
+  const headers = {authorization:'Bearer '+await f.pair(),'idempotency-key':'history-edit-command-01'};
+  const body = {threadId:'allowed-chat', op:'history-edit', messageId:'u', turnId:'t', latestTurnId:'last', text:'edit',confirmReplace:true};
+  const post = input => f.request('POST','/v1/command',input,headers);
+  for (const patch of [{messageId:''},{latestTurnId:''},{turnId:null},{text:' '},{confirmReplace:false},{attachments:[]}]) {
+    assert.equal((await post({...body,...patch})).status,400);
+  }
+  const responses = await Promise.all([post(body),post(body)]);
+  assert.deepEqual(responses.map(row=>row.status),[200,200]);
+  assert.equal(f.bridge.count,1);
+  assert.equal((await post({...body,text:'another edit'})).status,409);
+});
 
 test('missing chat selection is distinct from a transport or permission failure',async t=>{
   const f=await fixture(t),token=await f.pair(),headers={authorization:'Bearer '+token};
@@ -67,6 +82,19 @@ test('model discovery requires pairing and a known chat',async t=>{
   const token=await pair(),headers={authorization:`Bearer ${token}`};
   assert.equal((await request('GET','/v1/models?threadId=unknown',undefined,headers)).status,403);
   const response=await request('GET','/v1/models?threadId=allowed-chat',undefined,headers);assert.equal(response.status,200);assert.equal(response.data.models[0].model,'available');
+});
+
+test('tool detail lookup requires a visible tool in the same chat and turn', async t => {
+  const f = await fixture(t);
+  const item = {id:'edit', type:'tool', toolType:'fileChange'};
+  f.bridge.snapshot = () => [{id:'allowed-chat',turns:[{id:'t',timeline:[item,{id:'reply',type:'message'}]}]}];
+  f.bridge.toolDetail = async () => item;
+  const route = '/v1/tool-detail?threadId=allowed-chat&turnId=t&itemId=';
+  assert.equal((await f.request('GET', route+'edit')).status, 401);
+  const headers = {authorization:'Bearer '+await f.pair()};
+  assert.equal((await f.request('GET', route+'reply', undefined, headers)).status, 403);
+  assert.equal((await f.request('GET', route.replace('allowed-chat','other')+'edit', undefined, headers)).status, 403);
+  assert.deepEqual((await f.request('GET', route+'edit', undefined, headers)).data, item);
 });
 
 test('account quota is available only to paired clients',async t=>{
@@ -131,6 +159,78 @@ test('uploads require session and chat authorization and resolve server-owned pa
   const ref=fileReference(received.attachments[0].path);f.bridge.snapshot=()=>[{id:'allowed-chat',turns:[{timeline:[{files:[ref]}]}]}];
   const downloaded=await f.request('GET','/v1/file?threadId=allowed-chat&id='+ref.id,undefined,{authorization:'Bearer '+token});assert.equal(downloaded.status,200);assert.deepEqual(downloaded.data,payload);
   assert.equal((await f.request('DELETE',route+'&id='+uploaded.data.file.id,undefined,{authorization:'Bearer '+token})).data.removed,false);
+});
+
+test('computer files use scoped selection, immutable drafts and the existing attachment command', async t => {
+  const root = await mkdtemp(join(process.cwd(), 'computer-files-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = join(root, 'project');
+  const folder = join(project, '文件 1');
+  await mkdir(folder, { recursive: true });
+  const source = join(folder, '测试 文档.md');
+  await writeFile(source, '添加时的内容');
+  for (const name of ['.env', '.git', 'credentials.json', 'key.pem', 'auth.json', 'secrets.local.json']) await writeFile(join(project, name), '');
+  await symlink(root, join(project, 'outside'), 'junction');
+  const computerFiles = new ComputerFiles({ rootProvider: async () => [{ name: '桌面', path: project }] });
+  const f = await fixture(t, { computerFiles, uploadStore: new UploadStore(join(root, 'uploads')) });
+  const threadId = 'allowed-chat';
+  f.bridge.fileRoot = () => project;
+  f.bridge.snapshot = () => [{ id: threadId, writable: true }, { id: 'readonly', writable: false }, { id: 'other', writable: true }];
+  const list = '/v1/computer-files/list', attach = '/v1/computer-files/attach';
+  const headers = { authorization: 'Bearer ' + await f.pair(), 'idempotency-key': 'computer-file-000001' };
+  assert.equal((await f.request('POST', list, { threadId })).status, 401);
+  assert.equal((await f.request('POST', list, { threadId: 'readonly' }, headers)).status, 403);
+  const roots = (await f.request('POST', list, { threadId }, headers)).data.entries;
+  const cwd = roots.find(row => row.name === '桌面');
+  assert.ok(cwd?.directory);
+  assert.equal(cwd.path, undefined);
+  const directory = (await f.request('POST', list, { threadId, id: cwd.id }, headers)).data.entries;
+  assert.deepEqual(directory.map(item => item.name), ['文件 1']);
+  const folderBody = { threadId, id: directory[0].id };
+  const folderHeaders = { ...headers, 'idempotency-key': 'computer-folder-000001' };
+  const folderDraft = (await f.request('POST', attach, folderBody, folderHeaders)).data.file;
+  assert.equal(folderDraft.kind,'directory');
+  assert.equal(folderDraft.path,undefined);
+  assert.equal((await f.request('POST', attach, {threadId, id:folder}, folderHeaders)).status,403);
+  assert.equal((await f.request('POST', attach, {...folderBody, threadId:'other'}, folderHeaders)).status,403);
+  const files = (await f.request('POST', list, { threadId, id: directory[0].id }, headers)).data.entries;
+  const id = files[0].id;
+  const other = { ...headers, authorization: 'Bearer ' + await f.pair() };
+  assert.equal((await f.request('POST', attach, folderBody, other)).status,403);
+  assert.equal((await f.request('POST', attach, { threadId, id }, other)).status, 403);
+  assert.equal((await f.request('POST', attach, { threadId: 'other', id }, headers)).status, 403);
+  assert.equal((await f.request('POST', attach, { threadId, id: source }, headers)).status, 403);
+  const draft = (await f.request('POST', attach, { threadId, id }, headers)).data.file;
+  assert.equal(draft.name, '测试 文档.md');
+  assert.equal(draft.path, undefined);
+  assert.deepEqual((await f.request('POST', attach, { threadId, id }, headers)).data.file, draft);
+  assert.equal(f.bridge.count, 0);
+  const preview = '/v1/file?draft=1&threadId=' + threadId + '&id=';
+  assert.equal((await f.request('GET', preview + draft.id, undefined, headers)).status, 403);
+  const png = Buffer.from('89504e470d0a1a0a0000', 'hex');
+  await writeFile(join(folder, '图片.png'), png);
+  const images = (await f.request('POST', list, { threadId, id: directory[0].id }, headers)).data.entries;
+  const image = images.find(row => row.name === '图片.png');
+  const imageDraft = (await f.request('POST', attach, { threadId, id: image.id }, { ...headers, 'idempotency-key': 'computer-file-000002' })).data.file;
+  assert.equal(imageDraft.kind, 'image');
+  assert.equal((await f.request('GET', preview + imageDraft.id, undefined, other)).status, 403);
+  assert.deepEqual((await f.request('GET', preview + imageDraft.id, undefined, headers)).data, png);
+  const removed = await f.request('DELETE', '/v1/upload?threadId=' + threadId + '&id=' + imageDraft.id, undefined, headers);
+  assert.equal(removed.data.removed, true);
+  assert.equal((await f.request('GET', preview + imageDraft.id, undefined, headers)).status, 403);
+  await writeFile(source, '后续编辑');
+  let received;
+  f.bridge.command = async (_, command) => { received = command; return { accepted: true }; };
+  const result = await f.request('POST', '/v1/command', { threadId, op: 'start', text: '', attachments: [draft.id,folderDraft.id] }, headers);
+  assert.equal(result.status, 200);
+  assert.equal(await readFile(received.attachments[0].path, 'utf8'), '添加时的内容');
+  assert.equal(received.attachments[1].path,folder);
+  assert.equal(await readFile(join(received.attachments[1].path,'测试 文档.md'),'utf8'),'后续编辑');
+  await rm(folder, { recursive: true });
+  await symlink(root, folder, 'junction');
+  await writeFile(join(root, '测试 文档.md'), '');
+  assert.equal((await f.request('POST','/v1/command',{threadId,op:'queue',text:'',attachments:[folderDraft.id]},folderHeaders)).status,409);
+  assert.equal((await f.request('POST', attach, { threadId, id }, headers)).status, 403);
 });
 
 test('large upload and streaming download have no former 32 MB ceiling or total request deadline',async t=>{
@@ -390,4 +490,44 @@ test('command endpoint validates queue-edit and queue-send-now payloads', async 
   assert.equal((await f.request('POST', '/v1/command', { threadId: 'allowed-chat', op: 'queue-edit', messageId: 'q1', text: 'updated' }, { ...auth, 'idempotency-key': 'queue-op-key-00003' })).status, 200);
   assert.equal((await f.request('POST', '/v1/command', { threadId: 'allowed-chat', op: 'queue-send-now', messageId: 'q1' }, { ...auth, 'idempotency-key': 'queue-op-key-00004' })).status, 200);
   assert.deepEqual(commands.map(c => c.op), ['queue-edit', 'queue-send-now']);
+});
+
+
+test('usage threadId scoping and prompt endpoints validate auth, scope, and idempotency', async t => {
+  const f = await fixture(t);
+  let seenUsageArgs = null;
+  const promptCalls = [];
+  f.bridge.usage = async (date, threadId) => { seenUsageArgs = { date, threadId }; return { available: true, tokenStats: { totalTokens: 10, currentThread: { threadId: threadId || '' } } }; };
+  f.bridge.listPrompts = async () => ({ available: true, active: { enabled: false }, saved: [{ id: 'p1', title: '猫娘', content: '喵' }], builtin: [] });
+  f.bridge.activatePrompt = async input => { promptCalls.push(['activate', input]); return { available: true, active: { enabled: true, templateId: input.id } }; };
+  f.bridge.disablePrompt = async () => { promptCalls.push(['disable']); return { available: true, active: { enabled: false } }; };
+  f.bridge.savePrompt = async input => { promptCalls.push(['save', input.title]); return { available: true, saved: [{ id: 'p2', title: input.title, content: input.content }] }; };
+  f.bridge.deletePrompt = async input => { promptCalls.push(['delete', input.id]); return { available: true, saved: [] }; };
+
+  assert.equal((await f.request('GET', '/v1/prompts')).status, 401);
+  const token = await f.pair();
+  const auth = { authorization: `Bearer ${token}` };
+
+  assert.equal((await f.request('GET', '/v1/usage?threadId=unknown-chat', undefined, auth)).status, 403);
+  const usageResp = await f.request('GET', '/v1/usage?threadId=allowed-chat', undefined, auth);
+  assert.equal(usageResp.status, 200);
+  assert.equal(seenUsageArgs.threadId, 'allowed-chat');
+
+  const list = await f.request('GET', '/v1/prompts', undefined, auth);
+  assert.equal(list.status, 200);
+  assert.equal(list.data.saved[0].title, '猫娘');
+
+  const actHeaders = { ...auth, 'idempotency-key': 'prompt-op-key-00001' };
+  const [a1, a2] = await Promise.all([
+    f.request('POST', '/v1/prompts/activate', { kind: 'saved', id: 'p1' }, actHeaders),
+    f.request('POST', '/v1/prompts/activate', { kind: 'saved', id: 'p1' }, actHeaders),
+  ]);
+  assert.equal(a1.status, 200);
+  assert.deepEqual(a1, a2);
+  assert.equal(promptCalls.filter(c => c[0] === 'activate').length, 1);
+
+  assert.equal((await f.request('POST', '/v1/prompts/save', { title: '新模板', content: '内容' }, { ...auth, 'idempotency-key': 'prompt-op-key-00002' })).status, 200);
+  assert.equal((await f.request('POST', '/v1/prompts/disable', {}, { ...auth, 'idempotency-key': 'prompt-op-key-00003' })).status, 200);
+  assert.equal((await f.request('POST', '/v1/prompts/delete', { id: 'p1' }, { ...auth, 'idempotency-key': 'prompt-op-key-00004' })).status, 200);
+  assert.deepEqual(promptCalls.map(c => c[0]), ['activate', 'save', 'disable', 'delete']);
 });

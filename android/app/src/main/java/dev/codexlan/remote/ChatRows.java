@@ -10,6 +10,9 @@ final class ChatRows {
     private static final java.util.regex.Pattern MY_REQUEST_HEADER = java.util.regex.Pattern.compile("(?m)^## My request:\\s*");
     private static final java.util.regex.Pattern IMAGE_TAG = java.util.regex.Pattern.compile("<image\\b[^>]*>\\s*(?:</image>)?");
     private static final java.util.regex.Pattern FILE_CITATION = java.util.regex.Pattern.compile(":{1,2}codex-file-citation\\{(?:[^}\\\"'\\r\\n]|\\\"[^\\\"\\r\\n]*\\\"|'[^'\\r\\n]*')*\\}");
+    private static final java.util.regex.Pattern VISUAL_DIRECTIVE = java.util.regex.Pattern.compile("\\uE200visualize\\uE202[^\\uE201]*\\uE201");
+    private static final java.util.regex.Pattern TRAILING_VISUAL_DIRECTIVE = java.util.regex.Pattern.compile("\\uE200visualize(?:\\uE202[^\\uE201]*)?$");
+    private static final java.util.regex.Pattern EXCESS_NEWLINES = java.util.regex.Pattern.compile("\\n{3,}");
     private static final java.util.regex.Pattern AMBIENT_MY_REQUEST = java.util.regex.Pattern.compile("^#{1,6}\\s*My request:\\s*");
     private static final java.util.regex.Pattern NAV_MY_REQUEST = java.util.regex.Pattern.compile("^#+\\s*My request:\\s*");
 
@@ -38,7 +41,10 @@ final class ChatRows {
         return text.isEmpty()?"已同步页面上下文":displayText(text);
     }
     static String displayText(String value){
-        String clean=FILE_CITATION.matcher(value).replaceAll("");if(!clean.equals(value))value=clean.trim();
+        String clean=FILE_CITATION.matcher(value).replaceAll("");
+        clean=VISUAL_DIRECTIVE.matcher(clean).replaceAll("");
+        clean=TRAILING_VISUAL_DIRECTIVE.matcher(clean).replaceAll("");
+        if(!clean.equals(value))value=EXCESS_NEWLINES.matcher(clean).replaceAll("\n\n").trim();
         String trimmed=value.trim();
         if(!trimmed.startsWith("<send_user_message_question_reply>")||!trimmed.endsWith("</send_user_message_question_reply>"))return value;
         try{
@@ -56,9 +62,69 @@ final class ChatRows {
             if(answers.length()>0)value=answers.toString();
         }catch(Exception ignored){}
         int contextEnd=value.indexOf("</in-app-browser-context>");if(value.startsWith("<in-app-browser-context")&&contextEnd>=0)value=value.substring(contextEnd+25).trim();
-        value=NAV_MY_REQUEST.matcher(value).replaceFirst("").replace('\n',' ').trim();
+        value=VISUAL_DIRECTIVE.matcher(value).replaceAll("");
+        value=TRAILING_VISUAL_DIRECTIVE.matcher(value).replaceAll("");
+        value=NAV_MY_REQUEST.matcher(value).replaceFirst("").replace('\n',' ').replaceAll(" {2,}"," ").trim();
         return value.substring(0,Math.min(120,value.length()));
     }
+    static JSONArray linkFiles(JSONObject row) {
+        JSONArray links = row.optJSONArray("linkFiles");
+        return links != null ? links : row.optJSONArray("files");
+    }
+
+    static JSONObject linkedFile(JSONArray files, String path) {
+        if (files == null || path == null || path.isEmpty() || path.length() > 4096) return null;
+        String target = path.replace('\\', '/').replaceFirst("(?i)^file:///", "/")
+            .replaceFirst("^/(?=[a-zA-Z]:/)", "").replaceFirst(":\\d+(?::\\d+)?$", "");
+        if (target.startsWith("//") || target.indexOf('\0') >= 0) return null;
+        boolean windows = target.matches("^[a-zA-Z]:/.*");
+        if (target.indexOf(':', windows ? 2 : 0) >= 0) return null;
+        try {
+            target = java.nio.file.Paths.get(target).normalize().toString().replace('\\', '/');
+        } catch (java.nio.file.InvalidPathException invalid) {
+            return null;
+        }
+        for (int i = 0; i < files.length(); i++) {
+            JSONObject ref = files.optJSONObject(i);
+            if (ref == null || ref.optString("id").isEmpty() || ref.optString("path").isEmpty()) continue;
+            String allowed = ref.optString("path").replace('\\', '/');
+            if (windows ? target.equalsIgnoreCase(allowed) : target.equals(allowed)) return ref;
+        }
+        return null;
+    }
+
+    static String toolLabel(JSONObject tool) {
+        String status = tool.optString("status");
+        boolean running = "inProgress".equals(status);
+        boolean failed = "failed".equals(status);
+        String title = tool.optString("title", "工具调用");
+        if ("declined".equals(status)) return "已拒绝 · " + title;
+        if ("interrupted".equals(status) || "cancelled".equals(status)) return "已停止 · " + title;
+        switch (tool.optString("toolType")) {
+            case "fileChange":
+                if (running) return "正在编辑文件";
+                JSONArray files = tool.optJSONArray("files");
+                int count = tool.optInt("changeCount", files == null ? 0 : files.length());
+                String name = tool.optString("fileName");
+                if (name.isEmpty() && count == 1 && files != null && files.optJSONObject(0) != null) {
+                    name = files.optJSONObject(0).optString("name");
+                }
+                String target = count > 1 ? count + " 个文件" : name.isEmpty() ? "文件" : name;
+                return (failed ? "编辑失败 " : "已编辑 ") + target;
+            case "commandExecution":
+                String command = tool.optString("command", tool.optString("input")).replace('\n', ' ').trim();
+                if (command.isEmpty()) command = "命令";
+                if (running) return "正在运行 " + command;
+                if (failed || tool.optInt("exitCode") != 0) return "命令失败 " + command;
+                long seconds = tool.optLong("durationMs") / 1000;
+                return (seconds > 0 ? "已在 " + seconds + "s 内运行 " : "已运行 ") + command;
+            case "webSearch": return running ? "正在搜索网页" : failed ? "网页搜索失败" : "已搜索网页";
+            case "imageView": return running ? "正在查看图片" : failed ? "查看图片失败" : "已查看图片";
+            case "imageGeneration": return running ? "正在生成图片" : failed ? "生成图片失败" : "已生成图片";
+            default: return (running ? "正在调用 " : failed ? "调用失败 " : "已调用 ") + title;
+        }
+    }
+
     static final class Row {
         final String key, type, signature;
         final JSONObject data;
@@ -66,28 +132,123 @@ final class ChatRows {
             this.key=key; this.type=type; this.data=data; signature=type+":"+data.toString();
         }
     }
+    static String latestTurnId(JSONObject thread) {
+        JSONArray turns = thread == null ? null : thread.optJSONArray("turns");
+        JSONObject last = turns == null ? null : turns.optJSONObject(turns.length() - 1);
+        return last == null ? "" : last.optString("id");
+    }
+
+    static boolean canEditHistory(JSONObject thread, JSONObject message) {
+        if (thread == null || message == null || !message.optBoolean("editable") || !thread.optBoolean("historyEditSupported")) return false;
+        if (!thread.optBoolean("ready") || !thread.optBoolean("writable") || thread.optBoolean("metadataOnly")) return false;
+        if (!thread.optString("id").equals(message.optString("threadId")) || message.optString("turnId").isEmpty() || message.optString("id").isEmpty()) return false;
+        if (!MobileState.activeTurnId(thread).isEmpty() || "active".equals(thread.optString("runtimeStatus")) || thread.optJSONObject("activity") != null) return false;
+        JSONArray queue = thread.optJSONArray("queuedMessages");
+        if (queue != null && queue.length() > 0) return false;
+        JSONArray turns = thread.optJSONArray("turns");
+        if (turns == null || latestTurnId(thread).isEmpty() || "inProgress".equals(turns.optJSONObject(turns.length() - 1).optString("status"))) return false;
+        for (int i = 0; i < turns.length(); i++) {
+            JSONObject turn = turns.optJSONObject(i);
+            if (turn == null || !message.optString("turnId").equals(turn.optString("id"))) continue;
+            JSONArray items = turn.optJSONArray("timeline");
+            if (items == null) return false;
+            for (int j = 0; j < items.length(); j++) {
+                JSONObject item = items.optJSONObject(j);
+                if (item != null && "user".equals(item.optString("type")) && item.optString("id").equals(message.optString("id"))) {
+                    return item.optBoolean("editable") && item.optString("text").equals(message.optString("text"));
+                }
+            }
+        }
+        return false;
+    }
     static List<Row> build(JSONObject thread) throws Exception {
         List<Row> rows=new ArrayList<>();
         String chat=thread.optString("id");
+        String activeId = MobileState.activeTurnId(thread);
+        JSONObject activity = thread.optJSONObject("activity");
+        String label = activity == null ? "正在思考…" : activity.optString("label", "正在思考…");
+        boolean thinking = "正在思考…".equals(label);
+        boolean showActivity = !activeId.isEmpty();
+        boolean hasTimelineSummary = false;
         JSONArray turns=thread.optJSONArray("turns");
         if(turns==null || turns.length()==0) rows.add(new Row(chat+":welcome","welcome",new JSONObject()));
         else for(int i=0;i<turns.length();i++) {
             JSONObject turn=turns.getJSONObject(i);
             String prefix=chat+":"+turn.optString("id","turn-"+i)+":";
-            JSONArray timeline=MobileState.timeline(turn), tools=new JSONArray();
-            int lastMessage=-1;for(int j=0;j<timeline.length();j++)if("message".equals(timeline.getJSONObject(j).optString("type")))lastMessage=j;
-            for(int j=0;j<timeline.length();j++) if("tool".equals(timeline.getJSONObject(j).optString("type"))) tools.put(timeline.getJSONObject(j));
-            boolean grouped=false;
+            JSONArray timeline=MobileState.timeline(turn);
+            int lastMessage=-1;
+            boolean active = !activeId.isEmpty() && activeId.equals(turn.optString("id"));
+            int lastVisible = -1;
+            for(int j=0;j<timeline.length();j++){
+                JSONObject item=timeline.getJSONObject(j);
+                String type = item.optString("type");
+                if ("message".equals(type)) {
+                    if (!item.optString("text").trim().isEmpty()) lastMessage = j;
+                    else if (item.optJSONArray("files") == null || item.optJSONArray("files").length() == 0) continue;
+                }
+                if ("reasoningSummary".equals(type) && item.optString("text").trim().isEmpty()) continue;
+                lastVisible = j;
+            }
             for(int j=0;j<timeline.length();j++) {
                 JSONObject item=timeline.getJSONObject(j);String type=item.optString("type");
-                if("tool".equals(type)) {
-                    if(!grouped)rows.add(new Row(prefix+"tools","tools",new JSONObject().put("items",tools)));
-                    grouped=true;
+                if ("reasoningSummary".equals(type)) {
+                    if (item.optString("text").trim().isEmpty()) continue;
+                    String key = prefix + "summaries:" + item.optString("id", "item-" + j);
+                    JSONArray parts = new JSONArray().put(item.getString("text"));
+                    while (j + 1 < timeline.length() && "reasoningSummary".equals(timeline.getJSONObject(j + 1).optString("type"))) {
+                        String text = timeline.getJSONObject(++j).optString("text");
+                        if (!text.trim().isEmpty()) parts.put(text);
+                    }
+                    boolean live = active && thinking && j >= lastVisible;
+                    if (active) hasTimelineSummary = true;
+                    if (live) showActivity = false;
+                    JSONObject summaryData = new JSONObject().put("parts", parts).put("live", live);
+                    if (live && activity != null) {
+                        if (!activity.optString("label").isEmpty()) summaryData.put("label", activity.optString("label"));
+                        if (!activity.optString("model").isEmpty()) summaryData.put("model", activity.optString("model"));
+                        if (activity.optLong("startedAtMs") > 0) summaryData.put("startedAtMs", activity.optLong("startedAtMs"));
+                    }
+                    rows.add(new Row(key, "summaries", summaryData));
+                } else if ("contextCompaction".equals(type)) {
+                    rows.add(new Row(prefix + item.optString("id", "compaction-" + j), type, item));
+                } else if("tool".equals(type)) {
+                    JSONObject tool = MobileState.copyFields(item).put("turnId", turn.optString("id"));
+                    if ("inProgress".equals(tool.optString("status"))) {
+                        if (!"inProgress".equals(turn.optString("status", "inProgress"))) tool.put("status", "interrupted");
+                        else if (active && (thinking || "正在执行工具…".equals(label))) showActivity = false;
+                        tool.put("live", active && "inProgress".equals(tool.optString("status")));
+                    }
+                    rows.add(new Row(prefix+"tool:"+item.optString("id", String.valueOf(j)), "tool", tool));
                 } else if(("user".equals(type)||"message".equals(type))&&(!item.optString("text").isEmpty()||item.optJSONArray("files")!=null&&item.optJSONArray("files").length()>0)) {
                     JSONObject display=item;
                     boolean finalFiles="completed".equals(turn.optString("status"))&&("final_answer".equals(item.optString("phase"))||j==lastMessage&&!"commentary".equals(item.optString("phase")));
-                    if("message".equals(type)&&!finalFiles){display=new JSONObject();java.util.Iterator<String> keys=item.keys();while(keys.hasNext()){String key=keys.next();if(!"files".equals(key))display.put(key,item.get(key));}}
-                    if("message".equals(type)){display=MobileState.copyFields(display).put("streaming","inProgress".equals(turn.optString("status"))&&j==lastMessage);}
+                    if("message".equals(type)&&!finalFiles){
+                        display=new JSONObject();
+                        java.util.Iterator<String> keys=item.keys();
+                        while(keys.hasNext()){String key=keys.next();if(!"files".equals(key))display.put(key,item.get(key));}
+                        JSONArray allFiles=item.optJSONArray("files");
+                        if(allFiles!=null&&allFiles.length()>0){
+                            display.put("linkFiles",allFiles);
+                            JSONArray visuals=new JSONArray();
+                            for(int f=0;f<allFiles.length();f++){
+                                JSONObject file=allFiles.optJSONObject(f);
+                                if(file!=null&&file.optJSONObject("visual")!=null)visuals.put(file);
+                            }
+                            if(visuals.length()>0)display.put("files",visuals);
+                        }
+                    }
+                    if ("user".equals(type)) {
+                        display = MobileState.copyFields(item).put("threadId", chat).put("turnId", turn.optString("id"));
+                        long timestamp = item.optLong("startedAtMs");
+                        display.put("startedAtMs", timestamp > 0 ? timestamp : turn.optLong("startedAtMs"));
+                    } else if("message".equals(type)){
+                        display=MobileState.copyFields(display);
+                        String visibleText=displayText(display.optString("text"));
+                        display.put("text",visibleText).put("streaming","inProgress".equals(turn.optString("status"))&&j==lastMessage);
+                        JSONArray visibleFiles=display.optJSONArray("files");
+                        if(visibleText.trim().isEmpty()&&(visibleFiles==null||visibleFiles.length()==0))continue;
+                        if (active && j == lastVisible && (thinking || "正在回复…".equals(label))) showActivity = false;
+                    }
                     rows.add(new Row(prefix+item.optString("id","item-"+j),type,display));
                 }
             }
@@ -95,7 +256,9 @@ final class ChatRows {
             if("failed".equals(status)||!failure.isEmpty()||"interrupted".equals(status)||"cancelled".equals(status)){
                 boolean isError="failed".equals(status)||!failure.isEmpty();
                 String reason=failure.isEmpty()?"failed":failure;
-                rows.add(new Row(prefix+"notice","notice",new JSONObject().put("error",isError).put("title",isError?MobileState.failureTitle(reason):"任务已停止").put("detail",isError?MobileState.failureDetail(reason):"此轮执行已被中断，可继续发送消息或重试。")));
+                String detail=isError?turn.optString("failureDetail"):"此轮执行已被中断，可继续发送消息或重试。";
+                if(isError&&detail.isEmpty())detail=MobileState.failureDetail(reason);
+                rows.add(new Row(prefix+"notice","notice",new JSONObject().put("error",isError).put("title",isError?MobileState.failureTitle(reason):"任务已停止").put("detail",detail)));
             }
             if(i==turns.length()-1&&!"inProgress".equals(status)){
                 JSONObject usage=turn.optJSONObject("usage");
@@ -106,7 +269,9 @@ final class ChatRows {
             }
         }
         if(MobileState.activeTurnId(thread).isEmpty()&&"systemError".equals(thread.optString("runtimeStatus"))){
-            boolean alreadyError=!rows.isEmpty()&&"notice".equals(rows.get(rows.size()-1).type)&&rows.get(rows.size()-1).data.optBoolean("error");
+            int last=rows.size()-1;
+            if(last>=0&&"turn_usage".equals(rows.get(last).type))last--;
+            boolean alreadyError=last>=0&&"notice".equals(rows.get(last).type)&&rows.get(last).data.optBoolean("error");
             if(!alreadyError){
                 rows.removeIf(row->row.type.equals("welcome"));
                 rows.add(new Row(chat+":runtime-error","notice",new JSONObject().put("error",true).put("title","电脑端运行异常").put("detail","电脑端 Codex 会话状态异常，任务已停止，请检查电脑端或重试。")));
@@ -114,8 +279,18 @@ final class ChatRows {
         }
         JSONArray confirmed=thread.optJSONArray("confirmedMessages");if(confirmed!=null)for(int i=0;i<confirmed.length();i++){JSONObject item=confirmed.getJSONObject(i);rows.removeIf(row->row.type.equals("welcome"));rows.add(new Row(chat+":sent:"+item.optString("id"),"user",item));}
         JSONArray queued=thread.optJSONArray("queuedMessages");if(queued!=null)for(int i=0;i<queued.length();i++){JSONObject item=queued.getJSONObject(i);rows.removeIf(row->row.type.equals("welcome"));rows.add(new Row(chat+":queued:"+item.optString("id"),"user",new JSONObject().put("queuedId",item.optString("id")).put("text",item.optString("text")).put("files",item.optJSONArray("files")).put("delivery",item.optString("status").equals("outcome-unknown")?"发送状态待确认":"已排队 · 点击立即发送/编辑/撤回")));}
-        JSONObject activity=thread.optJSONObject("activity");
-        if(thread.optBoolean("ready")&&!thread.optString("activeTurnId").isEmpty())rows.add(new Row(chat+":activity","activity",activity==null?new JSONObject().put("label","正在思考…"):activity));
+        if (showActivity) {
+            JSONObject status = new JSONObject().put("label", label);
+            if (activity != null) {
+                if (!activity.optString("model").isEmpty()) status.put("model", activity.optString("model"));
+                if (activity.optLong("startedAtMs") > 0) status.put("startedAtMs", activity.optLong("startedAtMs"));
+            }
+            // Older gateways sometimes send a live summary before the timeline arrives.
+            if (thinking && !hasTimelineSummary && activity != null && !activity.optString("summary").trim().isEmpty()) {
+                status.put("summary", activity.optString("summary"));
+            }
+            rows.add(new Row(chat + ":activity", "activity", status));
+        }
         JSONArray approvals=thread.optJSONArray("approvals");
         JSONArray questions=thread.optJSONArray("questions");
         if(thread.optBoolean("ready")&&!MobileState.activeTurnId(thread).isEmpty()&&questions!=null)for(int i=0;i<questions.length();i++)rows.add(new Row(chat+":question:"+questions.getJSONObject(i).optString("id"),"question",questions.getJSONObject(i)));

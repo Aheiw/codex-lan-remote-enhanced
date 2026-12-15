@@ -16,77 +16,343 @@ final class ChatFiles {
     private final Activity activity;
     private final ExecutorService worker=Executors.newFixedThreadPool(2);
     private final java.util.Set<RemoteApi> channels=ConcurrentHashMap.newKeySet();
-    private final java.util.Map<String,CompletableFuture<File>> loading=new ConcurrentHashMap<>();
+    private static final class Transfer implements RemoteApi.DownloadProgress {
+        volatile long received;
+        volatile long total = -1;
+        CompletableFuture<File> result;
+
+        public void update(long bytes, long expected) {
+            total = expected;
+            received = bytes;
+        }
+    }
+    private final java.util.Map<String, Transfer> loading = new ConcurrentHashMap<>();
     private boolean closed;
     ChatFiles(Activity activity){this.activity=activity;}
     private int dp(int value){return Math.round(value*activity.getResources().getDisplayMetrics().density);}
     private TextView label(String value,int size){TextView text=new TextView(activity);text.setText(value);text.setTextSize(size);text.setTextColor(UiPalette.of(activity).foreground);return text;}
     private void ui(Runnable runnable){activity.runOnUiThread(()->{if(!closed&&!activity.isDestroyed())runnable.run();});}
     private void error(Throwable error){ui(()->Toast.makeText(activity,error.getCause()!=null?error.getCause().getMessage():error.getMessage(),Toast.LENGTH_LONG).show());}
-    void add(LinearLayout parent,JSONArray files,String chat,RemoteApi api){
-        if(files==null||api==null)return;
+    private void showFolder(JSONObject file) {
+        String path = file.optString("path");
+        new AlertDialog.Builder(activity)
+            .setTitle(file.optString("name", "电脑文件夹"))
+            .setMessage(path)
+            .setPositiveButton("关闭", null)
+            .setNeutralButton("复制路径", (dialog, which) -> {
+                ClipboardManager clipboard = activity.getSystemService(ClipboardManager.class);
+                clipboard.setPrimaryClip(ClipData.newPlainText("电脑文件夹", path));
+                if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(activity, "路径已复制", Toast.LENGTH_SHORT).show();
+            }).show();
+    }
+    void openLink(RemoteApi api, String chat, JSONObject ref) {
+        if ("directory".equals(ref.optString("kind"))) { showFolder(ref); return; }
+        Transfer transfer = transfer(api, chat, ref);
+        Dialog progress = fileDialog(ref.optString("name"), transfer, null);
+        transfer.result.whenComplete((local, failure) -> ui(() -> {
+            boolean showPreview = progress.isShowing();
+            progress.dismiss();
+            if (failure != null) error(failure);
+            else if (showPreview) preview(local, ref);
+            else Toast.makeText(activity, "已缓存，再次点击链接即可打开", Toast.LENGTH_SHORT).show();
+        }));
+    }
+
+    private Dialog fileDialog(String name, Transfer transfer, File apk) {
+        UiKit kit = new UiKit(activity, UiPalette.of(activity));
+        Dialog dialog = new Dialog(activity);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        ScrollView panel = new ScrollView(activity);
+        panel.setBackground(kit.rounded(kit.background, 24));
+        panel.setClipToOutline(true);
+        LinearLayout card = kit.vertical();
+        card.setPadding(dp(22), dp(22), dp(22), dp(14));
+        panel.addView(card);
+        LinearLayout header = new LinearLayout(activity);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = label(transfer == null ? "安装包已下载" : "正在下载文件", 18);
+        title.setTypeface(null, Typeface.BOLD);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView percent = label("", 16);
+        percent.setTextColor(kit.accent);
+        percent.setTypeface(null, Typeface.BOLD);
+        header.addView(percent);
+        card.addView(header);
+        TextView filename = label(name, 14);
+        filename.setTextColor(kit.muted);
+        filename.setMaxLines(2);
+        filename.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        filename.setPadding(0, dp(8), 0, dp(16));
+        card.addView(filename);
+        if (transfer != null) {
+            ProgressBar bar = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
+            bar.setMax(1000);
+            bar.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(kit.accent));
+            android.graphics.drawable.ClipDrawable fill = new android.graphics.drawable.ClipDrawable(
+                kit.rounded(kit.accent, 5), Gravity.START, android.graphics.drawable.ClipDrawable.HORIZONTAL);
+            bar.setProgressDrawable(fill);
+            bar.setBackground(kit.rounded(kit.surface(56, 60, 58), 5));
+            bar.setClipToOutline(true);
+            card.addView(bar, new LinearLayout.LayoutParams(-1, dp(8)));
+            TextView size = label("正在获取文件大小…", 13);
+            size.setTextColor(kit.muted);
+            size.setPadding(0, dp(9), 0, dp(6));
+            card.addView(size);
+            Runnable tick = new Runnable() {
+                @Override public void run() {
+                    if (!dialog.isShowing()) return;
+                    long bytes = transfer.received;
+                    long total = transfer.total;
+                    bar.setIndeterminate(total <= 0);
+                    if (total > 0) {
+                        int value = (int) Math.min(1000, bytes * 1000.0 / total);
+                        bar.setProgress(value);
+                        percent.setText((value / 10) + "%");
+                        size.setText(formatSize(bytes) + " / " + formatSize(total));
+                    } else if (bytes > 0) {
+                        size.setText("已下载 " + formatSize(bytes));
+                    }
+                    bar.postDelayed(this, 120);
+                }
+            };
+            dialog.setOnShowListener(ignored -> tick.run());
+            dialog.setOnDismissListener(ignored -> bar.removeCallbacks(tick));
+            Button background = kit.secondaryButton("后台下载");
+            background.setOnClickListener(v -> dialog.dismiss());
+            card.addView(background);
+        } else {
+            Button open = kit.button("打开安装包");
+            open.setOnClickListener(v -> { dialog.dismiss(); external(apk); });
+            card.addView(open);
+            LinearLayout actions = new LinearLayout(activity);
+            Button save = kit.secondaryButton("保存到本地");
+            save.setOnClickListener(v -> { dialog.dismiss(); save(apk); });
+            Button close = kit.secondaryButton("关闭");
+            close.setOnClickListener(v -> dialog.dismiss());
+            actions.addView(save, new LinearLayout.LayoutParams(0, -2, 1));
+            LinearLayout.LayoutParams spacing = new LinearLayout.LayoutParams(0, -2, 1);
+            spacing.leftMargin = dp(8);
+            actions.addView(close, spacing);
+            card.addView(actions);
+        }
+        dialog.setContentView(panel);
+        Window window = dialog.getWindow();
+        window.setBackgroundDrawableResource(android.R.color.transparent);
+        window.setDimAmount(.36f);
+        window.setLayout(Math.min(dp(420), activity.getResources().getDisplayMetrics().widthPixels - dp(40)), -2);
+        dialog.show();
+        return dialog;
+    }
+
+    private String formatSize(long bytes) {
+        return android.text.format.Formatter.formatFileSize(activity, bytes);
+    }
+    void addViewedImage(LinearLayout parent, JSONArray files, String chat, RemoteApi api) {
+        JSONObject ref = files == null ? null : files.optJSONObject(0);
+        if (api == null || ref == null || !"image".equals(ref.optString("kind"))) return;
+        TextView hint = label("正在加载图片…", 12);
+        hint.setTextColor(UiPalette.of(activity).muted);
+        parent.addView(hint);
+        ImageView thumbnail = new ImageView(activity);
+        thumbnail.setContentDescription("查看原图：" + ref.optString("name"));
+        thumbnail.setAdjustViewBounds(true);
+        thumbnail.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        thumbnail.setMaxHeight(dp(210));
+        thumbnail.setVisibility(View.GONE);
+        parent.addView(thumbnail, new LinearLayout.LayoutParams(-1, -2));
+        load(api, chat, ref).thenAcceptAsync(file -> {
+            try {
+                Bitmap bitmap = decode(file, 800);
+                if (bitmap == null) throw new IOException("图片无法解码");
+                ui(() -> {
+                    hint.setVisibility(View.GONE);
+                    thumbnail.setImageBitmap(bitmap);
+                    thumbnail.setVisibility(View.VISIBLE);
+                    thumbnail.setOnClickListener(v -> openLink(api, chat, ref));
+                });
+            } catch (IOException error) { throw new CompletionException(error); }
+        }, worker).exceptionally(error -> {
+            ui(() -> {
+                hint.setText("图片加载失败 · 点此重试");
+                hint.setOnClickListener(v -> openLink(api, chat, ref));
+            });
+            return null;
+        });
+    }
+    void add(LinearLayout parent,JSONArray files,String chat,RemoteApi api){add(parent,"",files,chat,api,null);}
+    void add(LinearLayout parent,String rowKey,JSONArray files,String chat,RemoteApi api,java.util.Map<String,VisualWidgetView> visualCache){
+        if(files==null)return;
         for(int i=0;i<files.length();i++){
             JSONObject file=files.optJSONObject(i);if(file==null)continue;
+            JSONObject visual=file.optJSONObject("visual");
+            if(visual!=null){addVisual(parent,rowKey,file,visual,chat,api,visualCache);continue;}
+            if(api==null)continue;
             UiPalette palette=UiPalette.of(activity);
             LinearLayout card=new LinearLayout(activity);card.setOrientation(LinearLayout.VERTICAL);card.setPadding(dp(14),dp(12),dp(14),dp(12));
             android.graphics.drawable.GradientDrawable shape=new android.graphics.drawable.GradientDrawable();shape.setColor(palette.dark?Color.rgb(36,36,36):Color.rgb(244,246,245));shape.setCornerRadius(dp(18));shape.setStroke(dp(1),palette.dark?Color.rgb(55,55,55):Color.rgb(222,227,224));
             card.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(palette.dark?0x22ffffff:0x16000000),shape,null));
             String name=file.optString("name","文件"),kind=file.optString("kind");boolean picture="image".equals(kind);
+            boolean folder="directory".equals(kind);
             LinearLayout row=new LinearLayout(activity);row.setGravity(Gravity.CENTER_VERTICAL);card.addView(row);
-            ImageView icon=new ImageView(activity);icon.setImageDrawable(new UiIcon(picture?"image":"file",palette.accent));icon.setPadding(dp(10),dp(10),dp(10),dp(10));android.graphics.drawable.GradientDrawable tile=new android.graphics.drawable.GradientDrawable();tile.setColor(palette.dark?Color.rgb(47,53,49):Color.rgb(229,238,232));tile.setCornerRadius(dp(12));icon.setBackground(tile);row.addView(icon,new LinearLayout.LayoutParams(dp(44),dp(44)));
+            ImageView icon=new ImageView(activity);icon.setImageDrawable(new UiIcon(folder?"folder":picture?"image":"file",palette.accent));icon.setPadding(dp(10),dp(10),dp(10),dp(10));android.graphics.drawable.GradientDrawable tile=new android.graphics.drawable.GradientDrawable();tile.setColor(palette.dark?Color.rgb(47,53,49):Color.rgb(229,238,232));tile.setCornerRadius(dp(12));icon.setBackground(tile);row.addView(icon,new LinearLayout.LayoutParams(dp(44),dp(44)));
             LinearLayout labels=new LinearLayout(activity);labels.setOrientation(LinearLayout.VERTICAL);LinearLayout.LayoutParams labelSpace=new LinearLayout.LayoutParams(0,-2,1);labelSpace.leftMargin=dp(12);labelSpace.rightMargin=dp(10);row.addView(labels,labelSpace);
             String displayName=picture&&name.matches("(?i)codex-clipboard-[a-f0-9-]+\\.(?:png|jpe?g|webp)")?"图片 "+(i+1):name;
             TextView title=label(displayName,14);title.setTypeface(null,Typeface.BOLD);title.setMaxLines(2);title.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);labels.addView(title);
             String extension=name.contains(".")?name.substring(name.lastIndexOf('.')+1).toUpperCase(java.util.Locale.ROOT):"文件";
-            String prompt=extension+" · "+(picture?"点击加载图片":"点击查看文件");
+            String prompt=folder?"电脑文件夹 · 点击查看路径":extension+" · "+(picture?"点击加载图片":"点击查看文件");
             TextView hint=label(prompt,12);hint.setTextColor(palette.muted);hint.setPadding(0,dp(4),0,0);labels.addView(hint);
             ImageView arrow=new ImageView(activity);arrow.setImageDrawable(new UiIcon("next",palette.muted));row.addView(arrow,new LinearLayout.LayoutParams(dp(16),dp(16)));
-            card.setContentDescription((picture?"加载图片：":"查看文件：")+name);
-            card.setOnClickListener(v->{card.setEnabled(false);hint.setText("正在读取…");load(api,chat,file).thenAcceptAsync(local->ui(()->{card.setEnabled(true);hint.setText(prompt);preview(local,file);}),worker).exceptionally(e->{ui(()->{card.setEnabled(true);hint.setText("读取失败 · 点击重试");});error(e);return null;});});
+            card.setContentDescription((folder?"查看文件夹路径：":picture?"加载图片：":"查看文件：")+name);
+            if(folder)card.setOnClickListener(v->showFolder(file));
+            else card.setOnClickListener(v -> openLink(api, chat, file));
             if(!file.optString("diff").isEmpty()){TextView diff=label("查看变更",13);diff.setTextColor(palette.accent);diff.setGravity(Gravity.CENTER_VERTICAL|Gravity.END);diff.setMinHeight(dp(44));diff.setOnClickListener(v->text(name+" · 变更",file.optString("diff"),null));card.addView(diff);}
             LinearLayout.LayoutParams space=new LinearLayout.LayoutParams(-1,-2);space.topMargin=dp(8);space.bottomMargin=dp(4);parent.addView(card,space);
         }
     }
+    private void addVisual(LinearLayout parent,String rowKey,JSONObject file,JSONObject visual,String chat,RemoteApi api,java.util.Map<String,VisualWidgetView> visualCache){
+        UiPalette palette=UiPalette.of(activity);
+        String title=visual.optString("title").trim();
+        if(title.isEmpty()){String labelText=file.optString("label").trim();if(!labelText.isEmpty()&&!labelText.toLowerCase(java.util.Locale.ROOT).matches(".*\\.html?$"))title=labelText;}
+        if(title.isEmpty())title="可视化图表";
+        String cacheKey=rowKey==null||rowKey.isEmpty()?"":rowKey+":"+file.optString("id");
+        VisualWidgetView widget=cacheKey.isEmpty()||visualCache==null?null:visualCache.get(cacheKey);
+        if(widget!=null&&widget.isDarkTheme()!=palette.dark){widget.dispose();visualCache.remove(cacheKey);widget=null;}
+        if(widget==null){widget=new VisualWidgetView(activity,true);if(!cacheKey.isEmpty()&&visualCache!=null)visualCache.put(cacheKey,widget);}
+        TextView status=label("",12);status.setTextColor(palette.muted);status.setPadding(dp(4),dp(2),dp(4),dp(6));
+        final VisualWidgetView targetWidget=widget;
+        final Runnable[] reloadRef={null};
+        Runnable reload=()->{
+            if(closed||activity.isDestroyed())return;
+            if(api==null){status.setText("连接电脑后可查看图表");status.setVisibility(View.VISIBLE);return;}
+            status.setText("正在加载图表…");status.setVisibility(View.VISIBLE);status.setOnClickListener(null);
+            load(api,chat,file).thenApplyAsync(local->{try{return DocumentContent.text(local);}catch(Exception e){throw new CompletionException(e);}},worker)
+                .thenAccept(html->ui(()->{status.setVisibility(View.GONE);targetWidget.setFragment(html);}))
+                .exceptionally(e->{ui(()->{status.setText("图表加载失败 · 点击重试");status.setVisibility(View.VISIBLE);status.setOnClickListener(v->{if(reloadRef[0]!=null)reloadRef[0].run();});});return null;});
+        };
+        reloadRef[0]=reload;
+        if(widget.getFragment().isEmpty())reload.run();
+        else status.setVisibility(View.GONE);
+        View card=VisualWidgetView.wrapInlineCard(activity,title,widget,status,reload);
+        LinearLayout.LayoutParams space=new LinearLayout.LayoutParams(-1,-2);space.topMargin=dp(8);space.bottomMargin=dp(4);
+        parent.addView(card,space);
+    }
     private CompletableFuture<File> load(RemoteApi api,String chat,JSONObject ref){
+        return transfer(api, chat, ref).result;
+    }
+    private Transfer transfer(RemoteApi api, String chat, JSONObject ref) {
         String name=ref.optString("name","file").replaceAll("[^\\p{L}\\p{N}._ -]","_");if(name.length()>120)name=name.substring(name.length()-120);
         String key=api.fingerprint+":"+chat+":"+ref.optString("id");final String filename=hash(key)+"-"+name;
-        return loading.computeIfAbsent(key,k->{CompletableFuture<File> future=CompletableFuture.supplyAsync(()->{
+        Transfer transfer = loading.computeIfAbsent(key, k -> {
+            Transfer task = new Transfer();
+            task.result = CompletableFuture.supplyAsync(() -> download(api, chat, ref, filename, task), worker);
+            return task;
+        });
+        transfer.result.whenComplete((value, error) -> loading.remove(key, transfer));
+        return transfer;
+    }
+    private File download(RemoteApi api, String chat, JSONObject ref, String filename, Transfer task) {
             RemoteApi channel=api.readChannel();channels.add(channel);
             try{
-                File root=new File(activity.getCacheDir(),"previews");if(!root.isDirectory()&&!root.mkdirs())throw new IOException("无法建立文件缓存");
+                File root=new File(activity.getCacheDir(),"previews");if(!root.isDirectory()&&!root.mkdirs()&&!root.isDirectory())throw new IOException("无法建立文件缓存");
                 File local=new File(root,filename);if(local.isFile()&&System.currentTimeMillis()-local.lastModified()<60000)return local;
                 File temporary=File.createTempFile("preview-",".tmp",root);
-                try{channel.downloadTo(temporary,chat,ref.optString("id"));if(!temporary.renameTo(local))throw new IOException("保存预览失败");}finally{temporary.delete();}
-                File[] old=root.listFiles();if(old!=null){java.util.Arrays.sort(old,java.util.Comparator.comparingLong(File::lastModified).reversed());long total=0;for(int i=0;i<old.length;i++){total+=old[i].length();if(!old[i].equals(local)&&(i>=48||total>96L*1024*1024))old[i].delete();}}
+                try {
+                    channel.downloadTo(temporary, chat, ref.optString("id"), false, task);
+                    if(!temporary.renameTo(local))throw new IOException("保存预览失败");
+                } catch(Exception downloadError) {
+                    if (!filename.toLowerCase(java.util.Locale.ROOT).endsWith(".apk") && !(downloadError instanceof InterruptedIOException)
+                        && local.isFile() && local.length()>0) return local;
+                    throw downloadError;
+                } finally { temporary.delete(); }
+                File[] old=root.listFiles((dir,entry)->!entry.endsWith(".tmp"));if(old!=null){java.util.Arrays.sort(old,java.util.Comparator.comparingLong(File::lastModified).reversed());long total=0;for(int i=0;i<old.length;i++){total+=old[i].length();if(!old[i].equals(local)&&(i>=48||total>96L*1024*1024))old[i].delete();}}
                 return local;
             }catch(Exception e){throw new CompletionException(e);}finally{channels.remove(channel);channel.cancel();}
-        },worker);future.whenComplete((value,error)->ui(()->loading.remove(k,future)));return future;});
     }
     private static String hash(String key){try{byte[] bytes=java.security.MessageDigest.getInstance("SHA-256").digest(key.getBytes(StandardCharsets.UTF_8));StringBuilder out=new StringBuilder();for(byte b:bytes)out.append(String.format(java.util.Locale.ROOT,"%02x",b&255));return out.toString();}catch(Exception e){throw new IllegalStateException(e);}}
-    private Bitmap decode(File file,int edge){BitmapFactory.Options options=new BitmapFactory.Options();options.inJustDecodeBounds=true;BitmapFactory.decodeFile(file.getPath(),options);if(options.outWidth<1||options.outHeight<1)return null;options.inSampleSize=1;while(Math.max(options.outWidth,options.outHeight)/options.inSampleSize>edge)options.inSampleSize*=2;options.inJustDecodeBounds=false;return BitmapFactory.decodeFile(file.getPath(),options);}
+    static Bitmap decode(File file,int edge){BitmapFactory.Options options=new BitmapFactory.Options();options.inJustDecodeBounds=true;BitmapFactory.decodeFile(file.getPath(),options);if(options.outWidth<1||options.outHeight<1)return null;options.inSampleSize=1;while(Math.max(options.outWidth,options.outHeight)/options.inSampleSize>edge)options.inSampleSize*=2;options.inJustDecodeBounds=false;return BitmapFactory.decodeFile(file.getPath(),options);}
     private void preview(File local,JSONObject ref){
         String kind=ref.optString("kind"),name=ref.optString("name");
         String lower=name.toLowerCase(java.util.Locale.ROOT);
         String extension=lower.contains(".")?lower.substring(lower.lastIndexOf('.')+1):"";
+        if (extension.equals("apk")) {
+            fileDialog(name, null, local);
+            return;
+        }
         if(java.util.Arrays.asList("xlsx","pptx","odt","ods","odp","rtf","csv","tsv","zip").contains(extension)){worker.execute(()->{try{String html=OfficeContent.preview(local,extension);ui(()->office(local,html));}catch(Exception e){ui(()->document(local,"此文件暂时无法预览，可从左上角菜单选择其他应用打开。",false));}});return;}
         if(lower.endsWith(".docx")||lower.endsWith(".doc")){worker.execute(()->{try{String value=WordContent.preview(local);ui(()->office(local,value));}catch(Exception e){ui(()->document(local,"此 Word 文档暂时无法预览，可从左上角菜单选择其他应用打开。",false));}});return;}
         if(lower.endsWith(".md")||lower.endsWith(".markdown")||lower.endsWith(".svg")||lower.endsWith(".mmd")||lower.endsWith(".mermaid")){worker.execute(()->{try{String value=DocumentContent.text(local);String rendered=lower.endsWith(".svg")?"```svg\n"+value+"\n```":lower.endsWith(".mmd")||lower.endsWith(".mermaid")?"```mermaid\n"+value+"\n```":value;ui(()->markdown(local,rendered));}catch(Exception e){error(e);}});return;}
-        if("image".equals(kind)){worker.execute(()->{try{Bitmap bitmap=decode(local,2400);if(bitmap==null)throw new IOException("图片格式暂不支持");ui(()->imagePreview(local,name,bitmap));}catch(Exception e){error(e);}});}
+        if("image".equals(kind)){worker.execute(()->{try{Bitmap bitmap=decode(local,2400);if(bitmap==null)throw new IOException("图片格式暂不支持");ui(()->imagePreview(local,bitmap,null,null));}catch(Exception e){error(e);}});}
         else if("text".equals(kind))worker.execute(()->{try{String value=DocumentContent.text(local);ui(()->{if(extension.equals("html")||extension.equals("htm"))document(local,android.text.Html.fromHtml(value,android.text.Html.FROM_HTML_MODE_COMPACT).toString(),false);else document(local,value,false);});}catch(Exception e){ui(()->document(local,"文件内容过大，可从左上角菜单保存或使用其他应用打开。",false));}});
         else if(name.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf"))pdf(local,name);
         else document(local,"文件已读取，可从左上角菜单保存到本地或使用其他应用打开。",false);
     }
-    private void imagePreview(File local,String name,Bitmap bitmap){
-        int width=previewWidth();int height=Math.min((int)(activity.getResources().getDisplayMetrics().heightPixels*.72f),Math.max(dp(100),Math.round(width*bitmap.getHeight()/(float)bitmap.getWidth())));
-        ZoomImage image=new ZoomImage(activity,bitmap);image.setMinimumHeight(0);image.setContentDescription("图片，双指缩放，双击放大");previewCard(local,image,width,height);
+    void draftImage(String title, Bitmap bitmap, Runnable remove) {
+        imagePreview(null, bitmap, title, remove);
+    }
+    private void imagePreview(File local, Bitmap bitmap, String title, Runnable remove) {
+        int width = previewWidth();
+        int height = Math.min((int)(activity.getResources().getDisplayMetrics().heightPixels * .72f),
+            Math.max(dp(100), Math.round(width * bitmap.getHeight() / (float) bitmap.getWidth())));
+        ZoomImage image = new ZoomImage(activity, bitmap);
+        image.setMinimumHeight(0);
+        image.setContentDescription("图片，双指缩放，双击放大");
+        previewCard(local, image, width, height, null, title, remove);
     }
     private int previewWidth(){return Math.min(dp(420),activity.getResources().getDisplayMetrics().widthPixels-dp(32));}
     private void previewCard(File local,View content,int width,int height){
-        UiPalette palette=UiPalette.of(activity);Dialog dialog=new Dialog(activity);dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        FrameLayout card=new FrameLayout(activity);android.graphics.drawable.GradientDrawable background=new android.graphics.drawable.GradientDrawable();background.setColor(palette.dark?Color.rgb(35,35,35):Color.rgb(250,251,250));background.setCornerRadius(dp(24));card.setBackground(background);card.setClipToOutline(true);card.addView(content,new FrameLayout.LayoutParams(-1,-1));
-        ImageButton close=overlay("close","关闭预览");FrameLayout.LayoutParams closeSpace=new FrameLayout.LayoutParams(dp(36),dp(36),Gravity.TOP|Gravity.END);closeSpace.setMargins(dp(8),dp(8),dp(8),dp(8));card.addView(close,closeSpace);close.setOnClickListener(v->dialog.dismiss());
-        ImageButton more=overlay("more","预览选项");FrameLayout.LayoutParams moreSpace=new FrameLayout.LayoutParams(dp(36),dp(36),Gravity.TOP|Gravity.START);moreSpace.setMargins(dp(8),dp(8),dp(8),dp(8));card.addView(more,moreSpace);more.setOnClickListener(v->previewMenu(local,more));
-        dialog.setContentView(card);android.view.Window window=dialog.getWindow();if(window!=null){window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));window.setGravity(Gravity.CENTER);window.setDimAmount(.45f);}dialog.show();if(window!=null)window.setLayout(width,height);
+        previewCard(local,content,width,height,null);
+    }
+    private void previewCard(File local,View content,int width,int height,Runnable cleanup){
+        previewCard(local, content, width, height, cleanup, null, null);
+    }
+    private void previewCard(File local, View content, int width, int height, Runnable cleanup, String title, Runnable remove) {
+        UiKit ui = new UiKit(activity, UiPalette.of(activity));
+        Dialog dialog = ui.fullscreenDialog();
+        Window window = dialog.getWindow();
+        if (window == null) return;
+        window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        FrameLayout shade = new FrameLayout(activity);
+        shade.setBackgroundColor(0x73000000);
+        shade.setOnClickListener(v -> dialog.dismiss());
+        FrameLayout card = new FrameLayout(activity);
+        android.graphics.drawable.GradientDrawable background = ui.rounded(ui.surface(35, 35, 35), 24);
+        card.setBackground(background);
+        card.setClipToOutline(true);
+        card.setClickable(true);
+        card.addView(content, new FrameLayout.LayoutParams(-1, -1));
+        shade.addView(card, new FrameLayout.LayoutParams(width, height, Gravity.CENTER));
+        ImageButton close = overlay("close", "关闭预览");
+        ImageButton more = overlay("more", "预览选项");
+        for (ImageButton button : new ImageButton[]{close, more}) {
+            int side = button == more ? Gravity.START : Gravity.END;
+            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(dp(36), dp(36), Gravity.TOP | side);
+            params.setMargins(dp(8), dp(8), dp(8), dp(8));
+            card.addView(button, params);
+        }
+        close.setOnClickListener(v -> dialog.dismiss());
+        int originalFlags = window.getDecorView().getSystemUiVisibility();
+        Runnable toggle = () -> {
+            boolean full = !card.isSelected();
+            card.setSelected(full);
+            background.setCornerRadius(full ? 0 : dp(24));
+            card.setLayoutParams(new FrameLayout.LayoutParams(full ? -1 : width, full ? -1 : height, Gravity.CENTER));
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                window.setDecorFitsSystemWindows(!full);
+                WindowInsetsController controller = window.getInsetsController();
+                if (controller != null && full) {
+                    controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                    controller.hide(WindowInsets.Type.systemBars());
+                } else if (controller != null) controller.show(WindowInsets.Type.systemBars());
+            } else {
+                window.getDecorView().setSystemUiVisibility(full ? View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION : originalFlags);
+            }
+        };
+        more.setOnClickListener(v -> previewMenu(local, more, dialog, card.isSelected(), toggle, title, remove));
+        if (cleanup != null) dialog.setOnDismissListener(d -> cleanup.run());
+        dialog.setContentView(shade);
+        dialog.show();
     }
     private ImageButton overlay(String icon,String description){ImageButton button=new ImageButton(activity);button.setImageDrawable(new UiIcon(icon,Color.WHITE));button.setPadding(dp(9),dp(9),dp(9),dp(9));android.graphics.drawable.GradientDrawable background=new android.graphics.drawable.GradientDrawable();background.setColor(0x99000000);background.setShape(android.graphics.drawable.GradientDrawable.OVAL);button.setBackground(background);button.setContentDescription(description);return button;}
     private void text(String name,String value,File local){TextView content=label(value,13);content.setTypeface(Typeface.MONOSPACE);content.setTextIsSelectable(true);content.setPadding(dp(16),dp(12),dp(16),dp(12));HorizontalScrollView horizontal=new HorizontalScrollView(activity);horizontal.addView(content);ScrollView scroll=new ScrollView(activity);scroll.addView(horizontal);AlertDialog.Builder dialog=new AlertDialog.Builder(activity).setTitle(name).setView(scroll).setPositiveButton("关闭",null);if(local!=null)dialog.setNeutralButton("其他应用打开",(d,w)->external(local));dialog.show();}
@@ -97,8 +363,7 @@ final class ChatFiles {
     }
     private void markdown(File local,String source){
         RichMessageView web=new RichMessageView(activity,source,false);
-        web.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener(){public void onViewAttachedToWindow(View view){}public void onViewDetachedFromWindow(View view){web.dispose();}});
-        previewCard(local,web,previewWidth(),(int)(activity.getResources().getDisplayMetrics().heightPixels*.72f));
+        previewCard(local,web,previewWidth(),(int)(activity.getResources().getDisplayMetrics().heightPixels*.72f),web::dispose);
     }
     void saveGenerated(String name,String base64){worker.execute(()->{try{byte[] bytes=android.util.Base64.decode(base64,android.util.Base64.DEFAULT);if(bytes.length>12*1024*1024)throw new IOException("图形文件过大");File root=new File(activity.getCacheDir(),"previews");root.mkdirs();File target=new File(root,java.util.UUID.randomUUID()+"-"+name);try(FileOutputStream output=new FileOutputStream(target)){output.write(bytes);}ui(()->save(target));}catch(Exception error){error(error);}});}
     File writeExport(String name,String content) throws IOException {
@@ -136,7 +401,7 @@ final class ChatFiles {
             if(bytes==null)throw new IOException("图片链接跳转次数过多");boolean svg=mime.toLowerCase(java.util.Locale.ROOT).contains("svg");String extension=svg?"svg":mime.contains("png")?"png":mime.contains("webp")?"webp":mime.contains("gif")?"gif":"jpg";
             File root=new File(activity.getCacheDir(),"previews");root.mkdirs();File target=new File(root,java.util.UUID.randomUUID()+"-image."+extension);try(FileOutputStream output=new FileOutputStream(target)){output.write(bytes);}
             if(svg){String source=new String(bytes,StandardCharsets.UTF_8);ui(()->markdown(target,"```svg\n"+source+"\n```"));}
-            else{Bitmap bitmap=decode(target,2400);if(bitmap==null)throw new IOException("图片格式暂不支持");ui(()->imagePreview(target,"图片",bitmap));}
+            else{Bitmap bitmap=decode(target,2400);if(bitmap==null)throw new IOException("图片格式暂不支持");ui(()->imagePreview(target,bitmap,null,null));}
         }catch(Exception error){error(error);}});
     }
     private void office(File local,String body){
@@ -150,17 +415,55 @@ final class ChatFiles {
             +"h1,h2,h3,h4,h5,h6{line-height:1.45;margin:1.1em 0 .55em;font-weight:650}h1{font-size:25px}h2{font-size:22px}h3{font-size:19px}h4,h5,h6{font-size:17px}p{margin:.45em 0;white-space:pre-wrap}"
             +".wide{overflow-x:auto;width:100%;margin:14px 0 18px;padding-bottom:6px;overscroll-behavior-x:contain}table{border-collapse:collapse;font-size:14px;min-width:100%;width:max-content;line-height:1.65}td,th{border:1px solid "+border+";padding:10px 12px;min-width:96px;max-width:280px;vertical-align:top;white-space:normal;overflow-wrap:anywhere}th{font-weight:650;background:"+(p.dark?"#343a36":"#e6eee8")+"}.word-table td{min-width:100px;max-width:300px}.word-table p{margin:0 0 .35em;text-indent:0!important}"
             +"pre{overflow-x:auto;padding:14px;border-radius:12px;background:"+(p.dark?"#191d1a":"#eef2ef")+";white-space:pre;font:13px/1.65 monospace}code{font-family:monospace}p code,td code,th code{padding:2px 4px;border-radius:4px;background:"+(p.dark?"#353b36":"#e9efeb")+"}pre code{padding:0;background:none}blockquote{margin:10px 0;border-left:3px solid "+border+";padding:4px 12px;color:"+(p.dark?"#b6bfb8":"#606b63")+"}.gap{height:6px}.list{padding-left:10px}.link{color:"+(p.dark?"#a8d4b6":"#245840")+"}.fraction{display:inline-flex;vertical-align:middle;flex-direction:column;text-align:center;line-height:1.3;padding:0 3px}.fraction>span:first-child{border-bottom:1px solid currentColor}.prose{white-space:pre-wrap;font:inherit}section{border:1px solid "+border+";border-radius:16px;padding:14px;margin:12px 0}caption{font-size:12px;caption-side:bottom;padding:10px}sup,sub{font-size:75%}</style></head><body>"+body+"</body></html>";
-        web.loadDataWithBaseURL(null,html,"text/html","UTF-8",null);web.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener(){public void onViewAttachedToWindow(View v){}public void onViewDetachedFromWindow(View v){web.stopLoading();web.destroy();}});previewCard(local,web,previewWidth(),(int)(activity.getResources().getDisplayMetrics().heightPixels*.72f));
+        web.loadDataWithBaseURL(null,html,"text/html","UTF-8",null);
+        previewCard(local,web,previewWidth(),(int)(activity.getResources().getDisplayMetrics().heightPixels*.72f),()->{
+            web.stopLoading();
+            if(web.getParent() instanceof ViewGroup parent)parent.removeView(web);
+            web.destroy();
+        });
     }
     private void pdf(File local,String name){
         int width=previewWidth(),height=(int)(activity.getResources().getDisplayMetrics().heightPixels*.72f);
         FrameLayout body=new FrameLayout(activity);TextView status=label("正在加载…",13);status.setGravity(Gravity.CENTER);
         PdfPages pages=new PdfPages(activity,local,width,status);body.addView(new PdfZoom(activity,pages),new FrameLayout.LayoutParams(-1,-1));body.addView(status,new FrameLayout.LayoutParams(-1,-1));previewCard(local,body,width,height);
     }
-    private void previewMenu(File local,View anchor){
-        UiPalette palette=UiPalette.of(activity);LinearLayout panel=new LinearLayout(activity);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(6),dp(6),dp(6),dp(6));android.graphics.drawable.GradientDrawable shape=new android.graphics.drawable.GradientDrawable();shape.setColor(palette.dark?Color.rgb(43,43,43):Color.rgb(250,251,250));shape.setCornerRadius(dp(18));panel.setBackground(shape);panel.setClipToOutline(true);final PopupWindow[] popup={null};
-        String[] labels={"保存到本地","其他应用打开"};for(int i=0;i<labels.length;i++){final boolean save=i==0;LinearLayout row=new LinearLayout(activity);row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(12),0,dp(12),0);ImageView icon=new ImageView(activity);icon.setImageDrawable(new UiIcon(save?"download":"file",palette.accent));row.addView(icon,new LinearLayout.LayoutParams(dp(20),dp(20)));TextView title=label(labels[i],14);title.setGravity(Gravity.CENTER_VERTICAL);title.setPadding(dp(12),0,0,0);row.addView(title,new LinearLayout.LayoutParams(0,dp(46),1));row.setContentDescription(labels[i]);row.setOnClickListener(v->{popup[0].dismiss();if(save)save(local);else external(local);});panel.addView(row);}
-        popup[0]=AnchoredMenu.below(activity,anchor,panel,dp(220));
+    private void previewMenu(File local, View anchor, Dialog dialog, boolean fullscreen, Runnable toggle, String title, Runnable remove) {
+        UiKit ui = new UiKit(activity, UiPalette.of(activity));
+        LinearLayout panel = ui.vertical();
+        panel.setPadding(dp(6), dp(6), dp(6), dp(6));
+        panel.setBackground(ui.rounded(ui.surface(43, 43, 43), 18));
+        panel.setClipToOutline(true);
+        PopupWindow[] popup = new PopupWindow[1];
+        if (title != null) {
+            TextView info = ui.text(title, 12, ui.muted);
+            info.setPadding(dp(12), dp(6), dp(12), dp(6));
+            panel.addView(info);
+        }
+        class Menu {
+            void add(String text, String symbol, Runnable action) {
+                LinearLayout row = new LinearLayout(activity);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(12), 0, dp(12), 0);
+                ImageView icon = new ImageView(activity);
+                icon.setImageDrawable(new UiIcon(symbol, ui.accent));
+                row.addView(icon, new LinearLayout.LayoutParams(dp(20), dp(20)));
+                TextView label = label(text, 14);
+                label.setGravity(Gravity.CENTER_VERTICAL);
+                label.setPadding(dp(12), 0, 0, 0);
+                row.addView(label, new LinearLayout.LayoutParams(0, dp(46), 1));
+                row.setContentDescription(text);
+                row.setOnClickListener(v -> { popup[0].dismiss(); action.run(); });
+                panel.addView(row);
+            }
+        }
+        Menu menu = new Menu();
+        menu.add(fullscreen ? "退出全屏" : "全屏查看", "expand", toggle);
+        if (remove != null) menu.add("移除附件", "close", () -> { dialog.dismiss(); remove.run(); });
+        if (local != null) {
+            menu.add("保存到本地", "download", () -> save(local));
+            menu.add("其他应用打开", "file", () -> external(local));
+        }
+        popup[0] = AnchoredMenu.below(activity, anchor, panel, dp(220));
     }
     private void save(File local){
         activity.getSharedPreferences("previewExport",Context.MODE_PRIVATE).edit().putString("file",local.getName()).apply();
@@ -175,7 +478,7 @@ final class ChatFiles {
     private String mime(File local){Uri uri=new Uri.Builder().scheme("content").authority(activity.getPackageName()+".previews").appendPath(local.getName()).build();return activity.getContentResolver().getType(uri);}
     private void external(File local){Uri uri=new Uri.Builder().scheme("content").authority(activity.getPackageName()+".previews").appendPath(local.getName()).build();String mime=activity.getContentResolver().getType(uri);Intent intent=new Intent(Intent.ACTION_VIEW).setDataAndType(uri,mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);intent.setClipData(ClipData.newRawUri("文件",uri));try{activity.startActivity(Intent.createChooser(intent,"打开文件"));}catch(ActivityNotFoundException e){Toast.makeText(activity,"手机尚未安装支持此格式的查看器",Toast.LENGTH_LONG).show();}}
     void close(){closed=true;for(RemoteApi channel:channels)channel.cancel();worker.shutdownNow();}
-    private static final class ZoomImage extends View {
+    static final class ZoomImage extends View {
         final Bitmap bitmap;final Paint paint=new Paint(3);final ScaleGestureDetector pinch;final GestureDetector gestures;float zoom=1,x,y,lastX,lastY;
         ZoomImage(Activity context,Bitmap bitmap){super(context);this.bitmap=bitmap;setMinimumHeight(Math.round(380*getResources().getDisplayMetrics().density));pinch=new ScaleGestureDetector(context,new ScaleGestureDetector.SimpleOnScaleGestureListener(){public boolean onScale(ScaleGestureDetector detector){zoom=Math.max(1,Math.min(6,zoom*detector.getScaleFactor()));if(zoom==1)x=y=0;invalidate();return true;}});gestures=new GestureDetector(context,new GestureDetector.SimpleOnGestureListener(){public boolean onDown(MotionEvent e){return true;}public boolean onDoubleTap(MotionEvent e){zoom=zoom>1?1:2.5f;x=y=0;invalidate();return true;}});}
         protected void onDraw(Canvas canvas){float fit=Math.min(getWidth()/(float)bitmap.getWidth(),getHeight()/(float)bitmap.getHeight());canvas.save();canvas.translate(getWidth()/2f+x,getHeight()/2f+y);canvas.scale(fit*zoom,fit*zoom);canvas.drawBitmap(bitmap,-bitmap.getWidth()/2f,-bitmap.getHeight()/2f,paint);canvas.restore();}

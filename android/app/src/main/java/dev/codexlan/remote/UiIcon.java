@@ -12,6 +12,33 @@ final class UiIcon extends Drawable {
     @Override public void draw(Canvas canvas) {
         canvas.save(); canvas.translate(getBounds().left, getBounds().top); canvas.scale(getBounds().width()/24f, getBounds().height()/24f);
         switch (name) {
+            case "compact":
+                path.reset();
+                path.moveTo(4,3); path.lineTo(4,16); path.quadTo(4,20,8,20); path.lineTo(10,20);
+                path.moveTo(14,4); path.lineTo(16,4); path.quadTo(20,4,20,8); path.lineTo(20,21);
+                canvas.drawPath(path,paint);
+                line(canvas,2,5,4,3); line(canvas,4,3,6,5);
+                line(canvas,18,19,20,21); line(canvas,20,21,22,19);
+                line(canvas,8.5f,10,15.5f,10); line(canvas,8.5f,14,13,14);
+                break;
+            case "chevron": line(canvas,9,5,16,12); line(canvas,16,12,9,19); break;
+            case "infinity":
+                path.reset();
+                path.moveTo(12,12);
+                path.cubicTo(15,8,16,7,18,7);
+                path.cubicTo(24,7,24,17,18,17);
+                path.cubicTo(14,17,10,7,6,7);
+                path.cubicTo(0,7,0,17,6,17);
+                path.cubicTo(8,17,9,16,12,12);
+                canvas.drawPath(path,paint);
+                break;
+            case "edit":
+                path.reset(); path.moveTo(3,21); path.lineTo(5,15); path.lineTo(16,4);
+                path.quadTo(18,2,20,4); path.quadTo(22,6,20,8); path.lineTo(9,19);
+                path.close(); canvas.drawPath(path,paint); line(canvas,14,6,18,10); break;
+            case "terminal":
+                canvas.drawRoundRect(2,3,22,21,5,5,paint);
+                line(canvas,6,9,9,12); line(canvas,9,12,6,15); line(canvas,12,15,17,15); break;
             case "voice":line(canvas,5,10,5,14);line(canvas,8.5f,6,8.5f,18);line(canvas,12,9,12,15);line(canvas,15.5f,4,15.5f,20);line(canvas,19,10,19,14);break;
             case "plus":line(canvas,12,5,12,19);line(canvas,5,12,19,12);break;
             case "pin":path.reset();path.moveTo(8,3);path.lineTo(16,3);path.lineTo(15,11);path.lineTo(19,15);path.lineTo(5,15);path.lineTo(9,11);path.close();canvas.drawPath(path,paint);line(canvas,12,15,12,22);break;
@@ -21,7 +48,14 @@ final class UiIcon extends Drawable {
             case "download": line(canvas,12,3,12,15);line(canvas,7,10,12,15);line(canvas,12,15,17,10);line(canvas,4,16,4,21);line(canvas,4,21,20,21);line(canvas,20,21,20,16);break;
             case "close": line(canvas,6,6,18,18);line(canvas,18,6,6,18);break;
             case "more": for(int i=0;i<3;i++)canvas.drawCircle(5+i*7,12,1,paint);break;
+            case "copy":
+                canvas.drawRoundRect(8,8,21,21,3,3,paint);
+                path.reset();path.moveTo(5,16);path.quadTo(3,16,3,13);
+                path.lineTo(3,6);path.quadTo(3,3,6,3);path.lineTo(13,3);
+                path.quadTo(16,3,16,5);canvas.drawPath(path,paint);break;
             case "file": path.reset();path.moveTo(7,3);path.lineTo(14,3);path.lineTo(19,8);path.lineTo(19,21);path.lineTo(5,21);path.lineTo(5,3);path.close();canvas.drawPath(path,paint);line(canvas,14,3,14,8);line(canvas,14,8,19,8);line(canvas,8,13,16,13);line(canvas,8,17,14,17);break;
+            case "clipboard": canvas.drawRoundRect(5,5,19,21,2.5f,2.5f,paint);canvas.drawRoundRect(9,2.5f,15,6.5f,1.2f,1.2f,paint);line(canvas,8.5f,11.5f,15.5f,11.5f);line(canvas,8.5f,15.5f,13.5f,15.5f);break;
+            case "camera": canvas.drawRoundRect(3,7,21,20,3,3,paint);path.reset();path.moveTo(8,7);path.lineTo(10,4);path.lineTo(15,4);path.lineTo(17,7);path.close();canvas.drawPath(path,paint);canvas.drawCircle(12,13.5f,3.2f,paint);break;
             case "image": canvas.drawRoundRect(3,3,21,21,3,3,paint);canvas.drawCircle(8,8,1.4f,paint);line(canvas,4,18,10,12);line(canvas,10,12,14,16);line(canvas,14,16,17,13);line(canvas,17,13,21,17);break;
             case "scan": line(canvas,4,9,4,4);line(canvas,4,4,9,4);line(canvas,15,4,20,4);line(canvas,20,4,20,9);line(canvas,20,15,20,20);line(canvas,20,20,15,20);line(canvas,9,20,4,20);line(canvas,4,20,4,15);line(canvas,7,12,17,12);break;
             case "bolt-filled": path.reset();path.moveTo(13,3);path.lineTo(5,13);path.lineTo(11,13);path.lineTo(9,21);path.lineTo(19,10);path.lineTo(13,10);path.close();paint.setStyle(Paint.Style.FILL);canvas.drawPath(path,paint);paint.setStyle(Paint.Style.STROKE);break;
@@ -32,6 +66,7 @@ final class UiIcon extends Drawable {
             case "send": line(canvas,12,19,12,5); line(canvas,6,11,12,5); line(canvas,12,5,18,11); break;
             case "stop": canvas.drawRoundRect(6,6,18,18,2,2,paint); break;
             case "back": line(canvas,19,12,5,12); line(canvas,5,12,11,6); line(canvas,5,12,11,18); break;
+            case "expand": line(canvas,15,4,20,4); line(canvas,20,4,20,9); line(canvas,20,4,14,10); line(canvas,9,20,4,20); line(canvas,4,20,4,15); line(canvas,4,20,10,14); break;
             case "settings": canvas.drawCircle(12,12,4,paint); canvas.drawCircle(12,12,8,paint); for(int i=0;i<8;i++){double a=i*Math.PI/4; line(canvas,12+(float)Math.cos(a)*8,12+(float)Math.sin(a)*8,12+(float)Math.cos(a)*10,12+(float)Math.sin(a)*10);} break;
             default: line(canvas,9,6,15,12); line(canvas,15,12,9,18);
         }

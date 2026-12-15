@@ -19,10 +19,61 @@ final class NetworkSettings {
         return unified;
     }
     static String restoredMode(JSONObject connection,String ui,String background){
+        if(connection!=null && valid(connection.optString("lastMode")))return connection.optString("lastMode");
         JSONObject addresses=connection==null?null:connection.optJSONObject("addresses");
         if(addresses!=null&&valid(background)&&!connection.optString("address").isEmpty()
             &&connection.optString("address").equals(addresses.optString(background)))return background;
+        if(addresses!=null&&!connection.optString("address").isEmpty()){
+            for(String mode:new String[]{ui,"natpierce","lan","easytier"}){
+                if(valid(mode)&&connection.optString("address").equals(addresses.optString(mode)))return mode;
+            }
+        }
         return valid(ui)?ui:"lan";
+    }
+    static void restoreMode(Context context, JSONObject saved) {
+        SharedPreferences prefs = preferences(context);
+        String current = prefs.getString("networkMode", "lan");
+        String mode = restoredMode(saved, current, "");
+        if (!current.equals(mode)) prefs.edit().putString("networkMode", mode).apply();
+    }
+    static boolean shouldRestoreVpn(String mode, String paused) {
+        return ("natpierce".equals(mode) || "easytier".equals(mode)) && !mode.equals(paused);
+    }
+    static boolean canRestore(Context context, String mode) {
+        SharedPreferences prefs = preferences(context);
+        return mode.equals(prefs.getString("networkMode", "lan")) && !prefs.getBoolean("paused." + mode, false)
+            && shouldRestoreVpn(mode, prefs.getString("pausedVpn", ""));
+    }
+    static void pauseVpn(Context context, String mode) {
+        preferences(context).edit().putBoolean("paused." + mode, true).apply();
+    }
+    static void resumeVpn(Context context, String mode) {
+        SharedPreferences prefs = preferences(context);
+        SharedPreferences.Editor editor = prefs.edit().remove("paused." + mode);
+        if (mode.equals(prefs.getString("pausedVpn", ""))) editor.remove("pausedVpn");
+        editor.apply();
+    }
+    static JSONObject verifiedProfile(JSONObject saved, String previous, String mode, String address) throws Exception {
+        JSONObject profiles = saved.optJSONObject("addresses");
+        if (profiles == null) profiles = new JSONObject();
+        if (valid(previous) && !saved.optString("address").isEmpty()) profiles.put(previous, saved.getString("address"));
+        profiles.put(mode, address);
+        saved.put("address", address).put("addresses", profiles).put("lastMode", mode);
+        return ConnectionHistory.remember(saved, address, mode);
+    }
+    static synchronized void saveVerified(Context context, RemoteApi original, RemoteApi candidate, String mode) throws Exception {
+        SecureSession storage = new SecureSession(context);
+        JSONObject current = storage.load();
+        if (original == null ? current != null : !ConnectionProfile.matches(current, original.address, original.fingerprint, original.token)) {
+            throw new Exception("连接已变化，请重新选择电脑");
+        }
+        if (original == null || !original.fingerprint.equals(candidate.fingerprint)) {
+            current = new JSONObject().put("fingerprint", candidate.fingerprint).put("token", candidate.token);
+        }
+        SharedPreferences prefs = preferences(context);
+        storage.save(verifiedProfile(current, prefs.getString("networkMode", "lan"), mode, candidate.address));
+        prefs.edit().putString("networkMode", mode).apply();
+        resumeVpn(context, mode);
     }
     private static boolean valid(String mode){return "lan".equals(mode)||"natpierce".equals(mode)||"easytier".equals(mode);}
 }

@@ -22,6 +22,43 @@ test('live activity exposes only visible reasoning summary and disappears when t
   state.turns[0].status='completed';assert.equal(summarizeThread(state).activity,undefined);
 });
 
+test('context compaction exposes a live mobile status with model and start time',()=>{
+  const state={latestModel:'gpt-compaction-test',turns:[{turnId:'t',status:'inProgress',turnStartedAtMs:1000,items:[
+    {type:'contextCompaction',status:'inProgress',startedAtMs:2345},
+  ]}]};
+  assert.deepEqual(summarizeThread(state).activity,{
+    label:'正在压缩上下文…',model:'gpt-compaction-test',startedAtMs:2345,
+  });
+  const items = state.turns[0].items;
+  items.push({type:'agentMessage',text:'done'});
+  assert.equal(summarizeThread(state).activity.label,'正在回复…');
+  items.pop();
+  items[0].status='completed';
+  assert.notEqual(summarizeThread(state).activity.label,'正在压缩上下文…');
+  assert.deepEqual(summarizeThread(state).turns[0].timeline, [{id:'compaction:0', type:'contextCompaction'}]);
+  items[0].completedAtMs=3456;
+  assert.notEqual(summarizeThread(state).activity.label,'正在压缩上下文…');
+  state.turns[0].status='completed';
+  assert.equal(summarizeThread(state).activity,undefined);
+});
+
+test('a summary belongs only to the current thinking phase, never to the next reply, tool or approval', () => {
+  const items = [{ type: 'reasoning', id: 'first', summary: ['visible'] }];
+  const state = { turns: [{ turnId: 't', status: 'inProgress', items }] };
+  items.push({ type: 'agentMessage', text: ' ' });
+  assert.equal(summarizeThread(state).activity.summary, 'visible');
+  items.push({ type: 'agentMessage', text: 'reply' });
+  assert.deepEqual(summarizeThread(state).activity, { label: '正在回复…' });
+  items.push({ type: 'fileChange', status: 'inProgress' });
+  assert.deepEqual(summarizeThread(state).activity, { label: '正在执行工具…' });
+  items.push({ type: 'reasoning', id: 'second', summary: ['next'] });
+  assert.equal(summarizeThread(state).activity.summary, 'next');
+  state.requests = [{ type: 'approval', id: 'a' }];
+  assert.deepEqual(summarizeThread(state).activity, { label: '等待处理审批或输入…' });
+  assert.deepEqual(summarizeThread(state).turns[0].timeline.map(row => row.type),
+    ['reasoningSummary', 'message', 'message', 'tool', 'reasoningSummary']);
+});
+
 test('desktop follow-up messages and tools retain chronological placement in live and stored projections', async () => {
   const items=[{type:'userMessage',id:'u1',content:[{type:'text',text:'first'}]}, {type:'agentMessage',id:'a1',text:'checking'},
     {type:'commandExecution',id:'c1',command:'echo ok',status:'completed',aggregatedOutput:'ok'},
@@ -120,4 +157,20 @@ test('summarizeThread reuses cached turn projections across structural-sharing p
   assert.equal(second.turns[0], first.turns[0]);
   assert.notEqual(second.turns[1], first.turns[1]);
   assert.equal(second.turns[1].agentMessages[0], 'typing more');
+});
+
+test('visible summaries retain all parts in live and saved turns without forwarding private fields',async()=>{
+  const long='段落'.repeat(11000);
+  const items=[{type:'reasoning',id:'one',summary:['first',{text:'second'}],content:['PRIVATE']},
+    {type:'reasoning',id:'two',summary:long,encryptedContent:'PRIVATE'},
+    {type:'reasoning',id:'empty',summary:[],content:['PRIVATE']}];
+  const turn={id:'t',turnId:'t',status:'inProgress',items};
+  const live=summarizeThread({turns:[turn]});
+  assert.equal(live.activity.summary,long);
+  const reader=new HistoryReader();
+  reader.rawTurns=async()=>[{...turn,status:'completed'}];
+  const [saved]=await reader.turns('thread');
+  assert.deepEqual(saved.timeline,live.turns[0].timeline);
+  assert.deepEqual(saved.timeline.map(item=>item.text),['first\nsecond',long]);
+  assert.ok(!JSON.stringify([live,saved]).includes('PRIVATE'));
 });

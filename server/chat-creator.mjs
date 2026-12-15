@@ -15,7 +15,11 @@ export class ChatCreator {
     const pending=new Map();let sequence=0;
     const fail=()=>{for(const entry of pending.values()){clearTimeout(entry.timer);entry.reject(Error(errorPrefix+'连接中断'));}pending.clear();};
     child.on('error',fail);child.on('exit',fail);child.stdin.on('error',()=>{});child.stderr.on('data',()=>{});
-    const lines=createInterface({input:child.stdout});lines.on('line',line=>{let value;try{value=JSON.parse(line);}catch{return;}if(value.method&&value.id!==undefined){child.stdin.write(JSON.stringify({id:value.id,error:{code:-32601,message:'Chat management only'}})+'\n');return;}const request=pending.get(value.id);if(!request)return;pending.delete(value.id);clearTimeout(request.timer);value.error?request.reject(Error('桌面拒绝'+errorPrefix+'操作')):request.resolve(value.result);});
+    const lines=createInterface({input:child.stdout});lines.on('line',line=>{let value;try{value=JSON.parse(line);}catch{return;}if(value.method&&value.id!==undefined){child.stdin.write(JSON.stringify({id:value.id,error:{code:-32601,message:'Chat management only'}})+'\n');return;}const request=pending.get(value.id);if(!request)return;pending.delete(value.id);clearTimeout(request.timer);if(!value.error)return request.resolve(value.result);
+      const {code,message}=value.error;
+      const reason=/active writer/i.test(message)?'会话由桌面占用，请等待实时连接恢复后重试':
+        /not found/i.test(message)?'会话不存在，请重新同步列表':'桌面拒绝操作';
+      request.reject(new Error(errorPrefix+'失败（'+code+'）：'+reason,{cause:{code,message}}));});
     const request=(method,params)=>new Promise((resolve,reject)=>{const id=++sequence,timer=setTimeout(()=>{pending.delete(id);reject(Error(errorPrefix+'回执超时，请先检查列表'));},20000);pending.set(id,{resolve,reject,timer});child.stdin.write(JSON.stringify({id,method,params})+'\n',error=>{if(error){pending.delete(id);clearTimeout(timer);reject(Error(errorPrefix+'连接不可用'));}});});
     try{
       await request('initialize',{clientInfo:{name:clientName,version:'0.5.0'},capabilities:{experimentalApi:true}});child.stdin.write('{"method":"initialized"}\n');

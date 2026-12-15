@@ -1,14 +1,36 @@
-import { open, readdir, stat } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
 const MAX_CACHE_FILES = 128;
+const MAX_PROVIDER_CACHE = 20000;
 const MAX_READ_BYTES = 8 * 1024 * 1024;
 const MAX_PLAUSIBLE_TPS = 5000;
 const MIN_DECODE_WINDOW_MS = 50;
 
 export function resolveCodexHome(override) {
   return override || process.env.CODEX_HOME || path.join(homedir(), '.codex');
+}
+
+export function resolveCodexPlusRequestLogPath(override) {
+  if (override === null || override === '') return '';
+  if (override) return override;
+  const stateDir = process.env.CODEX_PLUS_STATE_DIR || path.join(homedir(), '.codex-session-delete');
+  return path.join(stateDir, 'request-log.jsonl');
+}
+
+function extractEntryProvider(entry) {
+  if (entry?.success === false || Number(entry?.statusCode) >= 400) return '';
+  const steps = Array.isArray(entry?.route?.steps) ? entry.route.steps : [];
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    if (step?.outcome === 'answered') {
+      const candidate = String(step?.relayName || step?.relayId || '').trim();
+      if (candidate) return candidate;
+    }
+  }
+  if (steps.length && entry?.success !== true) return '';
+  return String(entry?.relayName || entry?.relayId || '').trim();
 }
 
 export function localDateKey(ms = Date.now()) {
@@ -19,11 +41,12 @@ export function localDateKey(ms = Date.now()) {
   return `${y}-${m}-${day}`;
 }
 
-function parseModelSetting(raw) {
+export function parseModelSetting(raw) {
   const value = String(raw || '').trim();
   if (!value) return { provider: '', model: '' };
   const slash = value.indexOf('/');
   if (slash > 0 && slash < value.length - 1) {
+    if (/^(?:group|auto|自动)\//i.test(value)) return { provider: '', model: value.split('/').at(-1).trim() };
     return { provider: value.slice(0, slash).trim(), model: value.slice(slash + 1).trim() };
   }
   return { provider: '', model: value };
@@ -211,6 +234,7 @@ function processRolloutLine(state, line) {
     if (!state.seenResponses.has(dedupKey)) {
       state.seenResponses.add(dedupKey);
       state.records.push({
+        responseId,
         tsMs,
         dateKey: localDateKey(tsMs),
         turnId,
@@ -224,6 +248,8 @@ function processRolloutLine(state, line) {
       const turn = getOrCreateTurn(state, turnId);
       turn.model = model;
       turn.provider = provider;
+      turn.autoRouted = autoRouted;
+      if (responseId) turn.lastResponseId = responseId;
       if (!turn.seenResponses.has(dedupKey)) {
         turn.seenResponses.add(dedupKey);
         turn.calls += 1;
@@ -315,20 +341,187 @@ export function formatTurnMetrics(turn, requestSamples = null) {
 }
 
 export class TokenStatsReader {
-  constructor({ codexHome, requestLogProvider } = {}) {
+  constructor({ codexHome, requestLogProvider, requestLogPath, providerCachePath } = {}) {
     this.codexHome = codexHome;
     this.requestLogProvider = requestLogProvider || (() => []);
+    this.requestLogPath = requestLogPath === undefined ? resolveCodexPlusRequestLogPath() : requestLogPath;
+    this.providerCachePath = providerCachePath || '';
     this.fileCache = new Map();
     this.threadFileMap = new Map();
     this.indexScannedAt = 0;
     this.dailyCache = new Map();
+    this.responseProviders = new Map();
+    this.lastRoutes = new Map();
+    this.reads = new Map();
+    this.requestLogState = { size: 0, mtimeMs: 0, remainder: '' };
+    this.providerCacheLoaded = false;
+    this.providerCacheDirty = false;
+    this.providerCacheSaving = Promise.resolve();
   }
 
   home() {
     return resolveCodexHome(this.codexHome);
   }
 
+  async ensureProviderCacheLoaded() {
+    if (this.providerCacheLoaded) return;
+    this.providerCacheLoaded = true;
+    if (!this.providerCachePath) return;
+    try {
+      const parsed = JSON.parse((await readFile(this.providerCachePath, 'utf8')).replace(/^\uFEFF/, ''));
+      const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+      for (const item of entries) {
+        if (!Array.isArray(item) || typeof item[0] !== 'string' || !item[1] || typeof item[1] !== 'object') continue;
+        const id = item[0].trim();
+        const provider = String(item[1].provider || '').trim();
+        const model = String(item[1].model || '').trim();
+        if (id && provider) {
+          this.responseProviders.set(id, { provider, model, threadId: String(item[1].threadId || '') });
+        }
+      }
+      while (this.responseProviders.size > MAX_PROVIDER_CACHE) {
+        const oldest = this.responseProviders.keys().next().value;
+        this.responseProviders.delete(oldest);
+      }
+    } catch { /* Missing or unreadable cache starts empty. */ }
+  }
+
+  scheduleProviderCacheSave() {
+    if (!this.providerCachePath || !this.providerCacheDirty) return;
+    this.providerCacheDirty = false;
+    const snapshot = JSON.stringify({
+      version: 1,
+      entries: [...this.responseProviders.entries()],
+    });
+    const target = this.providerCachePath;
+    this.providerCacheSaving = this.providerCacheSaving.catch(() => {}).then(async () => {
+      try {
+        await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+        const temp = `${target}.tmp`;
+        await writeFile(temp, snapshot, { mode: 0o600 });
+        await rename(temp, target);
+      } catch { /* Non-fatal; in-memory map remains intact. */ }
+    });
+  }
+
+  ingestRequestLogEntries(entries) {
+    if (!Array.isArray(entries) || !entries.length) return false;
+    let updated = false;
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object') continue;
+      const responseId = String(entry.finalResponseId || entry.responseId || '').trim();
+      const provider = extractEntryProvider(entry);
+      if (!provider) continue;
+      const model = parseModelSetting(entry.upstreamModel || entry.model).model;
+      const threadId = String(entry.threadId || '').trim();
+      const at = Number(entry.timestampMs || entry.startedAtMs) || Date.parse(entry.timestamp || '') || 0;
+      if (threadId && entry.success === true && at > (this.lastRoutes.get(threadId)?.at || 0)) {
+        this.lastRoutes.set(threadId, { provider, model, at });
+      }
+      if (!responseId) continue;
+      const prev = this.responseProviders.get(responseId);
+      if (prev?.threadId && threadId && prev.threadId !== threadId) continue;
+      if (!prev || prev.provider !== provider || (model && prev.model !== model)) {
+        updated = true;
+      }
+      this.responseProviders.delete(responseId);
+      this.responseProviders.set(responseId, { provider, model: model || prev?.model || '', threadId: threadId || prev?.threadId || '' });
+      while (this.responseProviders.size > MAX_PROVIDER_CACHE) {
+        const oldest = this.responseProviders.keys().next().value;
+        this.responseProviders.delete(oldest);
+      }
+    }
+    if (updated) {
+      this.providerCacheDirty = true;
+      this.dailyCache.clear();
+    }
+    return updated;
+  }
+
+  async syncRequestLogFile() {
+    if (!this.requestLogPath) return;
+    let info;
+    try { info = await stat(this.requestLogPath); } catch { return; }
+    if (info.size === this.requestLogState.size && info.mtimeMs === this.requestLogState.mtimeMs) {
+      return;
+    }
+    if (info.size < this.requestLogState.size) {
+      this.requestLogState = { size: 0, mtimeMs: 0, remainder: '' };
+    }
+    const handle = await open(this.requestLogPath, 'r');
+    const parsedEntries = [];
+    try {
+      let offset = this.requestLogState.size;
+      while (offset < info.size) {
+        const chunkSize = Math.min(MAX_READ_BYTES, info.size - offset);
+        const buffer = Buffer.allocUnsafe(chunkSize);
+        const { bytesRead } = await handle.read(buffer, 0, chunkSize, offset);
+        if (bytesRead <= 0) break;
+        offset += bytesRead;
+        const text = this.requestLogState.remainder + buffer.subarray(0, bytesRead).toString('utf8');
+        const lines = text.split(/\r?\n/);
+        this.requestLogState.remainder = lines.pop() ?? '';
+        for (const line of lines) {
+          if (!line) continue;
+          try {
+            const row = JSON.parse(line);
+            if (row && typeof row === 'object') parsedEntries.push(row);
+          } catch { /* Ignore partial or malformed line. */ }
+        }
+      }
+      if (this.requestLogState.remainder) {
+        const trimmed = this.requestLogState.remainder.trim();
+        if (trimmed.endsWith('}')) {
+          try {
+            const row = JSON.parse(trimmed);
+            if (row && typeof row === 'object') parsedEntries.push(row);
+            this.requestLogState.remainder = '';
+          } catch { /* Wait for complete line. */ }
+        }
+      }
+    } finally {
+      await handle.close();
+    }
+    this.requestLogState.size = info.size;
+    this.requestLogState.mtimeMs = info.mtimeMs;
+    this.ingestRequestLogEntries(parsedEntries);
+  }
+
+  async syncRequestLogSources() {
+    if (this.logRead) return this.logRead;
+    this.logRead = this.readRequestLogSources().finally(() => { this.logRead = null; });
+    return this.logRead;
+  }
+
+  async readRequestLogSources() {
+    await this.ensureProviderCacheLoaded();
+    await this.syncRequestLogFile();
+    const liveLogs = this.requestLogProvider() || [];
+    this.ingestRequestLogEntries(liveLogs);
+    this.scheduleProviderCacheSave();
+    return liveLogs;
+  }
+
+  resolveRecord(rec) {
+    if (!rec.autoRouted || !rec.responseId) return rec;
+    const hit = this.responseProviders.get(rec.responseId);
+    if (!hit?.provider) return rec;
+    return {
+      ...rec,
+      provider: hit.provider,
+      model: hit.model || rec.model,
+      autoRouted: false,
+    };
+  }
+
   async readFileIncremental(filePath, info) {
+    if (this.reads.has(filePath)) return this.reads.get(filePath);
+    const pending = this.readFileContents(filePath, info).finally(() => this.reads.delete(filePath));
+    this.reads.set(filePath, pending);
+    return pending;
+  }
+
+  async readFileContents(filePath, info) {
     let cached = this.fileCache.get(filePath);
     if (cached && cached.size === info.size && cached.mtimeMs === info.mtimeMs) {
       return cached.state;
@@ -456,16 +649,24 @@ export class TokenStatsReader {
   }
 
   async threadTurnMetrics(threadId) {
+    const recentLogsAll = await this.syncRequestLogSources();
     const filePath = await this.findThreadFile(threadId);
     if (!filePath) return new Map();
     let info;
     try { info = await stat(filePath); } catch { return new Map(); }
     const state = await this.readFileIncremental(filePath, info);
-    const recentLogs = (this.requestLogProvider() || []).filter(entry => String(entry?.threadId || '') === threadId);
+    const recentLogs = recentLogsAll.filter(entry => String(entry?.threadId || '') === threadId);
     const result = new Map();
     const turns = [...state.turns.values()];
     const lastTurnId = turns.at(-1)?.turnId;
     for (const turn of turns) {
+      let resolvedTurn = turn;
+      if (turn.autoRouted && turn.lastResponseId) {
+        const hit = this.responseProviders.get(turn.lastResponseId);
+        if (hit?.provider) {
+          resolvedTurn = { ...turn, provider: hit.provider, model: hit.model || turn.model };
+        }
+      }
       const samples = turn.turnId === lastTurnId
         ? recentLogs.filter(entry => {
             if (!turn.startedAtMs) return true;
@@ -473,20 +674,15 @@ export class TokenStatsReader {
             return !entryMs || entryMs >= turn.startedAtMs - 2000;
           })
         : null;
-      const formatted = formatTurnMetrics(turn, samples);
+      const formatted = formatTurnMetrics(resolvedTurn, samples);
       if (formatted) result.set(turn.turnId, formatted);
     }
     return result;
   }
 
-  async dailySummary(dateStr = localDateKey()) {
-    const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || '')) ? dateStr : localDateKey();
-    const cached = this.dailyCache.get(targetDate);
-    if (cached && Date.now() - cached.at < 15000) return cached.value;
-
-    const states = await this.scanRecentSessionFiles(targetDate);
+  summarizeStates(states, targetDate = null) {
     const summary = {
-      date: targetDate,
+      ...(targetDate ? { date: targetDate } : {}),
       totalTokens: 0,
       inputTokens: 0,
       cachedInputTokens: 0,
@@ -498,8 +694,10 @@ export class TokenStatsReader {
     const providerMap = new Map();
 
     for (const state of states) {
-      for (const rec of state.records) {
-        if (rec.dateKey !== targetDate) continue;
+      if (!state?.records) continue;
+      for (const rawRec of state.records) {
+        const rec = this.resolveRecord(rawRec);
+        if (targetDate && rec.dateKey !== targetDate) continue;
         addBucket(summary, rec);
         let pGroup = providerMap.get(rec.provider);
         if (!pGroup) {
@@ -516,6 +714,8 @@ export class TokenStatsReader {
             models: new Map(),
           };
           providerMap.set(rec.provider, pGroup);
+        } else if (!rec.autoRouted) {
+          pGroup.autoRouted = false;
         }
         addBucket(pGroup, rec);
         let mGroup = pGroup.models.get(rec.model);
@@ -555,7 +755,63 @@ export class TokenStatsReader {
       }))
       .sort((a, b) => b.totalTokens - a.totalTokens);
 
-    const value = { ...finalizeBucket(summary), providers };
+    return { ...finalizeBucket(summary), providers };
+  }
+
+  async threadSummary(threadId, dateStr = localDateKey()) {
+    await this.syncRequestLogSources();
+    const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || '')) ? dateStr : localDateKey();
+    if (!threadId) {
+      return {
+        threadId: '',
+        date: targetDate,
+        today: this.summarizeStates([], targetDate),
+        total: this.summarizeStates([], null),
+      };
+    }
+    const filePath = await this.findThreadFile(threadId);
+    if (!filePath) {
+      return {
+        threadId,
+        date: targetDate,
+        today: this.summarizeStates([], targetDate),
+        total: this.summarizeStates([], null),
+      };
+    }
+    let info;
+    try { info = await stat(filePath); } catch {
+      return {
+        threadId,
+        date: targetDate,
+        today: this.summarizeStates([], targetDate),
+        total: this.summarizeStates([], null),
+      };
+    }
+    const state = await this.readFileIncremental(filePath, info);
+    const last = state.records.at(-1);
+    const matched = this.responseProviders.get(last?.responseId);
+    const byResponse = !matched?.threadId || matched.threadId === threadId ? matched : null;
+    const recent = this.lastRoutes.get(threadId);
+    const route = recent && recent.at > (last?.tsMs || 0) ? recent : byResponse || recent;
+    return {
+      threadId,
+      date: targetDate,
+      today: this.summarizeStates([state], targetDate),
+      total: this.summarizeStates([state], null),
+      latestProvider: state.activeProviderPrefix || route?.provider || (last?.autoRouted ? '' : last?.provider || ''),
+      latestModel: state.activeBaseModel || route?.model || last?.model || '',
+      routedProvider: route?.provider || '',
+    };
+  }
+
+  async dailySummary(dateStr = localDateKey()) {
+    await this.syncRequestLogSources();
+    const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || '')) ? dateStr : localDateKey();
+    const cached = this.dailyCache.get(targetDate);
+    if (cached && Date.now() - cached.at < 15000) return cached.value;
+
+    const states = await this.scanRecentSessionFiles(targetDate);
+    const value = this.summarizeStates(states, targetDate);
     this.dailyCache.set(targetDate, { at: Date.now(), value });
     return value;
   }

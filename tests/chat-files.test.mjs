@@ -6,6 +6,16 @@ import { join } from 'node:path';
 import { fileReference, messageFiles, findChatFile, readChatFile, openChatFile } from '../server/chat-files.mjs';
 import { turnTimeline } from '../server/turn-timeline.mjs';
 
+test('desktop download links, escaped paths and line links resolve to the same scoped Windows file',()=>{
+  const files=messageFiles('[下载](</C:/我的 目录/build+15.apk>) [同一个](/C%3A/我的%20目录/build+15.apk)');
+  assert.equal(files.length,1);
+  assert.equal(files[0].path,'C:\\我的 目录\\build+15.apk');
+  assert.equal(files[0].id,fileReference('C:/我的 目录/build+15.apk').id);
+  assert.equal(fileReference('/D:/app/test.java:12:2').id,fileReference('D:/app/test.java').id);
+  assert.equal(fileReference('file:///C:/a%20b/test.apk').id,fileReference('C:/a b/test.apk').id);
+  for(const target of ['/C:/secrets/private.txt','/C:/a:extra.txt','/C:%2F.ssh%2Fkey.txt','/%5Cserver/share/a.apk','//C:/a.apk'])assert.equal(fileReference(target),null);
+});
+
 test('Codex file citations become deduplicated file cards and retain path restrictions',()=>{
   const text=String.raw`已处理完成。 :codex-file-citation{path="C:\Temp\报告.docx" purpose="output"} [报告](C:/Temp/报告.docx)`;
   const files=messageFiles(text);assert.equal(files.length,1);assert.equal(files[0].name,'报告.docx');
@@ -37,4 +47,27 @@ test('file handles and reads are scoped to references and recheck resolved priva
   await mkdir(join(root,'secrets'));await writeFile(join(root,'secrets','private.txt'),'secret');
   try{await symlink(join(root,'secrets'),join(root,'public'),process.platform==='win32'?'junction':'dir');}catch(e){if(['EPERM','EACCES'].includes(e.code))return;throw e;}
   await assert.rejects(readChatFile(fileReference('public/private.txt'),root),{status:403});
+});
+
+
+test('inline visualize directives become HTML visual file references while respecting path safety',()=>{
+  const text='先看图示：\n\uE200visualize\uE202{"path":"D:/Program Files/Codex/visualizations/2026/12/07/demo/event-ops-and-exclusion.html","mode":"wide","title":"事件关系"}\uE201\n后续说明。';
+  const files=messageFiles(text);
+  assert.equal(files.length,1);
+  assert.equal(files[0].name,'event-ops-and-exclusion.html');
+  assert.equal(files[0].kind,'text');
+  assert.deepEqual(files[0].visual,{title:'事件关系',mode:'wide'});
+
+  const deduped=messageFiles(`[chart](C:/Temp/chart.htm)\n\uE200visualize\uE202{"path":"C:/Temp/chart.htm","mode":"wide"}\uE201`);
+  assert.equal(deduped.length,1);
+  assert.deepEqual(deduped[0].visual,{mode:'wide'});
+
+  assert.equal(messageFiles('\uE200visualize\uE202{"path":"C:/Temp/.env.html"}\uE201').length,0);
+  assert.equal(messageFiles('\uE200visualize\uE202{"path":"C:/Temp/secrets/card.html"}\uE201').length,0);
+  assert.equal(messageFiles('\uE200visualize\uE202{"path":"C:/Temp/script.js"}\uE201').length,0);
+  assert.equal(messageFiles('\uE200visualize\uE202not-json\uE201').length,0);
+
+  const rows=turnTimeline([{type:'agentMessage',phase:'commentary',text}]);
+  assert.equal(rows[0].files.length,1);
+  assert.deepEqual(rows[0].files[0].visual,{title:'事件关系',mode:'wide'});
 });

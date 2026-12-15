@@ -232,7 +232,7 @@ final class ModelPickerController {
             ui.toast("此模型未提供思考强度");
             return;
         }
-        final JSONArray efforts = ModelPresentation.sliderEfforts(available, current.optString("effort"));
+        final JSONArray efforts = ModelPresentation.sliderEfforts(available, current.optString("effort"), model.optString("defaultEffort"));
         String effort = current.optString("effort", model.optString("defaultEffort"));
         int initial = 0;
         for (int i = 0; i < efforts.length(); i++) {
@@ -242,8 +242,8 @@ final class ModelPickerController {
         dismiss();
         LinearLayout panel = ui.vertical();
         panel.setPadding(ui.dp(12), ui.dp(6), ui.dp(12), ui.dp(8));
-        GradientDrawable background = ui.rounded(ui.surface(42, 42, 42), 22);
-        background.setStroke(Math.max(1, ui.dp(1)), ui.surface(65, 65, 65));
+        GradientDrawable background = ui.rounded(ui.palette.dark ? 0xff29292c : Color.WHITE, 20);
+        background.setStroke(Math.max(1, ui.dp(1)), ui.palette.dark ? 0xff444449 : 0xffe6e6e9);
         panel.setBackground(background);
 
         LinearLayout heading = new LinearLayout(activity);
@@ -269,6 +269,7 @@ final class ModelPickerController {
 
         TextView strength = ui.text(ModelPresentation.effort(efforts.optString(initial)), 16, ui.surface(65, 137, 251));
         strength.setGravity(Gravity.CENTER);
+        strength.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         strength.setTextIsSelectable(false);
         strength.setPadding(0, 0, 0, 0);
         heading.addView(strength, new LinearLayout.LayoutParams(0, ui.dp(34), 1));
@@ -280,37 +281,40 @@ final class ModelPickerController {
         heading.addView(reset, new LinearLayout.LayoutParams(ui.dp(34), ui.dp(34)));
         panel.addView(heading);
 
-        TextView modelName = ui.text(ModelPresentation.name(model.optString("displayName", model.optString("model"))) + " ›", 13, ui.surface(191, 191, 191));
+        String displayName = ModelPresentation.compactName(model.optString("displayName", model.optString("model")));
+        TextView modelName = ui.text(displayName + "  ›", 14, ui.palette.dark ? 0xffd3d5db : 0xff51565f);
         modelName.setGravity(Gravity.CENTER);
         modelName.setPadding(0, 0, 0, 0);
         modelName.setTextIsSelectable(false);
         modelName.setSingleLine(true);
         modelName.setEllipsize(TextUtils.TruncateAt.END);
         modelName.setContentDescription("选择模型");
-        panel.addView(modelName, new LinearLayout.LayoutParams(-1, ui.dp(22)));
+        panel.addView(modelName, new LinearLayout.LayoutParams(-1, ui.dp(30)));
 
         final EffortSlider[] sliderView = {null};
         Runnable style = () -> {
             int progress = sliderView[0] == null ? confirmed[0] : sliderView[0].getProgress();
-            boolean ultra = "ultra".equals(efforts.optString(progress));
-            strength.setTextColor(ultra ? ui.surface(176, 121, 255) : ui.surface(65, 137, 251));
+            String selectedEffort = efforts.optString(progress);
+            int accent = PowerLabel.effortColor(selectedEffort, ui.palette.dark);
+            strength.setText(ModelPresentation.effort(selectedEffort));
+            strength.setTextColor(accent);
             lightning.setImageDrawable(new UiIcon(
                 fast[0] ? "bolt-filled" : "bolt",
-                fast[0] ? (ultra ? ui.surface(174, 116, 255) : ui.surface(85, 155, 255)) : ui.muted
+                fast[0] ? accent : ui.muted
             ));
             lightning.setBackground(ui.rounded(fast[0] ? ui.surface(59, 59, 59) : Color.TRANSPARENT, 10));
             lightning.setAlpha(fastTier == null ? .35f : pending[0] ? .55f : 1f);
             lightning.setContentDescription(fastTier == null
                 ? "此模型未提供快速模式"
                 : fast[0] ? "快速模式已开启，点按切换标准模式，用量更多" : "标准模式，点按启用快速模式，用量更多");
-            if (sliderView[0] != null) {
-                sliderView[0].ultra(ultra);
-                sliderView[0].fast(fast[0]);
-            }
+            if (sliderView[0] != null) sliderView[0].style(selectedEffort, fast[0]);
         };
 
         BiConsumer<Integer, String> submit = (index, tier) -> {
-            if (pending[0] || host.isSending() || !contextValid(threadId, client, epoch)) return;
+            if (pending[0] || host.isSending() || !contextValid(threadId, client, epoch)) {
+                sliderView[0].setProgress(confirmed[0]);
+                return;
+            }
             try {
                 JSONObject payload = new JSONObject()
                     .put("op", "model")
@@ -348,7 +352,6 @@ final class ModelPickerController {
                     },
                     () -> {
                         sliderView[0].setProgress(confirmed[0]);
-                        strength.setText(ModelPresentation.effort(efforts.optString(confirmed[0])));
                         enable.run();
                     }
                 );
@@ -357,9 +360,9 @@ final class ModelPickerController {
             }
         };
 
-        EffortSlider slider = new EffortSlider(activity, efforts.length(), initial, new EffortSlider.Listener() {
+        boolean hasPersistent = "persistent".equals(efforts.optString(efforts.length() - 1));
+        EffortSlider slider = new EffortSlider(activity, efforts.length(), initial, hasPersistent, new EffortSlider.Listener() {
             @Override public void preview(int index) {
-                strength.setText(ModelPresentation.effort(efforts.optString(index)));
                 style.run();
             }
 

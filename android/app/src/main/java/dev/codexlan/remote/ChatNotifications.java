@@ -68,9 +68,19 @@ final class ChatNotifications {
             JSONObject alert = alerts.getJSONObject(i); String thread = alert.getString("threadId");
             if (alert.getString("kind").equals("result")) {
                 String tag = "result:" + computer + ":" + thread + ":" + alert.getString("turnId"); if (!posted.add(tag)) continue;
+                boolean completed = "completed".equals(alert.optString("status"));
+                String reason = alert.optString("failureReason");
+                if (reason.isEmpty() && "failed".equals(alert.optString("status"))) reason = "failed";
+                String title = completed ? "Codex 任务已完成" : "Codex 任务已停止";
+                String text = completed ? "点击查看对应聊天" : "任务已被中断，点击查看聊天";
+                if (!reason.isEmpty()) {
+                    title = "Codex · " + MobileState.failureTitle(reason);
+                    text = alert.optString("failureDetail");
+                    if (text.isEmpty()) text = MobileState.failureDetail(reason);
+                }
                 manager.notify(tag, 1, new Notification.Builder(context, resultChannel(context)).setSmallIcon(android.R.drawable.stat_notify_chat)
-                    .setContentTitle((!alert.optString("failureReason").isEmpty()||"failed".equals(alert.optString("status")))?"Codex · "+MobileState.failureTitle(alert.optString("failureReason").isEmpty()?"failed":alert.optString("failureReason")):"completed".equals(alert.optString("status"))?"Codex 任务已完成":"Codex 任务已停止")
-                    .setContentText((!alert.optString("failureReason").isEmpty()||"failed".equals(alert.optString("status")))?MobileState.failureDetail(alert.optString("failureReason").isEmpty()?"failed":alert.optString("failureReason")):"completed".equals(alert.optString("status"))?"点击查看对应聊天":"任务已被中断，点击查看聊天").setContentIntent(open(thread)).setAutoCancel(true).setVisibility(Notification.VISIBILITY_PRIVATE).build());
+                    .setContentTitle(title).setContentText(text).setStyle(new Notification.BigTextStyle().bigText(text))
+                    .setContentIntent(open(thread)).setAutoCancel(true).setVisibility(Notification.VISIBILITY_PRIVATE).build());
             } else {
                 JSONObject request = alert.getJSONObject("request"); String tag = "approval:" + computer + ":" + thread + ":" + request.optString("turnId") + ":" + request.get("id"); active.add(tag);
                 if (!posted.add(tag)) continue;

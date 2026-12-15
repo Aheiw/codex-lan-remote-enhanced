@@ -4,7 +4,9 @@ import {existsSync} from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {DesktopIpcClient,DEFAULT_PIPE} from './desktop-ipc.mjs';
+import {visibleSummary} from './turn-timeline.mjs';
 import {attachmentInput} from './attachment-input.mjs';
+import {taskFailureDetail} from './task-failure.mjs';
 
 export function createDesktopClient(options) {
   return existsSync(DEFAULT_PIPE) ? new DesktopIpcClient(options) : new ModernDesktopClient(options);
@@ -12,6 +14,27 @@ export function createDesktopClient(options) {
 export function normalizeTurn(turn) {
   return {...turn,turnId:turn.turnId||turn.id,turnStartedAtMs:turn.turnStartedAtMs??(turn.startedAt?turn.startedAt*1000:undefined),status:turn.status?.type||turn.status,items:turn.items||[]};
 }
+function preserveSummary(previous, item) {
+  if (previous?.type === item.type && item.type === 'commandExecution' && previous.command && !item.command) {
+    item = {...item, command:previous.command};
+  }
+  if (previous?.type === item.type && item.type === 'imageView' && previous.path && !item.path) {
+    item = {...item, path:previous.path};
+  }
+  if (item.type === 'fileChange' && previous?.changes?.length && !item.changes?.length) {
+    item = { ...item, changes: previous.changes };
+  }
+  if (item.type === 'reasoning' && previous?.type === 'reasoning' &&
+      !visibleSummary(item) && visibleSummary(previous)) {
+    item = {...item, summary:previous.summary};
+  }
+  if (previous && item && typeof item === 'object') {
+    if (previous.startedAtMs && !item.startedAtMs) item = {...item, startedAtMs: previous.startedAtMs};
+    if (previous.completedAtMs && !item.completedAtMs) item = {...item, completedAtMs: previous.completedAtMs};
+  }
+  return item;
+}
+
 export function applyNativeEvent(state,method,params) {
   if(method==='thread/settings/updated') {state.latestThreadSettings={...params.threadSettings};state.latestModel=params.threadSettings?.model;return true;}
   if(method==='thread/status/changed') {state.threadRuntimeStatus=params.status;return true;}
@@ -38,15 +61,32 @@ export function applyNativeEvent(state,method,params) {
   if(method==='turn/started'||method==='turn/completed') {
     const next=normalizeTurn(params.turn);
     if(method==='turn/started'&&next.turnStartedAtMs===undefined)next.turnStartedAtMs=Date.now();
-    if(method==='turn/completed')state.liveError=null;
+    if(method==='turn/completed'){
+      state.liveError=null;
+      if (next.status === 'failed' && !next.error && turn?.error) next.error = turn.error;
+      // Completion notifications can carry only the final assistant message.
+      // Preserve earlier user/tool items while the canonical turn is re-read.
+      if(turn?.items?.length){
+        const items=new Map(turn.items.map(item=>[item.id,item]));
+        for(const item of next.items)items.set(item.id,preserveSummary(items.get(item.id),item));
+        next.items=[...items.values()];
+      }
+    }
     if(turn){delete turn.liveError;Object.assign(turn,next);}else state.turns.push(next);
     state.turns=state.turns.slice(-50);return true;
   }
   if(!turn){turn={turnId,turnStartedAtMs:Date.now(),status:'inProgress',items:[]};state.turns.push(turn);}
   if(method==='item/started'||method==='item/completed') {
+    if (!params.item?.id) return false;
     delete turn.liveError;state.liveError=null;
-    const index=turn.items.findIndex(row=>row.id===params.item?.id);
-    if(index<0)turn.items.push(params.item);else turn.items[index]=params.item;
+    const index=turn.items.findIndex(row=>row.id===params.item.id);
+    const next = { ...params.item };
+    if (Number.isSafeInteger(params.startedAtMs) && params.startedAtMs > 0) next.startedAtMs = params.startedAtMs;
+    if (Number.isSafeInteger(params.completedAtMs) && params.completedAtMs > 0) next.completedAtMs = params.completedAtMs;
+    if (['fileChange','commandExecution','webSearch','imageView','imageGeneration','mcpToolCall','dynamicToolCall','contextCompaction'].includes(next.type)) {
+      next.status ||= method === 'item/started' ? 'inProgress' : 'completed';
+    }
+    if(index<0)turn.items.push(next);else turn.items[index]=preserveSummary(turn.items[index],next);
     return true;
   }
   let item=turn.items.find(row=>row.id===params.itemId);
@@ -56,7 +96,13 @@ export function applyNativeEvent(state,method,params) {
     item={id:params.itemId,type,text:'',summary:[],status:'inProgress'};turn.items.push(item);
   }
   if(method==='item/agentMessage/delta'){delete turn.liveError;state.liveError=null;item.text=(item.text||'')+(params.delta||'');}
-  else if(method==='item/reasoning/summaryTextDelta') {const index=params.summaryIndex||0;if(!Array.isArray(item.summary))item.summary=[];item.summary[index]=(item.summary[index]||'')+(params.delta||'');}
+  else if(method==='item/reasoning/summaryTextDelta') {
+    const index=params.summaryIndex??0;
+    if(!Array.isArray(item.summary))item.summary=typeof item.summary==='string'?[item.summary]:[];
+    const part=item.summary[index];
+    const text=typeof part==='string'?part:part?.text;
+    item.summary[index]=(typeof text==='string'?text:'')+(params.delta||'');
+  }
   else if(method==='item/reasoning/summaryPartAdded')return false;
   else if(method==='item/commandExecution/outputDelta')item.aggregatedOutput=((item.aggregatedOutput||'')+(params.delta||'')).slice(-64000);
   else return false;
@@ -64,8 +110,10 @@ export function applyNativeEvent(state,method,params) {
 }
 
 export class ModernDesktopClient extends EventEmitter {
-  constructor({controlThreadIds=[],timeoutMs=30000,descriptorPath}={}) {
+  constructor({controlThreadIds=[],timeoutMs=30000,descriptorPath,historyReader}={}) {
     super();this.controls=new Set(controlThreadIds);this.states=new Map();this.revisions=new Map();this.loads=new Map();this.settings=new Map();this.dirty=new Set();this.timeoutMs=timeoutMs;this.requestLogs=[];this.metricsFetchedAt=0;
+    this.historyReader=historyReader;
+    this.watching=new Set();
     this.descriptorPath=descriptorPath||path.join(process.env.LOCALAPPDATA,'CodexLAN','secrets','live-bridge.local.json');
     this.initialized=false;this.closed=false;this.cursor=0;this.clientId=randomUUID();
   }
@@ -73,8 +121,43 @@ export class ModernDesktopClient extends EventEmitter {
     this.endpoint=JSON.parse(await readFile(this.descriptorPath,'utf8'));
     if(!/^http:\/\/127\.0\.0\.1:\d+$/.test(this.endpoint.origin)||typeof this.endpoint.token!=='string')throw Error('本机实时桥地址无效');
     const health=await this.http('/health');if(!health.ready)throw Error('Codex++ 实时聊天兼容桥尚未就绪');
+    this.archiveAvailable=health.methods?.includes('thread/archive')===true;
+    this.historyEditAvailable=health.methods?.includes('lan/history-edit')===true;
     this.queueResumeAvailable=Array.isArray(health.methods)&&health.methods.includes('thread/queue/start');
     this.initialized=true;this.closed=false;void this.poll();
+    this.proxyTimer=setInterval(()=>void this.refreshProxyStatus(),1200);
+    this.proxyTimer.unref();
+  }
+  // Read the same loopback helper as Codex++'s /proxy-status route. A renderer
+  // reload is not required, even when another extension prevents hot reload.
+  async refreshProxyStatus() {
+    if (!this.initialized || this.closed || this.readingProxy || !this.watching.size) return;
+    this.readingProxy=true;
+    try {
+      const response=await fetch('http://127.0.0.1:57321/proxy-status',{
+        method:'POST',headers:{'content-type':'application/json'},body:'{}',redirect:'error',signal:AbortSignal.timeout(2000),
+      });
+      if (!response.ok) return;
+      const data=await response.json();
+      if(this.closed || !this.initialized || data?.status!=='ok' || !Array.isArray(data.requests))return;
+      this.publishRequests(data.requests);
+    } catch { /* The helper is optional. Previously reported phases expire on the bridge. */ }
+    finally { this.readingProxy=false; }
+  }
+  publishRequests(requests) {
+    const observedAtMs=Date.now();
+    for(const conversationId of this.watching) {
+      const matches=requests.filter(item=>String(item?.threadId || '').replace(/^local:/,'').trim()===conversationId);
+      const request=matches[0];
+      const last=Array.isArray(request?.attemptDetails) ? request.attemptDetails.at(-1) : null;
+      const status=request ? {
+        phase:String(request.phase || '').slice(0,32), model:String(request.model || '').slice(0,180),
+        startedAtMs:Number(request.startedAtMs)||0, autoRetries:Number(request.autoRetries)||0,
+        attempts:Number(request.attempts)||0, estimatedOutputTokens:Number(request.estimatedOutputTokens)||0,
+        additional:matches.length-1, lastError:taskFailureDetail({error:last?.code || last?.message}).slice(0,80),
+      } : null;
+      this.emit('proxyStatus',{conversationId,status,observedAtMs});
+    }
   }
   async http(route,body) {
     const response=await fetch(this.endpoint.origin+route,{method:body===undefined?'GET':'POST',headers:{authorization:'Bearer '+this.endpoint.token,...body===undefined?{}:{'content-type':'application/json'}},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(this.timeoutMs+2000),redirect:'error'});
@@ -86,6 +169,7 @@ export class ModernDesktopClient extends EventEmitter {
   guard(id){if(!this.controls.has(id))throw Error('此聊天未授权手机控制');}
   async followThread(id){
     await this.http('/watch',{threadId:id,following:true,clientId:this.clientId});
+    this.watching.add(id);
     let resumed=await this.rpc('thread/read',{threadId:id,includeTurns:false});
     if(['notLoaded','unloaded'].includes(resumed.thread?.status?.type))resumed=await this.rpc('thread/resume',{threadId:id,excludeTurns:true});
     this.captureSettings(id,resumed);
@@ -94,11 +178,39 @@ export class ModernDesktopClient extends EventEmitter {
     this.states.set(id,{id,cwd:thread.cwd,turns:[],requests:[],threadRuntimeStatus:thread.status,latestThreadSettings:this.settings.get(id),latestModel:this.settings.get(id)?.model});
     await this.refresh(id);
   }
+  async archiveThread(id){
+    this.guard(id);
+    // A sidebar action can target an unopened chat. Watch it without resuming it.
+    const temporary=!this.watching.has(id);
+    if(temporary)await this.http('/watch',{threadId:id,following:true,clientId:this.clientId});
+    try{
+      await this.rpc('thread/archive',{threadId:id});
+      return {id,archived:true};
+    }finally{
+      if(temporary&&!this.watching.has(id))await this.http('/watch',{threadId:id,following:false,clientId:this.clientId}).catch(()=>{});
+    }
+  }
   captureSettings(id,response){
     const settings=response.threadSettings||response.settings||{};
     const previous=this.settings.get(id)||{};
     const model=settings.model||response.model||response.thread?.model;
     if(model)this.settings.set(id,{...previous,...settings,model,reasoningEffort:settings.reasoningEffort??settings.effort??response.reasoningEffort??response.thread?.reasoningEffort??previous.reasoningEffort,effort:settings.effort??settings.reasoningEffort??response.reasoningEffort??response.thread?.reasoningEffort??previous.effort,serviceTier:settings.serviceTier??response.serviceTier??previous.serviceTier??'default'});
+  }
+  async refreshCompletedTurn(id,turnId){
+    const state=this.states.get(id);
+    const result=await this.rpc('thread/turns/list',{threadId:id,limit:1,sortDirection:'desc',itemsView:'full'});
+    let latest=result.data?.[0];
+    if(latest?.id!==turnId)return;
+    if(latest.localItems && this.historyReader?.rawTurns){
+      [latest]=await this.historyReader.rawTurns(id,1);
+    }
+    if(this.states.get(id)!==state || latest?.id!==turnId || !latest.items?.length)return;
+    const turn=state.turns.find(row=>row.turnId===turnId);
+    if(!turn || normalizeTurn(latest).status!==turn.status)return;
+    if (latest.error) turn.error = latest.error;
+    const streamed=new Map(turn.items.map(item=>[item.id,item]));
+    turn.items=latest.items.map(item=>preserveSummary(streamed.get(item.id),item));
+    this.publish(id);
   }
   async refresh(id){
     if(this.loads.has(id))return this.loads.get(id);
@@ -106,8 +218,19 @@ export class ModernDesktopClient extends EventEmitter {
       let result;
       try{result=await this.rpc('thread/turns/list',{threadId:id,limit:50,sortDirection:'desc',itemsView:'full'});}
       catch(error){if(!/not materialized yet.*before first user message/.test(error.message))throw error;result={data:[]};}
+      const rows=result.data||[];
+      if(rows.some(turn=>turn.localItems)&&this.historyReader?.rawTurns){
+        const saved=await this.historyReader.rawTurns(id,rows.length).catch(()=>[]);
+        const byId = new Map(saved.map(turn => [turn.id, turn]));
+        for (const turn of rows) if (turn.localItems) {
+          const stored = byId.get(turn.id);
+          turn.items = stored?.items || [];
+          if (stored?.error && turn.status === 'failed') turn.error = stored.error;
+        }
+      }
       const state=this.states.get(id);if(!state)return;
       state.turns=(result.data||[]).slice().reverse().map(normalizeTurn);
+      state.canonicalWindow=true;
       state.latestThreadSettings=this.settings.get(id)||state.latestThreadSettings;
       // A native roundtrip completed against the desktop-owned app-server.
       this.publish(id);
@@ -115,22 +238,38 @@ export class ModernDesktopClient extends EventEmitter {
     })().finally(()=>this.loads.delete(id));
     this.loads.set(id,operation);return operation;
   }
-  publish(id){
+  publish(id, urgent = false){
     const state=this.states.get(id);if(!state||this.closed)return;
     const revision=(this.revisions.get(id)||0)+1;this.revisions.set(id,revision);
-    this.emit('threadState',{conversationId:id,change:{type:'snapshot',revision,conversationState:state}});
+    this.emit('threadState',{conversationId:id,urgent,change:{type:'snapshot',revision,conversationState:state}});
   }
   flush(){if(this.flushTimer)return;this.flushTimer=setTimeout(()=>{this.flushTimer=null;for(const id of this.dirty)this.publish(id);this.dirty.clear();},75);this.flushTimer.unref();}
   async poll(){
     if(this.closed)return;
     try{
       const batch=await this.http('/events?after='+this.cursor);this.cursor=batch.cursor;
+      const transitions = new Set();
       for(const event of batch.events||[]){
-        const id=event.params?.threadId,state=this.states.get(id);if(!state)continue;
+        const id=event.params?.threadId,state=this.states.get(id);
+        if(!state)continue;
+        if(event.method==='lan/refresh'||event.method==='thread/reverted'){void this.refreshAfterEdit(id).catch(()=>{});continue;}
         if(event.method==='thread/settings/updated')this.captureSettings(id,event.params);
         if(event.method==='thread/queue/changed'){void this.refreshQueue(id).catch(()=>{});continue;}
-        if(applyNativeEvent(state,event.method,event.params)){this.dirty.add(id);this.flush();}
+        if(applyNativeEvent(state,event.method,event.params)){
+          const type = event.params.item?.type;
+          if ((event.method === 'item/started' || event.method === 'item/completed') &&
+              ['commandExecution','fileChange','imageView','contextCompaction'].includes(type)) transitions.add(id);
+          this.dirty.add(id);
+          if(event.method==='turn/completed'){
+            void this.refreshCompletedTurn(id,event.params.turn.id||event.params.turn.turnId).catch(()=>{});
+          }
+        }
       }
+      for (const id of transitions) {
+        this.dirty.delete(id);
+        this.publish(id, true);
+      }
+      if (this.dirty.size) this.flush();
       if(batch.gap||!this.checkedAt||Date.now()-this.checkedAt>5000){
         this.checkedAt=Date.now();const health=await this.http('/health');if(!health.ready)throw Error('Codex 实时桥已离线');
         // Repair missed notifications after an interrupted page/RPC connection.
@@ -141,9 +280,14 @@ export class ModernDesktopClient extends EventEmitter {
         void this.http('/usage-metrics').then(res=>{if(Array.isArray(res?.requestLogs))this.requestLogs=res.requestLogs;}).catch(()=>{});
       }
     }catch(error){if(!this.closed){this.initialized=false;this.emit('transportError',error);this.emit('disconnected');}return;}
-    this.pollTimer=setTimeout(()=>void this.poll(),180);this.pollTimer.unref();
+    const active = [...this.states.values()].some(state => state.turns.at(-1)?.status === 'inProgress');
+    this.pollTimer=setTimeout(()=>void this.poll(),active ? 60 : 180);this.pollTimer.unref();
   }
-  async loadHistory(id){await this.refresh(id);return{loaded:true};}
+  // followThread already loads the canonical snapshot and the queue.
+  async loadHistory(id){
+    if(!this.states.has(id))throw Error('桌面未加载此会话');
+    return {loaded:true};
+  }
   async readModelSettings(id){return this.settings.get(id)||{};}
   async updateModelSettings(id,model,effort,{serviceTier}={}){
     this.guard(id);
@@ -155,6 +299,23 @@ export class ModernDesktopClient extends EventEmitter {
     return{applied:actual?.model===model&&actual?.reasoningEffort===effort};
   }
   async startTurn(id,text,{attachments=[],input}={}){this.guard(id);return this.rpc('turn/start',{threadId:id,input:Array.isArray(input)&&input.length?input:attachmentInput(text,attachments)});}
+  async refreshAfterEdit(id) {
+    // A read started before a history replacement can still be in flight.
+    const pending = this.loads.get(id);
+    if (pending) await pending.catch(() => {});
+    if (!this.closed && this.states.has(id)) await this.refresh(id);
+  }
+  async editHistory(id, {turnId, messageId, latestTurnId, text}) {
+    this.guard(id);
+    if (!this.historyEditAvailable) throw Error('电脑端暂不支持历史消息编辑');
+    try {
+      const result = await this.rpc('lan/history-edit', {threadId:id, turnId, messageId, latestTurnId, text});
+      if (!result?.accepted) throw Error('电脑尚未确认编辑结果，请同步后检查');
+    } finally {
+      // Re-read on uncertain delivery as well. Never retry a revert automatically.
+      await this.refreshAfterEdit(id).catch(() => this.emit('protocolMismatch', {conversationId:id}));
+    }
+  }
   async steerTurn(id,text,{attachments=[],input}={}){this.guard(id);const turn=this.states.get(id)?.turns.at(-1);return this.rpc('turn/steer',{threadId:id,input:Array.isArray(input)&&input.length?input:attachmentInput(text,attachments),...(turn?.status==='inProgress'?{expectedTurnId:turn.turnId}:{})});}
 
   async interruptTurn(id,turnId){this.guard(id);return this.rpc('turn/interrupt',{threadId:id,turnId});}
@@ -202,6 +363,15 @@ export class ModernDesktopClient extends EventEmitter {
   async replyFileApproval(){throw Error('当前兼容模式请在电脑处理审批');}
   async replyUserInput(){throw Error('当前兼容模式请在电脑处理原生问题卡片');}
   recentRequests(){return this.requestLogs||[];}
-  unfollowThread(id){this.states.delete(id);if(this.initialized)void this.http('/watch',{threadId:id,following:false,clientId:this.clientId}).catch(()=>{});}
-  close(){if(this.closed)return;this.closed=true;this.initialized=false;clearTimeout(this.pollTimer);clearTimeout(this.flushTimer);for(const id of this.states.keys())void this.http('/watch',{threadId:id,following:false,clientId:this.clientId}).catch(()=>{});this.states.clear();}
+  unfollowThread(id){this.watching.delete(id);this.states.delete(id);if(this.initialized)void this.http('/watch',{threadId:id,following:false,clientId:this.clientId}).catch(()=>{});}
+  close(){
+    if(this.closed)return;
+    this.closed=true;
+    this.initialized=false;
+    clearInterval(this.proxyTimer);
+    clearTimeout(this.pollTimer);
+    clearTimeout(this.flushTimer);
+    for(const id of this.watching)void this.http('/watch',{threadId:id,following:false,clientId:this.clientId}).catch(()=>{});
+    this.states.clear();
+  }
 }

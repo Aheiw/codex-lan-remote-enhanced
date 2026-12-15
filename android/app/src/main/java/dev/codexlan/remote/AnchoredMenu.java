@@ -26,6 +26,9 @@ final class AnchoredMenu {
         int top=Math.max(frame.top+margin,Math.min(below+height>frame.bottom-margin?point[1]-height-margin:below,frame.bottom-height-margin));popup.update(left,top,popup.getWidth(),height);
     }
     static PopupWindow show(Activity activity,View anchor,View content,int desiredWidth,boolean input){
+        return show(activity, anchor, content, desiredWidth, input, anchor);
+    }
+    static PopupWindow show(Activity activity,View anchor,View content,int desiredWidth,boolean input,View windowParent){
         float density=activity.getResources().getDisplayMetrics().density;int margin=Math.round(12*density),gap=Math.round(8*density);
         View decor=activity.getWindow().getDecorView();Rect frame=new Rect();decor.getWindowVisibleDisplayFrame(frame);
         int width=Math.min(desiredWidth,frame.width()-margin*2),maxHeight=Math.max(1,frame.height()-margin*2);
@@ -36,7 +39,7 @@ final class AnchoredMenu {
         int top=Math.max(frame.top+margin,Math.min(above?point[1]-height-gap:below,frame.bottom-height-margin));
         PopupWindow popup=new PopupWindow(content,width,height,true);popup.setBackgroundDrawable(new ColorDrawable(android.graphics.Color.TRANSPARENT));popup.setElevation(12*density);popup.setOutsideTouchable(true);popup.setAnimationStyle(0);
         popup.setInputMethodMode(input?PopupWindow.INPUT_METHOD_NEEDED:PopupWindow.INPUT_METHOD_NOT_NEEDED);popup.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-        popup.showAtLocation(anchor,Gravity.TOP|Gravity.LEFT,left,top);content.setPivotX(Math.max(0,Math.min(width,point[0]+anchor.getWidth()/2f-left)));content.setPivotY(Math.max(0,Math.min(height,point[1]+anchor.getHeight()/2f-top)));
+        popup.showAtLocation(windowParent,Gravity.TOP|Gravity.LEFT,left,top);content.setPivotX(Math.max(0,Math.min(width,point[0]+anchor.getWidth()/2f-left)));content.setPivotY(Math.max(0,Math.min(height,point[1]+anchor.getHeight()/2f-top)));
         if(android.animation.ValueAnimator.areAnimatorsEnabled()){content.setAlpha(0);content.setScaleX(.82f);content.setScaleY(.82f);content.animate().alpha(1).scaleX(1).scaleY(1).setDuration(200).setInterpolator(new android.view.animation.DecelerateInterpolator()).start();}
         return popup;
     }

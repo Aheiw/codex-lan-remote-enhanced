@@ -4,6 +4,93 @@ import org.json.*;
 import static org.junit.Assert.*;
 
 public class MobileStateTest {
+    @Test public void historyEditOnlyTargetsSavedUserMessagesInTheSameIdleChat() throws Exception {
+        JSONObject first = new JSONObject().put("type","user").put("id","u1").put("text","**原文**").put("editable",true);
+        JSONObject followUp = new JSONObject().put("type","user").put("id","u2").put("text","追问").put("editable",true).put("startedAtMs",2500);
+        JSONObject reply = new JSONObject().put("type","message").put("id","r").put("text","**回复**");
+        JSONObject turn = new JSONObject().put("id","t").put("startedAtMs",1000).put("status","completed")
+            .put("timeline",new JSONArray().put(first).put(followUp).put(reply));
+        JSONObject chat = new JSONObject().put("id","c").put("ready",true).put("writable",true).put("historyEditSupported",true)
+            .put("turns",new JSONArray().put(turn));
+        java.util.List<ChatRows.Row> rows = ChatRows.build(chat);
+        assertEquals(1000,rows.get(0).data.getLong("startedAtMs"));
+        assertEquals(2500,rows.get(1).data.getLong("startedAtMs"));
+        assertEquals("**原文**",ChatRows.userText(rows.get(0).data.getString("text")));
+        assertFalse(ChatRows.canEditHistory(chat, rows.get(2).data));
+        JSONObject target = rows.get(1).data;
+        assertTrue(ChatRows.canEditHistory(chat,target));
+        assertFalse(ChatRows.canEditHistory(chat.put("activeTurnId","t"),target));
+        assertFalse(ChatRows.canEditHistory(chat.put("activeTurnId","").put("runtimeStatus","active"),target));
+        assertFalse(ChatRows.canEditHistory(chat.put("runtimeStatus","idle").put("writable",false),target));
+        assertFalse(ChatRows.canEditHistory(chat.put("writable",true).put("historyEditSupported",false),target));
+        assertFalse(ChatRows.canEditHistory(chat.put("historyEditSupported",true).put("id","other"),target));
+        followUp.put("text","已被替换");
+        assertFalse(ChatRows.canEditHistory(chat.put("id","c"),target));
+    }
+    @Test public void summariesStayBetweenTheirOwnToolsAndRepliesWhenTurnFinishes()throws Exception{
+        String longPart="段落".repeat(11000);
+        JSONArray timeline=new JSONArray().put(new JSONObject().put("type","user").put("text","ask"))
+            .put(new JSONObject().put("type","reasoningSummary").put("text","first"))
+            .put(new JSONObject().put("type","tool"))
+            .put(new JSONObject().put("type","reasoningSummary").put("text",longPart))
+            .put(new JSONObject().put("type","message").put("text","answer"));
+        JSONObject turn=new JSONObject().put("id","t").put("timeline",timeline);
+        JSONObject chat=new JSONObject().put("id","chat").put("turns",new JSONArray().put(turn));
+        for(String status:new String[]{"inProgress","completed"}){
+            turn.put("status",status);
+            java.util.List<ChatRows.Row> rows=ChatRows.build(chat);
+            assertEquals("summaries",rows.get(1).type);
+            JSONArray parts=rows.get(1).data.getJSONArray("parts");
+            assertEquals(1,parts.length());
+            assertEquals("first",parts.getString(0));
+            assertEquals("tool",rows.get(2).type);
+            assertEquals("summaries",rows.get(3).type);
+            assertEquals(longPart,rows.get(3).data.getJSONArray("parts").getString(0));
+            assertNotEquals(rows.get(1).key,rows.get(3).key);
+            assertEquals("message",rows.get(4).type);
+        }
+    }
+    @Test public void summaryKeepsItsKeyAcrossDeltasAndNeverRepeatsBelowAReply() throws Exception {
+        JSONArray timeline = new JSONArray().put(new JSONObject().put("type", "reasoningSummary").put("id", "r").put("text", "one"));
+        JSONObject turn = new JSONObject().put("id", "t").put("status", "inProgress").put("timeline", timeline);
+        JSONObject activity = new JSONObject().put("label", "正在思考…").put("summary", "one");
+        JSONObject chat = new JSONObject().put("id", "chat").put("ready", true).put("activeTurnId", "t")
+            .put("turns", new JSONArray().put(turn)).put("activity", activity);
+        java.util.List<ChatRows.Row> rows = ChatRows.build(chat);
+        assertEquals(1, rows.size());
+        assertTrue(rows.get(0).data.getBoolean("live"));
+        String key = rows.get(0).key;
+        timeline.getJSONObject(0).put("text", "one more");
+        timeline.put(new JSONObject().put("type", "reasoningSummary").put("id", "r2").put("text", "two"));
+        timeline.put(new JSONObject().put("type", "message").put("text", " "));
+        rows = ChatRows.build(chat);
+        assertEquals(1, rows.size());
+        assertEquals(key, rows.get(0).key);
+        assertEquals(2, rows.get(0).data.getJSONArray("parts").length());
+        assertTrue(rows.get(0).data.getBoolean("live"));
+        timeline.put(new JSONObject().put("type", "message").put("text", "reply"));
+        rows = ChatRows.build(chat);
+        assertEquals(2, rows.size());
+        assertFalse(rows.get(0).data.getBoolean("live"));
+        assertEquals("message", rows.get(1).type);
+        timeline.put(new JSONObject().put("type", "user").put("text", "follow up"));
+        timeline.put(new JSONObject().put("type", "reasoningSummary").put("id", "r3").put("text", "three"));
+        rows = ChatRows.build(chat);
+        assertEquals(4, rows.size());
+        assertTrue(rows.get(3).data.getBoolean("live"));
+        assertNotEquals(key, rows.get(3).key);
+        for (String label : new String[]{"等待处理审批或输入…", "正在执行工具…", "网络或连接波动，正在自动重试…"}) {
+            activity.put("label", label);
+            rows = ChatRows.build(chat);
+            assertEquals(label, rows.get(4).data.getString("label"));
+            assertFalse(rows.get(4).data.has("summary"));
+            assertFalse(rows.get(3).data.getBoolean("live"));
+        }
+        chat.put("activeTurnId", "");
+        turn.put("status", "completed");
+        assertEquals(key, ChatRows.build(chat).get(0).key);
+        assertFalse(ChatRows.build(chat).get(3).data.getBoolean("live"));
+    }
     @Test public void onlyTheLastAssistantMessageOfAnActiveTurnUsesTypewriterPresentation()throws Exception{
         JSONArray timeline=new JSONArray().put(new JSONObject().put("id","a").put("type","message").put("text","Earlier"))
             .put(new JSONObject().put("id","b").put("type","message").put("text","Growing"));
@@ -12,6 +99,30 @@ public class MobileStateTest {
         java.util.List<ChatRows.Row> rows=ChatRows.build(thread);assertFalse(rows.get(0).data.optBoolean("streaming"));assertTrue(rows.get(1).data.optBoolean("streaming"));
         turn.put("status","completed");rows=ChatRows.build(thread);assertFalse(rows.get(1).data.optBoolean("streaming"));
         assertFalse(timeline.getJSONObject(1).has("streaming"));
+    }
+    @Test public void messagesThatBecomeEmptyAfterDisplayFilteringDoNotLeaveBlankCards()throws Exception{
+        JSONArray timeline=new JSONArray()
+            .put(new JSONObject().put("id","blank").put("type","message").put("text"," "))
+            .put(new JSONObject().put("id","visual-only").put("type","message").put("text","\uE200visualize\uE202{\"path\":\"C:/Temp/chart.html\"}\uE201"))
+            .put(new JSONObject().put("id","citation-only").put("type","message").put("text",":codex-file-citation{path=\"C:/Temp/report.pdf\" purpose=\"output\"}"));
+        JSONObject thread=new JSONObject().put("id","chat").put("turns",new JSONArray().put(new JSONObject().put("id","turn").put("status","completed").put("timeline",timeline)));
+        assertTrue(ChatRows.build(thread).isEmpty());
+    }
+    @Test public void desktopActivityLabelsAndBalanceKeepTheirMeaning() throws Exception {
+        JSONObject edit = new JSONObject().put("toolType", "fileChange").put("status", "inProgress");
+        assertEquals("正在编辑文件", ChatRows.toolLabel(edit));
+        edit.put("status", "completed").put("fileName", "computer-files.mjs").put("changeCount", 1);
+        assertEquals("已编辑 computer-files.mjs", ChatRows.toolLabel(edit));
+        assertEquals("已编辑 3 个文件", ChatRows.toolLabel(edit.put("changeCount", 3)));
+        assertEquals("编辑失败 3 个文件", ChatRows.toolLabel(edit.put("status", "failed")));
+        JSONObject usage = new JSONObject().put("currentProvider", "测试").put("primary", new JSONObject().put("remainingPercent", 90));
+        assertEquals("测试 --", UsagePresentation.balanceBadgeText(usage));
+        JSONObject balance = new JSONObject().put("amount", 0).put("currency", "USD");
+        usage.put("balance", balance);
+        assertEquals("余额 $0.00", UsagePresentation.balanceBadgeText(usage));
+        balance.put("amount", 12.34).put("currency", "CNY");
+        assertEquals("余额 ¥12.34", UsagePresentation.balanceBadgeText(usage));
+        assertEquals("余额 --", UsagePresentation.balanceBadgeText(new JSONObject().put("currentProvider", "").put("primary", usage.get("primary"))));
     }
     @Test public void encryptedHistoryWrapsOnlySmallKeyAndRoundtripsLargeChineseHistory()throws Exception{
         byte[] plain=("历史记录与公式、SVG、附件。".repeat(20000)).getBytes(java.nio.charset.StandardCharsets.UTF_8);
@@ -305,9 +416,19 @@ public class MobileStateTest {
     }
     @Test public void desktopSliderUsesFiveStopsButRetainsAnAlreadySelectedMax() throws Exception {
         JSONArray efforts=new JSONArray("[\"low\",\"medium\",\"high\",\"xhigh\",\"max\",\"ultra\"]");
-        JSONArray visible=ModelPresentation.sliderEfforts(efforts,"medium");assertEquals(5,visible.length());assertEquals("ultra",visible.getString(4));
-        assertEquals(6,ModelPresentation.sliderEfforts(efforts,"max").length());
-        assertEquals(3,ModelPresentation.sliderEfforts(new JSONArray("[\"low\",\"high\",\"max\"]"),"low").length());
+        JSONArray visible=ModelPresentation.sliderEfforts(efforts,"medium","medium");assertEquals(5,visible.length());assertEquals("ultra",visible.getString(4));
+        assertEquals(6,ModelPresentation.sliderEfforts(efforts,"max","medium").length());
+        assertEquals(6,ModelPresentation.sliderEfforts(efforts,"ultra","max").length());
+        assertEquals(3,ModelPresentation.sliderEfforts(new JSONArray("[\"low\",\"high\",\"max\"]"),"low","high").length());
+    }
+    @Test public void persistentHasItsOwnLastStopAndKeepsItsProtocolName() throws Exception {
+        JSONArray available = new JSONArray("[\"low\",\"persistent\",\"high\",\"max\",\"ultra\"]");
+        JSONArray slider = ModelPresentation.sliderEfforts(available, "persistent", "high");
+        assertEquals("[\"low\",\"high\",\"ultra\",\"persistent\"]", slider.toString());
+        assertEquals("persistent", ModelPresentation.effort(slider.getString(3)));
+        assertEquals("6.3 Astra（公益2）", ModelPresentation.compactName("GPT-6.3-Astra（公益2）"));
+        assertEquals("6.3 Astra（公益2）", ModelPresentation.compactName("公益2/gpt-6.3-astra"));
+        assertEquals("vendor/custom-model", ModelPresentation.compactName("vendor/custom-model"));
     }
     @Test public void officialModelLabelsKeepUltraDistinctAndUseCatalogSpeed(){
         assertEquals("GPT-6.1 Sol",ModelPresentation.name("GPT-6.1-Sol"));
@@ -406,14 +527,21 @@ public class MobileStateTest {
         thread.put("ready",false);for(ChatRows.Row row:ChatRows.build(thread))assertNotEquals("activity",row.type);
         thread.put("ready",true).put("activeTurnId","");for(ChatRows.Row row:ChatRows.build(thread))assertNotEquals("activity",row.type);
     }
-    @Test public void toolsShareOneGroupPerTurnWithoutDroppingRepliesOrFollowups() throws Exception {
+    @Test public void toolsRetainOrderAndIndependentUpdatesAroundRepliesAndFollowups() throws Exception {
         JSONObject turn=new JSONObject("{\"id\":\"t\",\"timeline\":[{\"id\":\"u\",\"type\":\"user\",\"text\":\"ask\"},{\"id\":\"a\",\"type\":\"message\",\"text\":\"checking\"},{\"id\":\"x\",\"type\":\"tool\",\"output\":\"one\"},{\"id\":\"f\",\"type\":\"user\",\"text\":\"followup\"},{\"id\":\"y\",\"type\":\"tool\",\"output\":\"two\"},{\"id\":\"z\",\"type\":\"message\",\"text\":\"done\"}]}");
         JSONObject thread=new JSONObject().put("id","chat").put("turns",new JSONArray().put(turn));
         java.util.List<ChatRows.Row> rows=ChatRows.build(thread);
-        assertEquals(5,rows.size());assertEquals("tools",rows.get(2).type);assertEquals(2,rows.get(2).data.getJSONArray("items").length());
-        assertEquals("followup",rows.get(3).data.getString("text"));assertEquals("done",rows.get(4).data.getString("text"));
-        String signature=rows.get(2).signature;turn.getJSONArray("timeline").getJSONObject(4).put("output","changed");
-        java.util.List<ChatRows.Row> changed=ChatRows.build(thread);assertEquals(rows.get(2).key,changed.get(2).key);assertNotEquals(signature,changed.get(2).signature);assertEquals(rows.get(0).signature,changed.get(0).signature);
+        assertEquals(6, rows.size());
+        assertEquals("tool", rows.get(2).type);
+        assertEquals("one", rows.get(2).data.getString("output"));
+        assertEquals("followup", rows.get(3).data.getString("text"));
+        assertEquals("two", rows.get(4).data.getString("output"));
+        assertEquals("done", rows.get(5).data.getString("text"));
+        turn.getJSONArray("timeline").getJSONObject(4).put("output","changed");
+        java.util.List<ChatRows.Row> changed = ChatRows.build(thread);
+        assertEquals(rows.get(4).key, changed.get(4).key);
+        assertNotEquals(rows.get(4).signature, changed.get(4).signature);
+        assertEquals(rows.get(2).signature, changed.get(2).signature);
     }
     @Test public void rowProjectionKeepsOldHistoryAndApprovalWithoutMixingToolGroups() throws Exception {
         JSONArray turns=new JSONArray();for(int i=0;i<120;i++)turns.put(new JSONObject().put("id","t"+i).put("timeline",new JSONArray().put(new JSONObject().put("id","u").put("type","user").put("text","message "+i)).put(new JSONObject().put("id","tool").put("type","tool"))));
@@ -546,7 +674,7 @@ public class MobileStateTest {
         JSONObject user=new JSONObject().put("id","u").put("type","user").put("files",new JSONArray().put(picture));
         JSONObject change=new JSONObject().put("id","f").put("type","tool").put("toolType","fileChange").put("files",new JSONArray().put(new JSONObject().put("id","source").put("diff","+new")));
         JSONObject thread=new JSONObject().put("id","chat").put("turns",new JSONArray().put(new JSONObject().put("id","turn").put("timeline",new JSONArray().put(user).put(change))));
-        java.util.List<ChatRows.Row> rows=ChatRows.build(thread);assertEquals("user",rows.get(0).type);assertEquals("image",rows.get(0).data.getJSONArray("files").getJSONObject(0).getString("id"));assertEquals("tools",rows.get(1).type);assertEquals(2,rows.size());assertEquals("+new",rows.get(1).data.getJSONArray("items").getJSONObject(0).getJSONArray("files").getJSONObject(0).getString("diff"));
+        java.util.List<ChatRows.Row> rows=ChatRows.build(thread);assertEquals("user",rows.get(0).type);assertEquals("image",rows.get(0).data.getJSONArray("files").getJSONObject(0).getString("id"));assertEquals("tool",rows.get(1).type);assertEquals(2,rows.size());assertEquals("+new",rows.get(1).data.getJSONArray("files").getJSONObject(0).getString("diff"));
         JSONObject turn=thread.getJSONArray("turns").getJSONObject(0),reply=new JSONObject().put("id","reply").put("type","message").put("text","done").put("phase","final_answer").put("files",new JSONArray().put(picture));turn.getJSONArray("timeline").put(reply);turn.put("status","inProgress");assertNull(ChatRows.build(thread).get(2).data.optJSONArray("files"));turn.put("status","completed");assertEquals(1,ChatRows.build(thread).get(2).data.getJSONArray("files").length());
     }
     @Test public void updatesOnlyAutoPromptMajorMinorAndRespectIgnoredVersion() throws Exception {
@@ -706,6 +834,7 @@ public class MobileStateTest {
                 .put("id", "t1")
                 .put("status", "failed")
                 .put("failureReason", "network")
+                .put("failureDetail", "连接 api.example.test 超时（ETIMEDOUT）")
                 .put("startedAtMs", 100L)
                 .put("timeline", new JSONArray().put(new JSONObject().put("type", "user").put("text", "跑一下")))));
 
@@ -714,6 +843,7 @@ public class MobileStateTest {
         assertEquals("notice", rows.get(1).type);
         assertTrue(rows.get(1).data.getBoolean("error"));
         assertEquals("网络异常，任务已中断", rows.get(1).data.getString("title"));
+        assertEquals("连接 api.example.test 超时（ETIMEDOUT）", rows.get(1).data.getString("detail"));
         assertEquals("网络异常，任务已中断", MobileState.turnStopSummary(failedThread));
 
         JSONObject interruptedThread = new JSONObject()
@@ -807,5 +937,62 @@ public class MobileStateTest {
 
         assertEquals("229 tok/s · 首 token 5.0s · 缓存命中 93.1% · 上下文 2.9%", UsagePresentation.composerStatusText(u2));
         assertEquals("今日 6.88M", UsagePresentation.todayBadgeText(new JSONObject().put("tokenStats", new JSONObject().put("totalTokens", 6877335L))));
+
+        JSONObject p1 = new JSONObject().put("provider", "p1").put("models", new JSONArray()
+            .put(new JSONObject().put("model", "mA").put("totalTokens", 1000L).put("inputTokens", 800L).put("cachedInputTokens", 400L).put("outputTokens", 200L).put("calls", 1L))
+            .put(new JSONObject().put("model", "mB").put("totalTokens", 2000L).put("inputTokens", 1800L).put("cachedInputTokens", 900L).put("outputTokens", 200L).put("calls", 2L)));
+        JSONObject p2 = new JSONObject().put("provider", "p2").put("models", new JSONArray()
+            .put(new JSONObject().put("model", "mA").put("totalTokens", 2400L).put("inputTokens", 2000L).put("cachedInputTokens", 1000L).put("outputTokens", 400L).put("calls", 3L)));
+        JSONObject multiScope = new JSONObject().put("tokenStats", new JSONObject()
+            .put("totalTokens", 9000L)
+            .put("currentThread", new JSONObject()
+                .put("threadId", "t1")
+                .put("today", new JSONObject().put("totalTokens", 1200L))
+                .put("total", new JSONObject()
+                    .put("totalTokens", 5400L)
+                    .put("providers", new JSONArray().put(p1).put(p2)))));
+        assertEquals("今日 9K", UsagePresentation.badgeText(multiScope, UsagePresentation.SCOPE_ALL_TODAY));
+        assertEquals("今聊 1.2K", UsagePresentation.badgeText(multiScope, UsagePresentation.SCOPE_CHAT_TODAY));
+        assertEquals("本聊 5.4K", UsagePresentation.badgeText(multiScope, UsagePresentation.SCOPE_CHAT_TOTAL));
+        java.util.List<JSONObject> byModel = UsagePresentation.aggregateModels(UsagePresentation.statsForScope(multiScope, UsagePresentation.SCOPE_CHAT_TOTAL).getJSONArray("providers"));
+        assertEquals(2, byModel.size());
+        assertEquals("mA", byModel.get(0).getString("model"));
+        assertEquals(3400L, byModel.get(0).getLong("totalTokens"));
+        assertEquals(4L, byModel.get(0).getLong("calls"));
+        assertEquals("mB", byModel.get(1).getString("model"));
+    }
+
+    @Test public void visualizationDirectivesAreStrippedFromTextAndRetainedInFiles() throws Exception {
+        String raw = "先看下面图示：\n\n\uE200visualize\uE202{\"path\":\"D:/Program Files/Codex/visualizations/demo/a.html\",\"mode\":\"wide\"}\uE201\n\n后面是说明。";
+        assertEquals("先看下面图示：\n\n后面是说明。", ChatRows.displayText(raw));
+        assertEquals("先看下面图示：", ChatRows.displayText("先看下面图示：\n\uE200visualize\uE202{\"path\":\"D:/demo/a.html\""));
+        assertEquals("先看下面图示： 后面是说明。", ChatRows.navigationText(new JSONObject().put("text", raw)));
+
+        JSONObject visualFile = new JSONObject()
+            .put("id", "vis-1")
+            .put("name", "a.html")
+            .put("kind", "text")
+            .put("visual", new JSONObject().put("mode", "wide"));
+        JSONObject regularFile = new JSONObject()
+            .put("id", "doc-1")
+            .put("name", "notes.txt")
+            .put("kind", "text");
+        JSONObject commentary = new JSONObject()
+            .put("id", "m1")
+            .put("type", "message")
+            .put("phase", "commentary")
+            .put("text", raw)
+            .put("files", new JSONArray().put(visualFile).put(regularFile));
+        JSONObject turn = new JSONObject()
+            .put("id", "turn-v")
+            .put("status", "inProgress")
+            .put("timeline", new JSONArray().put(commentary));
+        JSONObject thread = new JSONObject().put("id", "chat-v").put("turns", new JSONArray().put(turn));
+
+        java.util.List<ChatRows.Row> rows = ChatRows.build(thread);
+        assertEquals(1, rows.size());
+        JSONArray kept = rows.get(0).data.getJSONArray("files");
+        assertEquals(1, kept.length());
+        assertEquals("vis-1", kept.getJSONObject(0).getString("id"));
     }
 }

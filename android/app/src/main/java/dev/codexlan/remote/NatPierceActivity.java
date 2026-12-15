@@ -24,6 +24,8 @@ public final class NatPierceActivity extends Activity {
     private JSONObject config = new JSONObject();
     private List<NatPierceProtocol.Computer> computerRows = Collections.emptyList();
     private boolean busy, visible, openWhenReady, advancedOpen;
+    private boolean awaitingStart;
+    private boolean resumeVerifiedSync;
     private String activeAction = "", feedback = "";
     private final BroadcastReceiver updates = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) { renderStatus(); }
@@ -42,6 +44,7 @@ public final class NatPierceActivity extends Activity {
         if (state != null) {
             openWhenReady = state.getBoolean("openWhenReady");
             advancedOpen = state.getBoolean("advancedOpen");
+            resumeVerifiedSync = state.getBoolean("resumeVerifiedSync");
         }
         try {
             JSONObject saved = new SecureSession(this, "natpierce").load();
@@ -95,6 +98,7 @@ public final class NatPierceActivity extends Activity {
         connect.setOnClickListener(v -> connect());
         disconnect.setOnClickListener(v -> {
             openWhenReady = false;
+            NetworkSettings.pauseVpn(this, "natpierce");
             NatPierceVpnService.disconnect(this);
             feedback = "已断开内置皎月连";
             ui.toast(feedback);
@@ -181,6 +185,7 @@ public final class NatPierceActivity extends Activity {
                 try {
                     if (!NatPierceVpnService.running) {
                         NatPierceCore.logoutLoaded();
+                        NetworkSettings.pauseVpn(this, "natpierce");
                         new SecureSession(this, "natpierce").clear();
                         ui(() -> {
                             config = new JSONObject();
@@ -284,7 +289,7 @@ public final class NatPierceActivity extends Activity {
                 ui(() -> {
                     config = next;
                     computerRows = rows;
-                    if (config.optString("target").isEmpty() && rows.size() == 1) {
+                    if (config.optString("target").isEmpty() && !config.has("verifiedTarget") && rows.size() == 1) {
                         NatPierceProtocol.Computer only = rows.get(0);
                         try {
                             config.put("target", only.id()).put("targetName", only.name()).put("targetPassword", "").put("shortId", only.id().length() < 8);
@@ -292,8 +297,7 @@ public final class NatPierceActivity extends Activity {
                         } catch (Exception ignored) {}
                     }
                     showComputers(rows);
-                    feedback = rows.isEmpty() ? "登录成功，但列表为空，可在下方手动输入识别码"
-                        : "登录成功，已找到 " + rows.size() + " 台电脑" + (config.optString("target").isEmpty() ? "，请点击选择" : "，点击一键连接即可");
+                    feedback = listFeedback(rows);
                     ui.toast(feedback);
                 });
             } catch (Exception failure) {
@@ -326,7 +330,7 @@ public final class NatPierceActivity extends Activity {
                     config = next;
                     computerRows = rows;
                     showComputers(rows);
-                    feedback = rows.isEmpty() ? "列表为空，可展开下方手动输入识别码" : "已刷新，共 " + rows.size() + " 台在线电脑";
+                    feedback = listFeedback(rows);
                     ui.toast(feedback);
                 });
             } catch (Exception failure) {
@@ -337,13 +341,23 @@ public final class NatPierceActivity extends Activity {
         });
     }
 
+    private String listFeedback(List<NatPierceProtocol.Computer> rows) {
+        if (rows.isEmpty()) return "暂无在线电脑，请检查电脑端皎月连或手动输入识别码";
+        if (NatPierceProfile.namedShortTarget(config) && NatPierceProfile.listedTarget(config, rows) == null) {
+            return "所选电脑已离线或存在重名，请核对电脑名称和识别码";
+        }
+        return "找到 " + rows.size() + " 台在线电脑" + (config.optString("target").isEmpty() ? "，请选择运行 Codex LAN 的电脑" : "");
+    }
+
     private void showComputers(List<NatPierceProtocol.Computer> rows) {
         computers.removeAllViews();
         if (rows.isEmpty()) return;
-        String selectedId = config.optString("target");
+        NatPierceProtocol.Computer selectedRow = NatPierceProfile.listedTarget(config, rows);
+        NatPierceProtocol.Computer verifiedRow = NatPierceProfile.listedTarget(config.optJSONObject("verifiedTarget"), rows);
         for (NatPierceProtocol.Computer row : rows) {
-            boolean selected = row.id().equals(selectedId);
-            Button button = ui.secondaryButton((selected ? "✓ 已选 · " : "") + row.name() + " · " + row.id());
+            boolean selected = row == selectedRow;
+            String previous = row == verifiedRow ? " · 上次验证通过" : "";
+            Button button = ui.secondaryButton((selected ? "✓ 已选 · " : "") + row.name() + " · " + row.id() + previous);
             if (selected) {
                 GradientDrawable bg = ui.rounded(palette.dark ? Color.argb(46, 52, 199, 89) : Color.argb(32, 33, 122, 74), 14);
                 bg.setStroke(Math.max(2, ui.dp(1)), palette.accent);
@@ -410,10 +424,15 @@ public final class NatPierceActivity extends Activity {
 
     private void startConnection() {
         try {
-            feedback = "正在启动皎月连隧道…";
+            NetworkSettings.pauseVpn(this, "easytier");
+            if (EasyTierVpnService.running) EasyTierVpnService.disconnect(this);
+            feedback = "";
+            resumeVerifiedSync = false;
+            awaitingStart = true;
             startForegroundService(new Intent(this, NatPierceVpnService.class).setAction("connect"));
             renderStatus();
         } catch (Exception failure) {
+            awaitingStart = false;
             openWhenReady = false;
             progress("无法启动皎月连，请重新打开应用后重试", true);
         }
@@ -429,7 +448,15 @@ public final class NatPierceActivity extends Activity {
 
     private void renderStatus() {
         if (status == null) return;
-        boolean editable = !busy && !NatPierceVpnService.running;
+        if (NatPierceVpnService.running) {
+            awaitingStart = false;
+            feedback = "";
+        }
+        // Keep recovery active across the gap between releasing a verified tunnel and starting its replacement.
+        if (!openWhenReady) resumeVerifiedSync = false;
+        else if (NatPierceVpnService.waitingForSync() || NatPierceVpnService.isRestoring()) resumeVerifiedSync = true;
+        SessionService.waitingOnNatPiercePage = visible && resumeVerifiedSync;
+        boolean editable = !busy && !awaitingStart && !NatPierceVpnService.running;
         for (View view : new View[]{login, refresh, manual, logout, user, password, code, accessPassword, port}) {
             view.setEnabled(editable);
             view.setAlpha(editable ? 1f : .55f);
@@ -439,22 +466,30 @@ public final class NatPierceActivity extends Activity {
         logout.setText("logout".equals(activeAction) ? "退出中…" : "退出账号并清除本机皎月连信息");
 
         boolean hasTarget = !config.optString("target").isEmpty();
-        connect.setEnabled(!busy && (!NatPierceVpnService.running || !NatPierceVpnService.connecting || NatPierceVpnService.ready));
+        boolean syncing = NatPierceVpnService.waitingForSync();
+        boolean pending = awaitingStart || NatPierceVpnService.connecting || NatPierceVpnService.releasing() || syncing;
+        connect.setEnabled(!busy && !pending);
         connect.setAlpha(connect.isEnabled() ? 1f : .55f);
         connect.setText(
             NatPierceVpnService.ready ? "返回聊天"
-                : NatPierceVpnService.running ? (NatPierceVpnService.connecting ? "正在连接…" : "重试聊天连接")
+                : NatPierceVpnService.releasing() ? "正在断开…"
+                : syncing ? "正在同步…"
+                : pending ? "正在连接…"
+                : NatPierceVpnService.running ? "重试聊天连接"
                 : "一键连接并进入聊天"
         );
         disconnect.setEnabled(NatPierceVpnService.running);
         disconnect.setAlpha(NatPierceVpnService.running ? 1f : .45f);
 
-        targetLabel.setText(hasTarget
-            ? "已选择电脑：" + config.optString("targetName", config.optString("target"))
-            : "尚未选择电脑");
-        String runtimeState = NatPierceVpnService.state;
-        String text = feedback.isEmpty() ? runtimeState : (runtimeState.isEmpty() || "未连接".equals(runtimeState) ? feedback : feedback + "\n" + runtimeState);
-        status.setText(text);
+        String activeName = NatPierceVpnService.currentTargetName();
+        String selectedName = activeName.isEmpty() ? config.optString("targetName", config.optString("target")) : activeName;
+        String label = hasTarget || !activeName.isEmpty() ? "已选择电脑：" + selectedName : "尚未选择电脑";
+        JSONObject verified = config.optJSONObject("verifiedTarget");
+        if (verified != null && !verified.optString("targetName").isEmpty() && !selectedName.equals(verified.optString("targetName"))) {
+            label += "\n上次验证通过：" + verified.optString("targetName");
+        }
+        targetLabel.setText(label);
+        status.setText(awaitingStart ? "正在启动皎月连…" : feedback.isEmpty() ? NatPierceVpnService.state : feedback);
 
         if (visible && openWhenReady && NatPierceVpnService.ready) openChat();
     }
@@ -481,12 +516,14 @@ public final class NatPierceActivity extends Activity {
 
     @Override protected void onStop() {
         visible = false;
+        SessionService.waitingOnNatPiercePage = false;
         unregisterReceiver(updates);
         super.onStop();
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
         state.putBoolean("openWhenReady", openWhenReady);
+        state.putBoolean("resumeVerifiedSync", resumeVerifiedSync);
         state.putBoolean("advancedOpen", advancedOpen);
         super.onSaveInstanceState(state);
     }

@@ -32,6 +32,7 @@ final class SettingsDialogs {
         void onOpenNatPierce();
         void onOpenEasyTier();
         void onOpenVoiceModels();
+        void onOpenPrompts();
         void onClearPairing();
     }
 
@@ -89,6 +90,12 @@ final class SettingsDialogs {
         TextView networkHint = ui.settingRow(items, "EasyTier 组网", EasyTierVpnService.state, host::onOpenEasyTier);
         ui.settingRow(items, "皎月连", NatPierceVpnService.state + " · 应用内登录与一键连接", host::onOpenNatPierce);
         ui.settingRow(items, "UI 显示模式", displayModeLabel(), this::displaySettings);
+        if (currentApi != null) {
+            ui.settingRow(items, "Codex-X 提示词", "管理系统指令模板与 AGENTS.md", () -> {
+                dialog.dismiss();
+                host.onOpenPrompts();
+            });
+        }
         ui.settingRow(
             items,
             "离线语音模型",

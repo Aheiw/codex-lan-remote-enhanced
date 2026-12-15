@@ -67,7 +67,10 @@ final class UiKit {
     }
 
     EditText field(String hint) {
-        EditText input = new EditText(activity);
+        return configureField(new EditText(activity), hint);
+    }
+
+    <T extends EditText> T configureField(T input, String hint) {
         input.setHint(hint);
         input.setTextColor(foreground);
         input.setHintTextColor(muted);
@@ -160,6 +163,10 @@ final class UiKit {
     }
 
     LinearLayout panel(Dialog dialog, String title) {
+        return panel(dialog, title, dialog::dismiss);
+    }
+
+    LinearLayout panel(Dialog dialog, String title, Runnable back) {
         LinearLayout page = vertical();
         page.setPadding(dp(16), dp(16), dp(16), dp(12));
         page.setBackgroundColor(background);
@@ -171,7 +178,7 @@ final class UiKit {
             }
             return insets;
         });
-        page.addView(toolbar(title, dialog::dismiss));
+        page.addView(toolbar(title, back));
         dialog.setContentView(page);
         if (dialog.getWindow() != null) {
             dialog.getWindow().setStatusBarColor(background);

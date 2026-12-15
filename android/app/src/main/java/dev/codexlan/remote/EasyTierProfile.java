@@ -5,6 +5,13 @@ import java.net.URI;
 /** Configuration and narrow virtual-subnet routing, independent of Android UI. */
 public final class EasyTierProfile {
     public static final String INSTANCE = "codex-lan-android";
+    static final String PUBLIC_PEER = "tcp://dreamlife.indevs.in:11010";
+    static String updatedPeers(String saved) {
+        String value = saved.trim();
+        if (value.isEmpty() || value.equals("tcp://public.easytier.cn:11010")
+                || value.equals("tcp://public.easytier.top:11010")) return PUBLIC_PEER;
+        return value;
+    }
     public final String name, secret, address, subnet, peers;
     public final int prefix;
     public final boolean dhcp;
@@ -35,6 +42,13 @@ public final class EasyTierProfile {
             // Routing transport packets back into their own TUN would create a loop.
             if (peer.getHost().matches("[0-9.]+") && (ipv4(peer.getHost()) & mask) == network) throw new Exception("组网节点应填底层网络地址，不能填本虚拟子网内的地址");
         }
+    }
+    boolean containsComputer(String target) throws Exception {
+        String host = new URI(MobileState.connectionAddress(target)).getHost();
+        long mask = (0xffffffffL << (32 - prefix)) & 0xffffffffL;
+        long ip = ipv4(host);
+        return (dhcp || !address.equals(host)) && (ip & mask) == ipv4(subnet)
+            && ip != ipv4(subnet) && ip != (ipv4(subnet) | (~mask & 0xffffffffL));
     }
     private static long ipv4(String value) throws Exception {
         String[] octets = value.split("\\.", -1); if (octets.length != 4) throw new Exception("IPv4 地址格式不正确");

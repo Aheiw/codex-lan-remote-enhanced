@@ -66,10 +66,14 @@ test('modern desktop start, steer and queue retain native images and exact file 
  const client=new ModernDesktopClient({controlThreadIds:['chat-a']});client.initialized=true;
  client.states.set('chat-a',{turns:[{turnId:'active',status:'inProgress'}]});
  const calls=[];client.rpc=async(method,params)=>{calls.push({method,params});return method==='thread/queue/list'?{data:[]}:{};};
- const files=[{name:'image.png',path:'local-image.png',kind:'image'},{name:'data.bin',path:'local-data.bin',kind:'document'}];
+ const files=[{name:'image.png',path:'local-image.png',kind:'image'},{name:'data.bin',path:'local-data.bin',kind:'document'}, {name:'项目',path:'D:/项目',kind:'directory'}];
  await client.startTurn('chat-a','看附件',{attachments:files});await client.steerTurn('chat-a','补充',{attachments:files});
  await client.setQueuedFollowUps('chat-a',[{id:'queued',prompt:'wrapped',context:{prompt:'queued text'},attachments:files}]);
  for(const method of ['turn/start','turn/steer','thread/queue/add']){const params=calls.find(call=>call.method===method).params;assert.equal(params.input[1].type,'localImage');assert.equal(params.input[1].path,'local-image.png');assert.match(params.input[0].text,/local-data\.bin/);}
+ for (const {params} of calls.filter(row=>row.params.input)) {
+   assert.equal(params.input.length,2);
+   assert.equal(messageFiles(params.input[0].text).find(row=>row.kind==='directory').path,'D:/项目');
+ }
  assert.equal(calls.find(call=>call.method==='turn/steer').params.expectedTurnId,'active');assert.match(calls.find(call=>call.method==='thread/queue/add').params.input[0].text,/## My request:\nqueued text$/);
 });
 test('resuming a paused queue uses atomic native dispatch and refuses stale first items or active turns',async()=>{

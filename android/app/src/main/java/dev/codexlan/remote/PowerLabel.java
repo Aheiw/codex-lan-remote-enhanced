@@ -3,42 +3,95 @@ package dev.codexlan.remote;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
-import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Matrix;
 import android.graphics.Shader;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.TextPaint;
+import android.text.TextUtils;
+import android.text.style.CharacterStyle;
 import android.widget.TextView;
 
-/** A restrained moving highlight for Ultra / Fast; no animation when detached. */
+/** Keep the model and provider legible while only the effort label shimmers. */
 final class PowerLabel extends TextView {
-    private boolean ultra, fast;
+    private boolean highlighted, fast;
+    private String name = "选择模型", effort = "";
     private ValueAnimator shimmer;
     private float phase;
     private LinearGradient shader;
-    private int shaderWidth;
-    private boolean shaderUltra;
+    private int accent;
+    private float labelStart, labelWidth;
     private final Matrix shaderMatrix = new Matrix();
 
     PowerLabel(Context context) {
         super(context);
     }
 
-    void power(boolean ultra, boolean fast) {
-        if (this.ultra == ultra && this.fast == fast) return;
-        this.ultra = ultra;
+    static int effortColor(String effort, boolean dark) {
+        switch (effort) {
+            case "persistent": return dark ? 0xffd1acff : 0xff56249b;
+            case "ultra": return dark ? 0xffbd91ff : 0xff7b35d8;
+            default: return dark ? 0xff74acff : 0xff215fcb;
+        }
+    }
+
+    void showModel(String model, String effort, boolean fast) {
+        String next = model.isEmpty() ? "选择模型" : ModelPresentation.compactName(model);
+        if (this.fast == fast && this.effort.equals(effort) && name.equals(next)) return;
+        this.name = next;
+        this.effort = effort;
         this.fast = fast;
+        highlighted = !effort.isEmpty() && (fast || "ultra".equals(effort) || "persistent".equals(effort));
+        fitLabel();
         refresh();
+    }
+
+    @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+        super.onSizeChanged(width, height, oldWidth, oldHeight);
+        if (width != oldWidth) post(this::fitLabel);
+    }
+
+    private void fitLabel() {
+        String level = ModelPresentation.effort(effort);
+        String gap = level.isEmpty() ? "" : "  ";
+        String suffix = "  ⌄";
+        int width = getWidth() - getCompoundPaddingLeft() - getCompoundPaddingRight() - 2;
+        String visible = name;
+        if (width > 0 && getPaint().measureText(name + gap + level + suffix) > width) {
+            suffix = "";
+            gap = level.isEmpty() ? "" : " ";
+            if (!level.isEmpty() && getPaint().measureText(name + gap + level) > width) gap = "\n";
+            visible = TextUtils.ellipsize(name, getPaint(), width, TextUtils.TruncateAt.MIDDLE).toString();
+        }
+        String prefix = visible.isEmpty() ? "" : visible + gap;
+        String text = prefix + level + suffix;
+        boolean dark = UiPalette.of(getContext()).dark;
+        accent = effortColor(effort, dark);
+        SpannableString styled = new SpannableString(text);
+        if (highlighted) {
+            labelStart = "\n".equals(gap) ? 0 : getPaint().measureText(prefix);
+            labelWidth = Math.max(1, getPaint().measureText(level));
+            int highlight = dark ? 0xfff9efff : 0xff8a50c3;
+            shader = new LinearGradient(0, 0, labelWidth, 0, new int[]{accent, highlight, accent}, null, Shader.TileMode.CLAMP);
+            styled.setSpan(new CharacterStyle() {
+                @Override public void updateDrawState(TextPaint paint) {
+                    paint.setColor(accent);
+                    paint.setShader(shimmer == null ? null : shader);
+                }
+            }, prefix.length(), prefix.length() + level.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        setText(styled);
         invalidate();
     }
 
     private void refresh() {
-        boolean animate = (ultra || fast) && isAttachedToWindow() && getWindowVisibility() == VISIBLE && ValueAnimator.areAnimatorsEnabled();
+        boolean animate = highlighted && isAttachedToWindow() && isShown() && getWindowVisibility() == VISIBLE && ValueAnimator.areAnimatorsEnabled();
         if (!animate) {
             if (shimmer != null) {
                 shimmer.cancel();
                 shimmer = null;
             }
-            getPaint().setShader(null);
             return;
         }
         if (shimmer != null) {
@@ -58,16 +111,8 @@ final class PowerLabel extends TextView {
 
     @Override protected void onDraw(Canvas canvas) {
         if (shimmer != null) {
-            int width = Math.max(1, getWidth());
-            if (shader == null || shaderWidth != width || shaderUltra != ultra) {
-                int edge = ultra ? Color.rgb(170, 137, 255) : Color.rgb(87, 158, 255);
-                shader = new LinearGradient(0, 0, width, 0, new int[]{edge, Color.WHITE, edge}, null, Shader.TileMode.CLAMP);
-                shaderWidth = width;
-                shaderUltra = ultra;
-            }
-            shaderMatrix.setTranslate((phase * 3 - 1) * width, 0);
+            shaderMatrix.setTranslate(labelStart + (phase * 2 - 1) * labelWidth, 0);
             shader.setLocalMatrix(shaderMatrix);
-            getPaint().setShader(shader);
         }
         super.onDraw(canvas);
     }
@@ -82,8 +127,12 @@ final class PowerLabel extends TextView {
             shimmer.cancel();
             shimmer = null;
         }
-        getPaint().setShader(null);
         super.onDetachedFromWindow();
+    }
+
+    @Override public void onVisibilityAggregated(boolean visible) {
+        super.onVisibilityAggregated(visible);
+        refresh();
     }
 
     @Override protected void onWindowVisibilityChanged(int visibility) {

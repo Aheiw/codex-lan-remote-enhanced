@@ -29,6 +29,8 @@ final class RichMessageView extends WebView {
     private static final int MAX_HEIGHT_CACHE=256;
     private static final Set<RichMessageView> active=Collections.newSetFromMap(new WeakHashMap<>());
     private String source="";
+    private String chatId="";
+    private org.json.JSONArray linkFiles;
     private boolean loaded,disposed,dark,streaming;
     private static boolean heightsLoaded;
     private static android.content.SharedPreferences heightPrefs;
@@ -75,6 +77,7 @@ final class RichMessageView extends WebView {
     }
     private final boolean fitContent;
     private int revision;
+    private Runnable messageTap;
 
     RichMessageView(Context context,String markdown) {
         this(context,markdown,true);
@@ -116,10 +119,32 @@ final class RichMessageView extends WebView {
     }
     private static WebResourceResponse blocked(){return new WebResourceResponse("text/plain","UTF-8",403,"Blocked",Collections.emptyMap(),new ByteArrayInputStream(new byte[0]));}
     private int dp(int value){return Math.round(value*getResources().getDisplayMetrics().density);}
+    void bindFiles(String chatId, org.json.JSONArray files) {
+        this.chatId = chatId;
+        linkFiles = files;
+    }
+    void onMessageTap(Runnable action) { messageTap = action; }
+    String markdown() { return source; }
+    void copyBody() {
+        if (!disposed && loaded) evaluateJavascript("window.CodexRich.copyBody()", null);
+    }
     void setMarkdown(String markdown){setMarkdown(markdown,false);}
     void setMarkdown(String markdown,boolean streaming){if(disposed||source.equals(markdown)&&revision>0&&this.streaming==streaming)return;source=markdown;this.streaming=streaming;revision++;if(loaded)apply();}
     private void apply(){if(disposed)return;String quoted=JSONObject.quote(source).replace("\u2028","\\u2028").replace("\u2029","\\u2029");evaluateJavascript("window.CodexRich&&window.CodexRich.update("+quoted+","+dark+","+revision+","+(!fitContent)+","+streaming+")",null);}
     private final class NativeCallbacks {
+        @JavascriptInterface public void messageTapped(int forRevision) {
+            post(() -> {
+                if (!disposed && isAttachedToWindow() && revision == forRevision && messageTap != null) messageTap.run();
+            });
+        }
+        @JavascriptInterface public void openChatFile(String path, int forRevision) {
+            post(() -> {
+                if (disposed || !isAttachedToWindow() || forRevision != revision) return;
+                if (getContext() instanceof MainActivity host) {
+                    host.openChatFile(chatId, ChatRows.linkedFile(linkFiles, path));
+                }
+            });
+        }
         @JavascriptInterface public void heightChanged(int cssPixels,int forRevision){post(()->{
             if(disposed||!fitContent||forRevision!=revision||cssPixels<1)return;
             int height=dp(Math.min(cssPixels,32768));ViewGroup.LayoutParams params=getLayoutParams();

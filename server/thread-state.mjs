@@ -76,7 +76,7 @@ export function getTurns(state) {
 }
 
 import { projectTurnItems } from './turn-timeline.mjs';
-import { classifyError, taskFailure, transientFailure } from './task-failure.mjs';
+import { classifyError, taskFailure, taskFailureDetail, transientFailure } from './task-failure.mjs';
 export function activeTurn(state) {
   // Older turns can retain stale inProgress flags after desktop recovery.
   // Only the latest canonical turn can still be running.
@@ -91,6 +91,7 @@ function summarizeTurn(turn) {
     startedAtMs: turn.turnStartedAtMs,
     durationMs: turn.durationMs,
     failureReason: taskFailure(turn),
+    failureDetail: taskFailureDetail(turn),
     ...projectTurnItems(turn, { includeChangeCount: true }),
   };
 }
@@ -99,15 +100,6 @@ export function summarizeThread(state, turnCache = null) {
   const turns = getTurns(state);
   const latest = turns.at(-1);
   const active = latest?.status === 'inProgress' ? latest : null;
-  let activity;
-  if(active){
-    const items=active.items||[],last=items.at(-1),reasoning=items.findLast(item=>item.type==='reasoning');
-    const visible=reasoning?.summary;
-    const summary=(typeof visible==='string'?visible:Array.isArray(visible)?visible.map(part=>typeof part==='string'?part:typeof part?.text==='string'?part.text:'').join('\n'):'').slice(0,2400);
-    const retrying=transientFailure(active)||(state?.liveError?.willRetry?classifyError(state.liveError):'');
-    const retryLabel={rateLimit:'请求受限，正在自动重试…',network:'网络或连接波动，正在自动重试…',server:'模型服务暂时异常，正在自动重试…',quota:'额度受限，正在等待重试…',auth:'鉴权异常，正在重试…'}[retrying];
-    activity={label:retrying?(retryLabel||'遇到临时错误，正在自动重试…'):state?.requests?.length?'等待处理审批或输入…':last?.type==='commandExecution'&&last.status==='inProgress'?'正在执行工具…':'正在思考…',summary};
-  }
   const summarizedTurns = turns.map(turn => {
     if (!turnCache) return summarizeTurn(turn);
     let projected = turnCache.get(turn);
@@ -117,6 +109,30 @@ export function summarizeThread(state, turnCache = null) {
     }
     return projected;
   });
+  let activity;
+  if(active){
+    const last = summarizedTurns.at(-1).timeline.findLast(row =>
+      row.type !== 'message' || row.text?.trim() || row.files?.length);
+    const liveItems = Array.isArray(active.items) ? active.items : [];
+    const lastLiveItem = liveItems.findLast(item => item && typeof item === 'object');
+    const compacting = lastLiveItem?.type === 'contextCompaction' && !lastLiveItem.completedAtMs &&
+      (lastLiveItem.status === 'inProgress' || (!lastLiveItem.status && lastLiveItem.startedAtMs > 0));
+    const retrying=transientFailure(active)||(state?.liveError?.willRetry?classifyError(state.liveError):'');
+    const retryLabel={rateLimit:'请求受限，正在自动重试…',network:'网络或连接波动，正在自动重试…',server:'模型服务暂时异常，正在自动重试…',quota:'额度受限，正在等待重试…',auth:'鉴权异常，正在重试…'}[retrying];
+    const model = state?.latestThreadSettings?.model || state?.latestModel || active.model || active.params?.model || '';
+    const startedAtMs = lastLiveItem?.startedAtMs || active.turnStartedAtMs;
+    const withTelemetry = value => ({
+      ...value,
+      ...(model ? { model } : {}),
+      ...(Number.isSafeInteger(startedAtMs) && startedAtMs > 0 ? { startedAtMs } : {}),
+    });
+    if (retrying) activity = withTelemetry({ label: retryLabel || '遇到临时错误，正在自动重试…' });
+    else if (state?.requests?.length) activity = withTelemetry({ label: '等待处理审批或输入…' });
+    else if (compacting) activity = withTelemetry({ label: '正在压缩上下文…' });
+    else if (last?.type === 'tool' && summarizedTurns.at(-1).timeline.some(row => row.type === 'tool' && row.status === 'inProgress')) activity = withTelemetry({ label: '正在执行工具…' });
+    else if (last?.type === 'message') activity = withTelemetry({ label: '正在回复…' });
+    else activity = withTelemetry({ label: '正在思考…', summary: last?.type === 'reasoningSummary' ? last.text : '' });
+  }
   return {
     activity,
     id: state?.id, cwd: state?.cwd, runtimeStatus: state?.threadRuntimeStatus?.type,

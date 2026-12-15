@@ -3,56 +3,95 @@ package dev.codexlan.remote;
 import android.content.Context;
 import android.content.Intent;
 import org.json.JSONObject;
+import java.net.SocketTimeoutException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /** Connects to the selected tunnel peer, preserving the existing computer certificate. */
 final class NatPierceConnection {
-    static void connect(Context context,String server,int port,BooleanSupplier active)throws Exception{
-        if(!LanDiscovery.privateIp(server))throw new Exception("电脑未返回局域网虚拟地址，请检查皎月连组网模式");
-        String address=MobileState.connectionAddress(server+":"+port);
-        SecureSession storage=new SecureSession(context);JSONObject before=storage.load();
-        if(PairingCoordinator.busy())throw new Exception("请先完成或取消当前扫码配对，再连接皎月连");
-        RemoteApi candidate=null;
-        // Wait only for this chosen peer; VPN broadcast discovery is neither needed nor reliable.
-        long deadline=android.os.SystemClock.elapsedRealtime()+30000;
-        while(active.getAsBoolean()){
-            try{
-                candidate=before==null?LanDiscovery.candidate(address):new RemoteApi(address,before.getString("fingerprint"),before.getString("token"));
-                JSONObject response=candidate.call("GET",before==null?"/v1/info":"/v1/state?delta=1",null,null,4000,12000);
-                if(before!=null){response.getLong("version");response.getJSONArray("threads");}break;
-            }catch(Exception unavailable){
-                if(candidate!=null)candidate.cancel();candidate=null;
-                if(unavailable instanceof RemoteApi.ApiException||unavailable instanceof javax.net.ssl.SSLException
-                    ||android.os.SystemClock.elapsedRealtime()>=deadline)throw new Exception(ConnectionFailure.describe(unavailable));
+    private volatile RemoteApi candidate;
+
+    void cancel() {
+        RemoteApi current = candidate;
+        if (current != null) current.cancel();
+    }
+
+    private static int remainingMs(long deadline) throws SocketTimeoutException {
+        long remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+        if (remaining <= 0) throw new SocketTimeoutException();
+        return (int)remaining;
+    }
+
+    private JSONObject verify(String address, JSONObject before, boolean restoring, BooleanSupplier active,
+                              Consumer<String> progress) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(restoring ? 8 : 12);
+        int attempt = 0;
+        while (active.getAsBoolean()) {
+            try {
+                int remaining = remainingMs(deadline);
+                if (++attempt > 1) progress.accept("正在重试电脑聊天服务（第 " + attempt + " 次）…");
+                candidate = before == null
+                    ? LanDiscovery.candidate(address, Math.min(3000, remaining))
+                    : new RemoteApi(address, before.getString("fingerprint"), before.getString("token"));
+                if (!active.getAsBoolean()) return null;
+                // The sync worker will fetch history after selecting a chat. Never reset its delta baseline here.
+                JSONObject response = candidate.probe(before == null ? "/v1/info" : "/v1/threads", remainingMs(deadline));
+                if (before != null) response.getJSONArray("threads");
+                return response;
+            } catch (Exception failure) {
+                cancel();
+                candidate = null;
+                if (!active.getAsBoolean()) return null;
+                if (!ReconnectPolicy.transportFailed(failure) || System.nanoTime() >= deadline) {
+                    throw new Exception(ConnectionFailure.describe(failure), failure);
+                }
                 Thread.sleep(400);
             }
         }
-        if(!active.getAsBoolean()||candidate==null)return;
+        return null;
+    }
+
+    boolean connect(Context context,String server,int port,JSONObject config,boolean restoring,BooleanSupplier active,
+                    Consumer<String> progress)throws Exception{
+        if(!LanDiscovery.privateIp(server))throw new Exception("电脑未返回局域网虚拟地址，请检查皎月连组网模式");
+        String address=MobileState.connectionAddress(server+":"+port);
+        SecureSession storage=new SecureSession(context);JSONObject before=storage.load();
+        if (restoring && before == null) throw new Exception("请先连接已配对的电脑");
+        if(PairingCoordinator.busy())throw new Exception("请先完成或取消当前扫码配对，再连接皎月连");
         try{
+            JSONObject info = verify(address, before, restoring, active, progress);
+            if (info == null || !active.getAsBoolean()) return false;
             if(before==null){
-                JSONObject info=candidate.call("GET","/v1/info",null,null,2500,3000);
                 if(!info.optBoolean("lanNoPair"))throw new Exception("皎月连已接通。请在电脑插件开启“组网免扫码连接”，或返回连接引导扫码配对。");
-                if(!active.getAsBoolean())return;
+                if(!active.getAsBoolean())return false;
+                progress.accept("电脑已响应，正在获取连接授权…");
                 // Never automatically retry this credential-creating request.
-                candidate.token=candidate.call("POST","/v1/lan-connect",new JSONObject().put("name",android.os.Build.MODEL),null,3000,8000).getString("token");
-                JSONObject initial=candidate.call("GET","/v1/state?delta=1",null,null,4000,12000);
-                initial.getLong("version");initial.getJSONArray("threads");
+                try {
+                    candidate.token = candidate.call("POST", "/v1/lan-connect", new JSONObject().put("name", android.os.Build.MODEL), null, 3000, 8000).getString("token");
+                    if (!active.getAsBoolean()) return false;
+                    candidate.probe("/v1/threads", 8000).getJSONArray("threads");
+                } catch (Exception failure) {
+                    throw new Exception(ConnectionFailure.describe(failure), failure);
+                }
             }
-            if(!active.getAsBoolean())return;
-            JSONObject current=storage.load();
-            if(!NatPierceProfile.unchanged(before,current))
-                throw new Exception("电脑连接已在其他页面修改，请重新点击连接");
-            if(current==null)current=new JSONObject().put("fingerprint",candidate.fingerprint).put("token",candidate.token);
-            JSONObject addresses=current.optJSONObject("addresses");if(addresses==null)addresses=new JSONObject();
-            String previous=NetworkSettings.preferences(context).getString("networkMode","lan");
-            if(before!=null)addresses.put(previous,before.optString("address"));
-            addresses.put("natpierce",candidate.address);current.put("address",candidate.address).put("addresses",addresses);
-            if(!active.getAsBoolean())return;
-            storage.save(current);
-            NetworkSettings.preferences(context).edit().putString("networkMode","natpierce").commit();
-            PairingCoordinator.discard(context);
-            context.startForegroundService(new Intent(context,SessionService.class).setAction("switch-address").putExtra("networkMode","natpierce"));
+            if(!active.getAsBoolean())return false;
+            synchronized (NetworkSettings.class) {
+                JSONObject current=storage.load();
+                if(!NatPierceProfile.unchanged(before,current))
+                    throw new Exception("电脑连接已在其他页面修改，请重新点击连接");
+                if(!active.getAsBoolean())return false;
+                if(current==null)current=new JSONObject().put("fingerprint",candidate.fingerprint).put("token",candidate.token);
+                String previous=NetworkSettings.preferences(context).getString("networkMode","lan");
+                new SecureSession(context,"natpierce").save(NatPierceProfile.rememberTarget(config, candidate.fingerprint));
+                storage.save(NetworkSettings.verifiedProfile(current,previous,"natpierce",candidate.address));
+                NetworkSettings.preferences(context).edit().putString("networkMode","natpierce").commit();
+            }
+            if (!restoring) PairingCoordinator.discard(context);
+            context.startForegroundService(new Intent(context,SessionService.class).setAction("switch-address")
+                .putExtra("networkMode","natpierce").putExtra("automatic",restoring));
             context.sendBroadcast(new Intent(SessionService.UPDATE).setPackage(context.getPackageName()));
-        }finally{candidate.cancel();}
+            return true;
+        }finally{cancel();candidate=null;}
     }
 }

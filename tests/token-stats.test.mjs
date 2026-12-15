@@ -6,6 +6,54 @@ import path from 'node:path';
 import { TokenStatsReader, localDateKey } from '../server/token-stats.mjs';
 import { DesktopBridge } from '../server/desktop-bridge.mjs';
 import { createGateway } from '../server/gateway.mjs';
+import { ProviderBalanceReader } from '../server/provider-balance.mjs';
+
+test('explicit selection wins, automatic and group routes only use successful answers for this chat', async t => {
+  const home = makeTempHome();
+  t.after(() => rmSync(home, {recursive:true,force:true}));
+  const tokenStats = new TokenStatsReader({codexHome:home,requestLogPath:''});
+  tokenStats.ingestRequestLogEntries([
+    {threadId:'a',success:true,timestampMs:1,relayName:'ignored',route:{steps:[{outcome:'answered',relayName:'matched'}]}},
+    {threadId:'a',success:false,timestampMs:2,relayName:'failed'},
+    {threadId:'b',success:true,timestampMs:3,relayName:'other'}
+  ]);
+  const balances = {forProvider:async provider => ({amount:provider === 'matched' ? 3 : 8, currency:'USD'})};
+  const bridge = new DesktopBridge([{id:'a'}],{tokenStats,balances});
+  t.after(() => bridge.close());
+  for (const model of ['gpt-test','group/only/gpt-test','auto/gpt-test','choice/gpt-test']) {
+    bridge.entries.get('a').store.state = {latestModel:model};
+    const result = await bridge.usage(undefined,'a');
+    assert.equal(result.currentProvider, model.startsWith('choice/') ? 'choice' : 'matched');
+    assert.equal(result.balance.amount, model.startsWith('choice/') ? 8 : 3);
+  }
+});
+
+test('provider balances only query the configured provider and preserve zero, currency and quota units', async t => {
+  const home = makeTempHome();
+  t.after(() => rmSync(home, {recursive:true,force:true}));
+  const configPath = path.join(home, 'gateway.json');
+  const providers = ['one','two'].map(name => ({enabled:true,relay:{name,id:name,relayMode:'pureApi',upstreamBaseUrl:`https://${name}.test/v1`,apiKeys:[{id:'demo',apiKey:'demo'}]}}));
+  writeFileSync(configPath, JSON.stringify({providers}));
+  const calls = [];
+  const request = async (url, options) => {
+    calls.push(url.hostname);
+    assert.equal(options.redirect, 'error');
+    if (url.hostname === 'one.test') return Response.json({mode:'unrestricted',balance:0,unit:'USD',secret:'private'});
+    if (url.pathname === '/api/usage/token/') return Response.json({data:{object:'token_usage',total_available:500000,unlimited_quota:false}});
+    if (url.pathname === '/api/status') return Response.json({data:{quota_per_unit:500000,quota_display_type:'CNY',usd_exchange_rate:7}});
+    return Response.json({});
+  };
+  const reader = new ProviderBalanceReader({configPath, request});
+  assert.equal(await reader.forProvider('none'), null);
+  const [first, same] = await Promise.all([reader.forProvider('one'),reader.forProvider('one')]);
+  assert.equal(first.amount, 0);
+  assert.equal(first.currency,'USD');
+  assert.equal(first, same);
+  assert.deepEqual(calls, ['one.test']);
+  assert.ok(!JSON.stringify(first).includes('private'));
+  const other = await reader.forProvider('two');
+  assert.deepEqual([other.amount,other.currency,other.kind],[7,'CNY','keyQuota']);
+});
 
 function makeTempHome() {
   return mkdtempSync(path.join(tmpdir(), 'codex-token-stats-'));
@@ -32,7 +80,7 @@ test('TokenStatsReader parses rollout incrementally, deduplicates response_id, a
     ];
     writeFileSync(file, lines.map(row => JSON.stringify(row)).join('\n') + '\n', 'utf8');
 
-    const reader = new TokenStatsReader({ codexHome: home });
+    const reader = new TokenStatsReader({ codexHome: home, requestLogPath: '' });
     const metrics1 = await reader.threadTurnMetrics(threadId);
     const turn1 = metrics1.get('turn-1');
     assert.equal(turn1.total, 1100);
@@ -95,7 +143,7 @@ test('DesktopBridge exposes tokenStats in usage() and attaches turn.usage in sna
       close() {},
       recentRequests: () => [{ threadId, success: true, durationMs: 2500, firstTokenMs: 500, outputTokens: 50, timestamp: ts }],
     };
-    const tokenStats = new TokenStatsReader({ codexHome: home, requestLogProvider: () => fakeClient.recentRequests() });
+    const tokenStats = new TokenStatsReader({ codexHome: home, requestLogPath: '', requestLogProvider: () => fakeClient.recentRequests() });
     const bridge = new DesktopBridge([{ id: threadId, name: 'Test' }], { clientFactory: () => fakeClient, tokenStats });
     const entry = bridge.entries.get(threadId);
     entry.store.apply({
@@ -109,10 +157,123 @@ test('DesktopBridge exposes tokenStats in usage() and attaches turn.usage in sna
     assert.equal(snap.turns[0].usage.tps, 25);
     assert.equal(snap.turns[0].usage.ttftMs, 500);
 
-    const usage = await bridge.usage(localDateKey(Date.parse(ts)));
+    const usage = await bridge.usage(localDateKey(Date.parse(ts)), threadId);
     assert.equal(usage.available, true);
     assert.equal(usage.tokenStats.totalTokens, 550);
     assert.equal(usage.tokenStats.providers[0].provider, 'k站余额');
+    assert.equal(usage.tokenStats.currentThread.threadId, threadId);
+    assert.equal(usage.tokenStats.currentThread.today.totalTokens, 550);
+    assert.equal(usage.tokenStats.currentThread.total.totalTokens, 550);
+    assert.equal(usage.currentProvider, 'k站余额');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('TokenStatsReader threadSummary separates today and all-time totals for a thread', async () => {
+  const home = makeTempHome();
+  try {
+    const today = localDateKey();
+    const yesterday = localDateKey(Date.now() - 86400000);
+    const [y, m, d] = today.split('-');
+    const sessionDir = path.join(home, 'sessions', y, m, d);
+    mkdirSync(sessionDir, { recursive: true });
+    const threadId = '33333333-3333-4333-8333-333333333333';
+    const file = path.join(sessionDir, `rollout-${today}T09-00-00-${threadId}.jsonl`);
+    const tsYesterday = `${yesterday}T10:00:00.000Z`;
+    const tsToday = `${today}T10:00:00.000Z`;
+    const yesterdayKey = localDateKey(Date.parse(tsYesterday));
+    const todayKey = localDateKey(Date.parse(tsToday));
+    const lines = [
+      { timestamp: tsYesterday, type: 'session_meta', payload: { id: threadId, model_provider: 'custom' } },
+      { timestamp: tsYesterday, type: 'token_usage_record', payload: { thread_id: threadId, turn_id: 'turn-old', response_id: 'old-1', model: 'k站订阅/gpt-6.1-sol', usage: { input_tokens: 1000, cached_input_tokens: 500, output_tokens: 100, total_tokens: 1100 } } },
+      { timestamp: tsToday, type: 'token_usage_record', payload: { thread_id: threadId, turn_id: 'turn-new', response_id: 'new-1', model: 'gemini-4-hydrogen', usage: { input_tokens: 2000, cached_input_tokens: 1000, output_tokens: 200, total_tokens: 2200 } } },
+    ];
+    writeFileSync(file, lines.map(row => JSON.stringify(row)).join('\n') + '\n', 'utf8');
+
+    const reader = new TokenStatsReader({ codexHome: home, requestLogPath: '' });
+    const summary = await reader.threadSummary(threadId, todayKey);
+    assert.equal(summary.threadId, threadId);
+    assert.equal(summary.today.totalTokens, todayKey === yesterdayKey ? 3300 : 2200);
+    assert.equal(summary.total.totalTokens, 3300);
+    assert.equal(summary.total.calls, 2);
+    assert.equal(summary.total.providers.length, 2);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('TokenStatsReader resolves auto-routed calls from request-log.jsonl, live logs, and persisted provider cache', async () => {
+  const home = makeTempHome();
+  try {
+    const today = localDateKey();
+    const [y, m, d] = today.split('-');
+    const sessionDir = path.join(home, 'sessions', y, m, d);
+    mkdirSync(sessionDir, { recursive: true });
+    const threadId = '44444444-4444-4444-8444-444444444444';
+    const file = path.join(sessionDir, `rollout-${today}T14-00-00-${threadId}.jsonl`);
+    const requestLogPath = path.join(home, 'request-log.jsonl');
+    const providerCachePath = path.join(home, 'token-providers.local.json');
+    const ts = `${today}T14:00:00.000Z`;
+    const dateKey = localDateKey(Date.parse(ts));
+
+    writeFileSync(file, [
+      { timestamp: ts, type: 'session_meta', payload: { id: threadId, model_provider: 'custom' } },
+      { timestamp: ts, type: 'event_msg', payload: { type: 'thread_settings_applied', thread_settings: { model: 'gemini-4-hydrogen', model_provider_id: 'custom' } } },
+      { timestamp: ts, type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-auto-1', model_context_window: 1000000 } },
+      { timestamp: ts, type: 'token_usage_record', payload: { thread_id: threadId, turn_id: 'turn-auto-1', response_id: 'resp-auto-sub', model: 'gemini-4-hydrogen', usage: { input_tokens: 1000, cached_input_tokens: 500, output_tokens: 100, total_tokens: 1100 } } },
+      { timestamp: ts, type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-auto-2', model_context_window: 1000000 } },
+      { timestamp: ts, type: 'token_usage_record', payload: { thread_id: threadId, turn_id: 'turn-auto-2', response_id: 'resp-auto-bal', model: 'gemini-4-hydrogen', usage: { input_tokens: 2000, cached_input_tokens: 1500, output_tokens: 200, total_tokens: 2200 } } },
+      { timestamp: ts, type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-auto-3', model_context_window: 1000000 } },
+      { timestamp: ts, type: 'token_usage_record', payload: { thread_id: threadId, turn_id: 'turn-auto-3', response_id: 'resp-auto-live', model: 'gemini-4-hydrogen', usage: { input_tokens: 3000, cached_input_tokens: 0, output_tokens: 300, total_tokens: 3300 } } },
+    ].map(row => JSON.stringify(row)).join('\n') + '\n', 'utf8');
+
+    // First entry directly has relayName, second entry comes from answered route step.
+    writeFileSync(requestLogPath, [
+      { finalResponseId: 'resp-auto-sub', relayId: 'k站订阅', relayName: 'k站订阅', model: 'gemini-4-hydrogen', upstreamModel: 'gemini-4-hydrogen' },
+      { finalResponseId: 'resp-auto-bal', model: 'gemini-4-hydrogen', route: { steps: [{ relayId: 'k站订阅', relayName: 'k站订阅', outcome: 'failed' }, { relayId: 'k站余额', relayName: 'k站余额', outcome: 'answered' }] } },
+    ].map(row => JSON.stringify(row)).join('\n') + '\n', 'utf8');
+
+    let liveLogs = [];
+    const reader = new TokenStatsReader({
+      codexHome: home,
+      requestLogPath,
+      providerCachePath,
+      requestLogProvider: () => liveLogs,
+    });
+
+    const initialDaily = await reader.dailySummary(dateKey);
+    assert.equal(initialDaily.totalTokens, 6600);
+    assert.equal(initialDaily.providers.find(p => p.provider === 'k站订阅')?.totalTokens, 1100);
+    assert.equal(initialDaily.providers.find(p => p.provider === 'k站余额')?.totalTokens, 2200);
+    assert.equal(initialDaily.providers.find(p => p.provider === 'gemini-4-hydrogen')?.autoRouted, true);
+
+    // Live /request-log/recent arrives for the third response and invalidates daily cache.
+    liveLogs = [
+      { threadId, finalResponseId: 'resp-auto-live', relayId: 'k站余额', relayName: 'k站余额', model: 'gemini-4-hydrogen', upstreamModel: 'gemini-4-hydrogen', success: true, durationMs: 2000, firstTokenMs: 400, outputTokens: 300, timestamp: ts },
+    ];
+    const updatedDaily = await reader.dailySummary(dateKey);
+    assert.equal(updatedDaily.providers.length, 2);
+    assert.equal(updatedDaily.providers.find(p => p.provider === 'k站余额')?.totalTokens, 5500);
+    assert.equal(updatedDaily.providers.find(p => p.provider === 'k站余额')?.autoRouted, false);
+
+    const turnMetrics = await reader.threadTurnMetrics(threadId);
+    assert.equal(turnMetrics.get('turn-auto-3')?.provider, 'k站余额');
+
+    await reader.providerCacheSaving;
+    // Simulate Codex++ rotating request-log.jsonl: cached mappings still resolve in a fresh reader.
+    writeFileSync(requestLogPath, '', 'utf8');
+    const readerAfterTrim = new TokenStatsReader({
+      codexHome: home,
+      requestLogPath,
+      providerCachePath,
+      requestLogProvider: () => [],
+    });
+    const threadStats = await readerAfterTrim.threadSummary(threadId, dateKey);
+    assert.equal(threadStats.total.providers.length, 2);
+    assert.equal(threadStats.total.providers.find(p => p.provider === 'k站余额')?.totalTokens, 5500);
+    assert.equal(threadStats.total.providers.find(p => p.provider === 'k站订阅')?.totalTokens, 1100);
+    assert.equal(threadStats.latestProvider, 'k站余额');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

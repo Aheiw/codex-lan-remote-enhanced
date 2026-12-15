@@ -1,11 +1,15 @@
 package dev.codexlan.remote;
 
 import android.app.*;
+import android.Manifest;
 import android.content.*;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.*;
 import android.net.Uri;
+import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.provider.MediaStore;
 import android.view.*;
 import android.widget.*;
 import org.json.*;
@@ -13,10 +17,13 @@ import java.io.*;
 import java.util.*;
 import java.util.concurrent.*;
 
-/** Draft files are local immutable copies; uploading never sends a chat message. */
+/** Files use copies and computer folders use references. Only the composer sends them. */
 final class ComposeAttachments {
     static final int PICK=2412;
+    static final int CAMERA=2413;
+    static final int CAMERA_PERMISSION=2414;
     private final Activity activity;
+    private final ChatFiles previews;
     private final java.util.function.Supplier<RemoteApi> connection;
     private final java.util.function.Supplier<String> selectedChat;
     private final Runnable changed;
@@ -28,13 +35,21 @@ final class ComposeAttachments {
     private final Set<RemoteApi> channels=ConcurrentHashMap.newKeySet();
     private final File directory;
     private LinearLayout strip;
+    private PopupWindow pickerPopup;
+    private ComputerFilePicker computerPicker;
     private volatile boolean closed;
+    private Bundle pendingCamera;
     private String shownScope="";
+    private boolean previewPending;
     private static final class Item {
+        String computerFileId = "";
+        boolean directory;
+        String computerLabel() { return directory ? "电脑文件夹" : "电脑文件"; }
         String id,computer,chat,name,mime,serverId="",state="等待上传",error="";long size;File file;boolean working;volatile boolean removed;Bitmap thumbnail;
         LinearLayout cardView;ImageView iconView;TextView nameView,stateView;
     }
-    ComposeAttachments(Activity activity,java.util.function.Supplier<RemoteApi> connection,java.util.function.Supplier<String> chat,Runnable changed){
+    ComposeAttachments(Activity activity,ChatFiles previews,java.util.function.Supplier<RemoteApi> connection,java.util.function.Supplier<String> chat,Runnable changed){
+        this.previews = previews;
         this.activity=activity;this.connection=connection;this.selectedChat=chat;this.changed=changed;directory=new File(activity.getFilesDir(),"attachment-drafts");directory.mkdirs();load();
     }
     private int dp(int n){return Math.round(n*activity.getResources().getDisplayMetrics().density);}
@@ -42,11 +57,43 @@ final class ComposeAttachments {
     private boolean current(Item item){RemoteApi api=connection.get();return api!=null&&api.fingerprint.equals(item.computer)&&selectedChat.get().equals(item.chat);}
     private void load(){
         try{JSONObject manifest=new JSONObject(new String(java.nio.file.Files.readAllBytes(new File(directory,"manifest.json").toPath()),java.nio.charset.StandardCharsets.UTF_8));JSONArray rows=manifest.optJSONArray("items");if(rows==null)return;
-            for(int i=0;i<rows.length();i++){JSONObject row=rows.getJSONObject(i);String id=row.getString("id");if(!id.matches("[a-f0-9-]{36}"))continue;File file=new File(directory,id+".bin");if(!file.isFile())continue;Item item=new Item();item.id=id;item.file=file;item.computer=row.getString("computer");item.chat=row.getString("chat");item.name=row.getString("name");item.mime=row.optString("mime","application/octet-stream");item.size=file.length();item.serverId=row.optString("serverId");item.state=item.serverId.isEmpty()?"点击重试上传":"已上传";items.add(item);}
+            for(int i=0;i<rows.length();i++){
+                JSONObject row=rows.getJSONObject(i);
+                String id=row.getString("id");
+                if(!id.matches("[a-f0-9-]{36}"))continue;
+                Item item=new Item();
+                item.id=id;
+                item.computer=row.getString("computer");
+                item.chat=row.getString("chat");
+                item.name=row.getString("name");
+                item.mime=row.optString("mime","application/octet-stream");
+                item.serverId=row.optString("serverId");
+                item.computerFileId=row.optString("computerFileId");
+                if(!item.computerFileId.isEmpty()){
+                    item.directory=row.optBoolean("directory");
+                    item.size=row.optLong("size");
+                    item.state=item.serverId.isEmpty()?"点击重试添加":item.computerLabel()+" · 已添加";
+                }else{
+                    item.file=new File(directory,id+".bin");
+                    if(!item.file.isFile())continue;
+                    item.size=item.file.length();
+                    item.state=item.serverId.isEmpty()?"点击重试上传":"已上传";
+                }
+                items.add(item);
+            }
         }catch(Exception ignored){}
     }
     private String manifestSnapshot(){
-        try{JSONArray rows=new JSONArray();for(Item item:items)if(!item.removed&&item.file!=null&&item.file.isFile())rows.put(new JSONObject().put("id",item.id).put("computer",item.computer).put("chat",item.chat).put("name",item.name).put("mime",item.mime).put("serverId",item.serverId));return new JSONObject().put("items",rows).toString();}
+        try{
+            JSONArray rows=new JSONArray();
+            for(Item item:items){
+                if(item.removed||item.computerFileId.isEmpty()&&(item.file==null||!item.file.isFile()))continue;
+                rows.put(new JSONObject().put("id",item.id).put("computer",item.computer).put("chat",item.chat)
+                    .put("name",item.name).put("mime",item.mime).put("serverId",item.serverId)
+                    .put("computerFileId",item.computerFileId).put("directory",item.directory).put("size",item.size));
+            }
+            return new JSONObject().put("items",rows).toString();
+        }
         catch(Exception ignored){return null;}
     }
     private void writeManifest(String json){
@@ -66,53 +113,315 @@ final class ComposeAttachments {
         });
     }
     void bind(LinearLayout strip){this.strip=strip;refresh();}
-    void sync(){RemoteApi api=connection.get();String scope=(api==null?"":api.fingerprint)+"\n"+selectedChat.get();if(!scope.equals(shownScope))refresh();}
+    void sync(){
+        RemoteApi api=connection.get();
+        String scope=(api==null?"":api.fingerprint)+"\n"+selectedChat.get();
+        if(!scope.equals(shownScope)){
+            if(computerPicker!=null)computerPicker.dismiss();
+            refresh();
+        }
+    }
     boolean hasFiles(){for(Item item:items)if(!item.removed&&current(item))return true;return false;}
     boolean ready(){for(Item item:items)if(!item.removed&&current(item)&&(item.working||item.serverId.isEmpty()))return false;return true;}
     JSONArray ids(){JSONArray result=new JSONArray();for(Item item:items)if(!item.removed&&current(item)&&!item.serverId.isEmpty())result.put(item.serverId);return result;}
-    void choose(){
+    void choose(){choose(null);}
+    void choose(View anchor){
         RemoteApi api=connection.get();String chat=selectedChat.get();if(api==null||chat.isEmpty()){Toast.makeText(activity,"请先选择会话",Toast.LENGTH_LONG).show();return;}
-        new AlertDialog.Builder(activity).setTitle("添加附件").setItems(new String[]{"选择照片或图片","选择任意文件"},(dialog,index)->{
-            activity.getPreferences(Context.MODE_PRIVATE).edit().putString("attachmentPickerComputer",api.fingerprint).putString("attachmentPickerChat",chat).apply();
-            Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(index==0?"image/*":"*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-            try{activity.startActivityForResult(intent,PICK);}catch(ActivityNotFoundException error){Toast.makeText(activity,"系统文件选择器不可用",Toast.LENGTH_LONG).show();}
-        }).show();
+        if(pickerPopup!=null){pickerPopup.dismiss();pickerPopup=null;}
+        UiPalette palette=UiPalette.of(activity);
+        LinearLayout panel=new LinearLayout(activity);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(8),dp(8),dp(8),dp(8));
+        android.graphics.drawable.GradientDrawable shape=new android.graphics.drawable.GradientDrawable();
+        shape.setColor(palette.dark?Color.rgb(34,36,36):Color.rgb(252,253,252));
+        shape.setCornerRadius(dp(20));
+        shape.setStroke(Math.max(1,dp(1)),palette.dark?Color.rgb(56,58,57):Color.rgb(222,227,224));
+        panel.setBackground(shape);panel.setClipToOutline(true);
+
+        TextView heading=label("添加附件",12);heading.setTextColor(palette.muted);heading.setPadding(dp(12),dp(6),dp(12),dp(6));panel.addView(heading);
+        final Dialog[] fallbackDialog={null};
+        Runnable closePicker=()->{if(pickerPopup!=null){pickerPopup.dismiss();pickerPopup=null;}if(fallbackDialog[0]!=null){fallbackDialog[0].dismiss();fallbackDialog[0]=null;}};
+
+        panel.addView(pickerRow(palette,"camera","拍照","使用相机拍摄一张图片",false,v->{
+            closePicker.run();takePhoto(api.fingerprint, chat);
+        }));
+        panel.addView(pickerRow(palette,"image","照片与图片","从相册选取一张或多张图片",false,v->{
+            closePicker.run();launchPicker(api.fingerprint,chat,"image/*");
+        }));
+        panel.addView(pickerRow(palette,"file","文件与文档","从手机选择代码、PDF、表格等",false,v->{
+            closePicker.run();launchPicker(api.fingerprint,chat,"*/*");
+        }));
+        panel.addView(pickerRow(palette,"desktop","电脑文件","选择电脑上的文件或文件夹",false,v->{
+            closePicker.run();
+            computerPicker=new ComputerFilePicker(activity,api,chat,worker,selected->addComputerFiles(api,chat,selected));
+            computerPicker.show();
+        }));
+
+        ScrollView scroll=new ScrollView(activity);
+        scroll.addView(panel);
+        if(anchor!=null){
+            pickerPopup=AnchoredMenu.show(activity,anchor,scroll,dp(276),false);
+            pickerPopup.setOnDismissListener(()->pickerPopup=null);
+        }else{
+            Dialog dialog=new Dialog(activity);dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);dialog.setContentView(scroll);
+            if(dialog.getWindow()!=null){dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));dialog.getWindow().setLayout(dp(290),-2);}
+            fallbackDialog[0]=dialog;dialog.show();
+        }
+    }
+    private void addComputerFiles(RemoteApi api,String chat,Collection<JSONObject> selected){
+        RemoteApi active=connection.get();
+        if(closed||active==null||!api.fingerprint.equals(active.fingerprint)||!chat.equals(selectedChat.get())){
+            Toast.makeText(activity,"会话已切换，请重新选择文件",Toast.LENGTH_LONG).show();
+            return;
+        }
+        List<Item> added=new ArrayList<>();
+        Set<String> existing=new HashSet<>();
+        for(Item item:items)if(current(item))existing.add(item.computerFileId);
+        for(JSONObject entry:selected){
+            String id=entry.optString("id");
+            if(!existing.add(id))continue;
+            Item item=new Item();
+            item.id=UUID.randomUUID().toString();
+            item.computer=api.fingerprint;
+            item.chat=chat;
+            item.computerFileId=id;
+            item.name=entry.optString("name");
+            item.directory=entry.optBoolean("directory");
+            item.mime=item.directory?"inode/directory":"application/octet-stream";
+            item.state="正在添加"+item.computerLabel()+"…";
+            added.add(item);
+        }
+        if(added.isEmpty()){
+            Toast.makeText(activity,"所选内容已在草稿中",Toast.LENGTH_SHORT).show();
+            return;
+        }
+        items.addAll(added);
+        save();
+        refresh();
+        for(Item item:added)upload(item);
+    }
+    private View pickerRow(UiPalette palette,String iconName,String titleText,String subtitleText,boolean highlight,View.OnClickListener click){
+        LinearLayout row=new LinearLayout(activity);row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(10),dp(10),dp(10),dp(10));
+        android.graphics.drawable.GradientDrawable base=new android.graphics.drawable.GradientDrawable();base.setColor(Color.TRANSPARENT);base.setCornerRadius(dp(14));
+        android.graphics.drawable.GradientDrawable mask=new android.graphics.drawable.GradientDrawable();mask.setColor(Color.WHITE);mask.setCornerRadius(dp(14));
+        row.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(palette.dark?0x22ffffff:0x14000000),base,mask));
+
+        ImageView icon=new ImageView(activity);icon.setImageDrawable(new UiIcon(iconName,palette.accent));icon.setPadding(dp(9),dp(9),dp(9),dp(9));
+        android.graphics.drawable.GradientDrawable tile=new android.graphics.drawable.GradientDrawable();
+        tile.setColor(highlight?(palette.dark?Color.rgb(42,63,52):Color.rgb(219,236,226)):(palette.dark?Color.rgb(47,50,49):Color.rgb(236,242,238)));
+        tile.setCornerRadius(dp(12));icon.setBackground(tile);
+        row.addView(icon,new LinearLayout.LayoutParams(dp(40),dp(40)));
+
+        LinearLayout texts=new LinearLayout(activity);texts.setOrientation(LinearLayout.VERTICAL);texts.setPadding(dp(12),0,dp(4),0);
+        TextView title=label(titleText,14);title.setTypeface(null,Typeface.BOLD);texts.addView(title);
+        TextView subtitle=label(subtitleText,12);subtitle.setTextColor(highlight?palette.accent:palette.muted);subtitle.setPadding(0,dp(2),0,0);texts.addView(subtitle);
+        row.addView(texts,new LinearLayout.LayoutParams(0,-2,1));
+        row.setContentDescription(titleText+"，"+subtitleText);
+        row.setOnClickListener(click);
+        return row;
+    }
+    private void launchPicker(String computer,String chat,String mime){
+        activity.getPreferences(Context.MODE_PRIVATE).edit().putString("attachmentPickerComputer",computer).putString("attachmentPickerChat",chat).apply();
+        Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(mime).putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try{activity.startActivityForResult(intent,PICK);}catch(ActivityNotFoundException error){Toast.makeText(activity,"系统文件选择器不可用",Toast.LENGTH_LONG).show();}
+    }
+    void saveCameraState(Bundle state) {
+        if (pendingCamera != null) state.putBundle("pendingCamera", new Bundle(pendingCamera));
+    }
+
+    void restoreCameraState(Bundle state) {
+        pendingCamera = state.getBundle("pendingCamera");
+    }
+
+    private void takePhoto(String computer, String chat) {
+        if (pendingCamera != null) return;
+        pendingCamera = new Bundle();
+        pendingCamera.putString("computer", computer);
+        pendingCamera.putString("chat", chat);
+        if (activity.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            activity.requestPermissions(new String[]{Manifest.permission.CAMERA}, CAMERA_PERMISSION);
+            return;
+        }
+        launchCamera();
+    }
+
+    private void launchCamera() {
+        File root = new File(activity.getCacheDir(), "camera");
+        File target;
+        try {
+            if (!root.isDirectory() && !root.mkdirs() && !root.isDirectory()) throw new IOException();
+            target = File.createTempFile("camera-", ".jpg", root);
+        } catch (IOException error) {
+            pendingCamera = null;
+            Toast.makeText(activity, "无法准备拍照缓存", Toast.LENGTH_LONG).show();
+            return;
+        }
+        pendingCamera.putString("file", target.getName());
+        Uri output = PreviewProvider.cameraUri(activity, target.getName());
+        Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+            .putExtra(MediaStore.EXTRA_OUTPUT, output)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        intent.setClipData(ClipData.newRawUri("拍照", output));
+        try {
+            activity.startActivityForResult(intent, CAMERA);
+        } catch (RuntimeException error) {
+            pendingCamera = null;
+            target.delete();
+            String message = error instanceof ActivityNotFoundException ? "手机没有可用的相机应用" : "无法打开相机";
+            Toast.makeText(activity, message, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    boolean permissionResult(int request, int[] results) {
+        if (request != CAMERA_PERMISSION) return false;
+        if (pendingCamera == null || pendingCamera.containsKey("file")) return true;
+        if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
+            launchCamera();
+        } else {
+            pendingCamera = null;
+            Toast.makeText(activity, "未开启相机权限，无法拍照", Toast.LENGTH_LONG).show();
+        }
+        return true;
+    }
+
+    private void cameraResult(int result) {
+        Bundle request = pendingCamera;
+        pendingCamera = null;
+        if (request == null || !request.containsKey("file")) return;
+        File capture = new File(new File(activity.getCacheDir(), "camera"), request.getString("file"));
+        if (result != Activity.RESULT_OK || capture.length() == 0) {
+            capture.delete();
+            if (result == Activity.RESULT_OK) Toast.makeText(activity, "没有得到拍摄的图片", Toast.LENGTH_LONG).show();
+            return;
+        }
+        RemoteApi api = connection.get();
+        if (api == null || !api.fingerprint.equals(request.getString("computer"))
+                || !selectedChat.get().equals(request.getString("chat"))) {
+            capture.delete();
+            Toast.makeText(activity, "会话已切换，请重新拍照", Toast.LENGTH_LONG).show();
+            return;
+        }
+        Uri uri = PreviewProvider.cameraUri(activity, capture.getName());
+        if (!addUris(Collections.singletonList(uri), capture::delete)) capture.delete();
+    }
+    boolean addUris(List<Uri> uris,Runnable onEachDone){
+        if(uris==null||uris.isEmpty())return false;
+        RemoteApi api=connection.get();String chat=selectedChat.get();
+        if(api==null||chat.isEmpty()){Toast.makeText(activity,"请先选择会话",Toast.LENGTH_LONG).show();return false;}
+        boolean added=false;
+        for(Uri uri:uris){
+            if(uri==null)continue;
+            Item item=new Item();item.id=UUID.randomUUID().toString();item.computer=api.fingerprint;item.chat=chat;item.name="图片";item.mime="image/png";item.state="正在读取图片…";item.working=true;items.add(item);
+            worker.execute(()->prepare(item,uri,onEachDone));
+            added=true;
+        }
+        if(added)refresh();
+        return added;
     }
     boolean result(int request,int result,Intent data){
+        if (request == CAMERA) {
+            cameraResult(result);
+            return true;
+        }
         if(request!=PICK)return false;if(result!=Activity.RESULT_OK||data==null)return true;
         String computer=activity.getPreferences(Context.MODE_PRIVATE).getString("attachmentPickerComputer",""),chat=activity.getPreferences(Context.MODE_PRIVATE).getString("attachmentPickerChat","");
         ArrayList<Uri> uris=new ArrayList<>();if(data.getClipData()!=null){for(int i=0;i<data.getClipData().getItemCount();i++)uris.add(data.getClipData().getItemAt(i).getUri());}else if(data.getData()!=null)uris.add(data.getData());
         for(Uri uri:uris){
             try{activity.getContentResolver().takePersistableUriPermission(uri,data.getFlags()&Intent.FLAG_GRANT_READ_URI_PERMISSION);}catch(Exception ignored){}
             Item item=new Item();item.id=UUID.randomUUID().toString();item.computer=computer;item.chat=chat;item.name="文件";item.mime="application/octet-stream";item.state="正在读取文件…";item.working=true;items.add(item);
-            worker.execute(()->prepare(item,uri));
+            worker.execute(()->prepare(item,uri,null));
         }
         if(!uris.isEmpty())refresh();
         return true;
     }
-    private void prepare(Item item,Uri uri){
+    private static String detectRasterExt(File file){
+        byte[] head=new byte[16];
+        try(InputStream in=new FileInputStream(file)){
+            int total=0,n;while(total<head.length&&(n=in.read(head,total,head.length-total))>0)total+=n;
+            if(total>=8&&(head[0]&255)==137&&head[1]=='P'&&head[2]=='N'&&head[3]=='G'&&head[4]==13&&head[5]==10&&head[6]==26&&head[7]==10)return "png";
+            if(total>=3&&(head[0]&255)==255&&(head[1]&255)==216&&(head[2]&255)==255)return "jpg";
+            if(total>=6&&head[0]=='G'&&head[1]=='I'&&head[2]=='F'&&head[3]=='8'&&(head[4]=='7'||head[4]=='9')&&head[5]=='a')return "gif";
+            if(total>=12&&head[0]=='R'&&head[1]=='I'&&head[2]=='F'&&head[3]=='F'&&head[8]=='W'&&head[9]=='E'&&head[10]=='B'&&head[11]=='P')return "webp";
+        }catch(Exception ignored){}
+        return null;
+    }
+    private static String mimeForExt(String ext){
+        switch(ext){
+            case "png":return "image/png";
+            case "jpg":return "image/jpeg";
+            case "gif":return "image/gif";
+            case "webp":return "image/webp";
+            default:return "application/octet-stream";
+        }
+    }
+    private static boolean hasMatchingExt(String name,String ext){
+        String lower=name.toLowerCase(Locale.ROOT);
+        if("jpg".equals(ext))return lower.endsWith(".jpg")||lower.endsWith(".jpeg");
+        return lower.endsWith("."+ext);
+    }
+    private void prepare(Item item,Uri uri,Runnable onDone){
         File file=new File(directory,item.id+".bin");
         try{
-            String name="文件",mime=activity.getContentResolver().getType(uri);
-            try(Cursor cursor=activity.getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){if(cursor!=null&&cursor.moveToFirst()){int n=cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);if(n>=0&&!cursor.isNull(n))name=cursor.getString(n);}}
+            String name=item.name!=null&&!item.name.isEmpty()?item.name:"文件",mime=activity.getContentResolver().getType(uri);
+            try(Cursor cursor=activity.getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){if(cursor!=null&&cursor.moveToFirst()){int n=cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);if(n>=0&&!cursor.isNull(n)&&!cursor.getString(n).trim().isEmpty())name=cursor.getString(n).trim();}}
             long size=0;
             try(InputStream input=activity.getContentResolver().openInputStream(uri);OutputStream output=new FileOutputStream(file)){if(input==null)throw new IOException("无法读取所选文件");byte[] block=new byte[65536];int n;while((n=input.read(block))!=-1){if(closed||item.removed||Thread.currentThread().isInterrupted())throw new InterruptedIOException();size+=n;output.write(block,0,n);}}
+            String detectedExt=detectRasterExt(file);
+            if(detectedExt!=null){
+                mime=mimeForExt(detectedExt);
+                if("文件".equals(name)||"图片".equals(name))name="clipboard-"+(System.currentTimeMillis()%100000)+"."+detectedExt;
+                else if(!hasMatchingExt(name,detectedExt))name=name+"."+detectedExt;
+            }else if(mime!=null&&mime.toLowerCase(Locale.ROOT).startsWith("image/")){
+                Bitmap decoded=BitmapFactory.decodeFile(file.getPath());
+                if(decoded!=null){
+                    try(OutputStream out=new FileOutputStream(file)){decoded.compress(Bitmap.CompressFormat.PNG,100,out);}finally{decoded.recycle();}
+                    size=file.length();mime="image/png";
+                    if("文件".equals(name)||"图片".equals(name))name="clipboard-"+(System.currentTimeMillis()%100000)+".png";
+                    else if(!hasMatchingExt(name,"png"))name=name+".png";
+                }
+            }
             final String selectedName=name,selectedMime=mime==null?"application/octet-stream":mime;final long selectedSize=size;Bitmap thumbnail=thumbnail(file,selectedMime);
             activity.runOnUiThread(()->{if(closed||activity.isDestroyed()||item.removed){file.delete();return;}item.file=file;item.size=selectedSize;item.name=selectedName;item.mime=selectedMime;item.thumbnail=thumbnail;item.working=false;save();upload(item);});
         }catch(Exception error){file.delete();ui(()->{item.working=false;item.state="读取失败";item.error=error.getMessage();updateCard(item,true);});}
-        finally{try{activity.getContentResolver().releasePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION);}catch(Exception ignored){}}
+        finally{
+            try{activity.getContentResolver().releasePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION);}catch(Exception ignored){}
+            if(onDone!=null)try{onDone.run();}catch(Exception ignored){}
+        }
     }
     private Bitmap thumbnail(File file,String mime){if(!mime.startsWith("image/"))return null;try{BitmapFactory.Options bounds=new BitmapFactory.Options();bounds.inJustDecodeBounds=true;BitmapFactory.decodeFile(file.getPath(),bounds);if(bounds.outWidth<=0||bounds.outHeight<=0)return null;BitmapFactory.Options options=new BitmapFactory.Options();options.inSampleSize=1;while(bounds.outWidth/options.inSampleSize>128||bounds.outHeight/options.inSampleSize>128)options.inSampleSize*=2;return BitmapFactory.decodeFile(file.getPath(),options);}catch(Exception ignored){return null;}}
     private void upload(Item item){
         RemoteApi api=connection.get();if(item.removed||item.working)return;
-        if(item.file==null||!item.file.isFile()){item.error="请移除后重新选择文件";updateCard(item,true);return;}
+        boolean remote=!item.computerFileId.isEmpty();
+        if(!remote&&(item.file==null||!item.file.isFile())){item.error="请移除后重新选择文件";updateCard(item,true);return;}
         if(api==null||!api.fingerprint.equals(item.computer)){item.state="等待连接原电脑";updateCard(item,true);return;}
-        item.working=true;item.error="";item.state="上传中 0%";updateCard(item,true);RemoteApi channel=api.readChannel();channels.add(channel);
+        item.working=true;item.error="";item.state=remote?"正在添加"+item.computerLabel()+"…":"上传中 0%";updateCard(item,true);RemoteApi channel=api.readChannel();channels.add(channel);
         worker.execute(()->{try{
             if(closed||item.removed)throw new InterruptedIOException();
-            JSONObject result=channel.upload(item.file,item.chat,item.name,item.mime,item.id,new java.util.function.LongConsumer(){long last;public void accept(long bytes){long now=System.currentTimeMillis();if(now-last<200)return;last=now;ui(()->{item.state="上传中 "+(item.size==0?100:Math.min(99,(long)(100.0*bytes/item.size)))+"%";updateCard(item,false);});}});
-            ui(()->{item.working=false;item.serverId=result.optString("id");item.name=result.optString("name",item.name);item.state="已上传";if(item.removed){item.file.delete();discardRemote(item);return;}save();updateCard(item,true);});
-        }catch(Exception error){ui(()->{item.working=false;if(item.removed){item.file.delete();return;}item.state="上传失败 · 点击重试";item.error=error.getMessage()==null?"连接中断":error.getMessage();save();updateCard(item,true);});}
+            JSONObject result;
+            if(remote){
+                JSONObject request=new JSONObject().put("threadId",item.chat).put("id",item.computerFileId);
+                result=channel.call("POST","/v1/computer-files/attach",request,item.id,8000,180000).getJSONObject("file");
+            }else{
+                result=channel.upload(item.file,item.chat,item.name,item.mime,item.id,new java.util.function.LongConsumer(){long last;public void accept(long bytes){long now=System.currentTimeMillis();if(now-last<200)return;last=now;ui(()->{item.state="上传中 "+(item.size==0?100:Math.min(99,(long)(100.0*bytes/item.size)))+"%";updateCard(item,false);});}});
+            }
+            String serverId=result.getString("id");
+            ui(()->{
+                item.working=false;
+                item.serverId=serverId;
+                item.name=result.optString("name",item.name);
+                item.mime=result.optString("mime",item.mime);
+                item.directory=remote&&"directory".equals(result.optString("kind"));
+                if(remote&&!item.directory&&!"image".equals(result.optString("kind")))item.mime="application/octet-stream";
+                item.size=result.optLong("size",item.size);
+                item.state=remote?item.computerLabel()+" · 已添加":"已上传";
+                if(item.removed){if(item.file!=null)item.file.delete();discardRemote(item);return;}
+                save();updateCard(item,true);
+            });
+        }catch(Exception error){ui(()->{
+            item.working=false;
+            if(item.removed){if(item.file!=null)item.file.delete();return;}
+            item.state=remote?"添加失败 · 点击重试":"上传失败 · 点击重试";
+            item.error=error.getMessage()==null?"连接中断":error.getMessage();
+            save();updateCard(item,true);
+        });}
         finally{channel.cancel();channels.remove(channel);}});
     }
     private void discardRemote(Item item){RemoteApi api=connection.get();if(item.serverId.isEmpty()||api==null||!api.fingerprint.equals(item.computer))return;RemoteApi channel=api.readChannel();channels.add(channel);worker.execute(()->{try{channel.call("DELETE","/v1/upload?threadId="+java.net.URLEncoder.encode(item.chat,"UTF-8")+"&id="+item.serverId,null,null);}catch(Exception ignored){}finally{channel.cancel();channels.remove(channel);}});}
@@ -121,11 +430,12 @@ final class ComposeAttachments {
     private void bindItemContent(Item item,UiPalette palette){
         if(item.iconView!=null){
             if(item.thumbnail!=null){item.iconView.setImageBitmap(item.thumbnail);item.iconView.setScaleType(ImageView.ScaleType.CENTER_CROP);}
-            else item.iconView.setImageDrawable(new UiIcon(item.mime.startsWith("image/")?"image":"file",palette.accent));
+            else item.iconView.setImageDrawable(new UiIcon(item.directory?"folder":item.mime.startsWith("image/")?"image":"file",palette.accent));
         }
         if(item.nameView!=null)item.nameView.setText(item.name);
         if(item.stateView!=null){
-            item.stateView.setText(item.state+(item.size>0?" · "+android.text.format.Formatter.formatShortFileSize(activity,item.size):""));
+            String hint=!item.serverId.isEmpty()&&item.mime.startsWith("image/")?" · 点击预览":"";
+            item.stateView.setText(item.state+hint+(item.size>0?" · "+android.text.format.Formatter.formatShortFileSize(activity,item.size):""));
             item.stateView.setTextColor(item.error.isEmpty()?palette.muted:0xffe58675);
         }
         if(item.cardView!=null)item.cardView.setContentDescription(item.name+"，"+item.state+"，"+item.error);
@@ -136,6 +446,52 @@ final class ComposeAttachments {
         bindItemContent(item,UiPalette.of(activity));
         if(notifyReady)changed.run();
     }
+    private void removeAttachment(Item item){
+        if(item.removed)return;
+        item.removed=true;
+        items.remove(item);
+        if(!item.working&&item.file!=null)item.file.delete();
+        discardRemote(item);
+        save();
+        refresh();
+    }
+    private Bitmap readImage(Item item,RemoteApi api)throws Exception{
+        if(item.file!=null)return ChatFiles.decode(item.file,2400);
+        File preview=File.createTempFile("draft-preview-",".tmp",activity.getCacheDir());
+        RemoteApi channel=api.readChannel();
+        channels.add(channel);
+        try{
+            if(closed||item.removed)return null;
+            channel.downloadTo(preview,item.chat,item.serverId,true);
+            return ChatFiles.decode(preview,2400);
+        }finally{
+            channels.remove(channel);
+            channel.cancel();
+            preview.delete();
+        }
+    }
+    private void previewImage(Item item){
+        if(previewPending||closed||!current(item))return;
+        RemoteApi api=connection.get();
+        previewPending=true;
+        if(item.file==null)Toast.makeText(activity,"正在读取电脑图片…",Toast.LENGTH_SHORT).show();
+        worker.execute(()->{
+            Bitmap decoded;
+            try{decoded=readImage(item,api);}
+            catch(Exception error){decoded=null;}
+            Bitmap bitmap=decoded;
+            ui(()->{
+                previewPending=false;
+                if(item.removed||!current(item)||activity.isFinishing())return;
+                if(bitmap==null){
+                    Toast.makeText(activity,"无法读取图片，请重新选择",Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                String size = android.text.format.Formatter.formatShortFileSize(activity, item.size);
+                previews.draftImage(item.name + " · " + size, bitmap, () -> removeAttachment(item));
+            });
+        });
+    }
     void refresh(){
         RemoteApi api=connection.get();shownScope=(api==null?"":api.fingerprint)+"\n"+selectedChat.get();
         for(Item item:items){item.cardView=null;item.iconView=null;item.nameView=null;item.stateView=null;}
@@ -145,14 +501,23 @@ final class ComposeAttachments {
             ImageView icon=new ImageView(activity);card.addView(icon,new LinearLayout.LayoutParams(dp(40),dp(40)));
             LinearLayout description=new LinearLayout(activity);description.setOrientation(LinearLayout.VERTICAL);description.setPadding(dp(8),0,0,0);TextView name=label(item.name,13);name.setSingleLine(true);name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);description.addView(name);TextView state=label("",11);state.setMaxLines(2);description.addView(state);card.addView(description,new LinearLayout.LayoutParams(0,-2,1));
             item.cardView=card;item.iconView=icon;item.nameView=name;item.stateView=state;bindItemContent(item,palette);
-            card.setOnClickListener(v->{if(!item.working&&item.serverId.isEmpty()){if(!item.error.isEmpty())Toast.makeText(activity,item.error,Toast.LENGTH_LONG).show();upload(item);}});
-            ImageButton remove=new ImageButton(activity);remove.setImageDrawable(new UiIcon("close",palette.foreground));remove.setBackgroundColor(Color.TRANSPARENT);remove.setContentDescription("移除附件 "+item.name);remove.setPadding(dp(10),dp(10),dp(10),dp(10));card.addView(remove,new LinearLayout.LayoutParams(dp(40),dp(48)));remove.setOnClickListener(v->{item.removed=true;items.remove(item);if(!item.working&&item.file!=null)item.file.delete();discardRemote(item);save();refresh();});
+            card.setOnClickListener(v->{
+                if(item.working||item.removed)return;
+                if(item.serverId.isEmpty()){
+                    if(!item.error.isEmpty())Toast.makeText(activity,item.error,Toast.LENGTH_LONG).show();
+                    upload(item);
+                }else if(item.mime.startsWith("image/")){
+                    previewImage(item);
+                }
+            });
+            ImageButton remove=new ImageButton(activity);remove.setImageDrawable(new UiIcon("close",palette.foreground));remove.setBackgroundColor(Color.TRANSPARENT);remove.setContentDescription("移除附件 "+item.name);remove.setPadding(dp(10),dp(10),dp(10),dp(10));card.addView(remove,new LinearLayout.LayoutParams(dp(40),dp(48)));remove.setOnClickListener(v->removeAttachment(item));
         }
         if(strip.getParent() instanceof View)((View)strip.getParent()).setVisibility(count==0?View.GONE:View.VISIBLE);
         changed.run();
     }
     void close(){
-        closed=true;strip=null;for(RemoteApi channel:channels)channel.cancel();worker.shutdownNow();
+        if(computerPicker!=null)computerPicker.dismiss();
+        closed=true;if(pickerPopup!=null){pickerPopup.dismiss();pickerPopup=null;}strip=null;for(RemoteApi channel:channels)channel.cancel();worker.shutdownNow();
         String snapshot=manifestSnapshot();saveWorker.shutdown();
         try{saveWorker.awaitTermination(1500,TimeUnit.MILLISECONDS);}catch(InterruptedException ignored){}
         writeManifest(snapshot);

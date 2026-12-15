@@ -47,10 +47,10 @@ export class GatewayRuntime {
     const devicesPath = join(this.root, 'secrets', 'devices.local.json');
     const devices = await readJson(devicesPath, []);
     const historyReader = config.codexBinary ? new HistoryReader(config.codexBinary) : undefined;
-    const bridge = new DesktopBridge(config.threads, { historyReader,backgroundHistoryReader:config.codexBinary?new HistoryReader(config.codexBinary):undefined, allowSelectedChats: config.allowSelectedChats,chatCreator:config.codexBinary?new ChatCreator(config.codexBinary):undefined });
+    const bridge = new DesktopBridge(config.threads, { historyReader,backgroundHistoryReader:config.codexBinary?new HistoryReader(config.codexBinary):undefined, allowSelectedChats: config.allowSelectedChats,chatCreator:config.codexBinary?new ChatCreator(config.codexBinary):undefined, providerCachePath: join(this.root, 'token-providers.local.json') });
     const connectionAddresses={ primary:`https://${config.host}:${config.port}`, ...(config.lanHost ? {lan:`https://${config.lanHost}:${config.port}`} : {}) };
     const lanHost = config.lanHost || (config.mode === 'existing' ? config.host : '');
-    const directHosts=[lanHost,...(config.overlayNoPair?[config.host]:[])].filter(Boolean);
+    const directHosts=[lanHost,...(config.overlayNoPair?[config.host,config.natHost]:[])].filter(Boolean);
     const uploadStore=new UploadStore(join(this.root,'uploads'));await uploadStore.ready;
     const gateway = createGateway({ tls: this.tls, bridge, uploadStore, desktopVersion, deviceId: this.identity.deviceId, deviceName: config.name, connectionAddresses, lanNoPair: config.lanNoPair, lanHost, directHosts, devices, saveDevices: value => atomicJson(devicesPath, value) });
     const servers=[gateway.server];
@@ -64,8 +64,31 @@ export class GatewayRuntime {
       try { discovery = await startLanDiscovery({ host:lanHost, hosts:directHosts, port:config.port, fingerprint:this.identity.fingerprint, deviceId:this.identity.deviceId, deviceName:config.name }); }
       catch { discoveryError = '局域网发现端口不可用，可手动输入电脑地址直连'; }
     }
+    const active = { config, gateway, bridge, servers, discovery, discoveryError };
+    if (config.natHost && ![config.host,config.lanHost].includes(config.natHost)) {
+      // The virtual adapter can appear after Windows sign-in.
+      const syncNat = () => {
+        const available = addresses().some(row => row.address === config.natHost && /natpierce|皎月/i.test(row.name));
+        if (!available && active.nat) {
+          active.nat.closeAllConnections();
+          active.nat.close();
+          active.nat = null;
+        }
+        if (!available || active.nat) return;
+        const listener = gateway.createListener();
+        active.nat = listener;
+        listener.on('error', () => {
+          if (active.nat === listener) active.nat = null;
+          listener.close();
+        });
+        listener.listen(config.port, config.natHost);
+      };
+      syncNat();
+      active.timer = setInterval(syncNat, 5000);
+      active.timer.unref();
+    }
     void bridge.connect();
-    return { config, gateway, bridge, servers, discovery, discoveryError };
+    return active;
   }
   async start(config) {
     if (!this.identity) await this.prepareIdentity();
@@ -84,6 +107,7 @@ export class GatewayRuntime {
     const active = this.active;
     return { running: !!active, mode: active?.config.mode || null, address: active ? `https://${active.config.host}:${active.config.port}` : null,
       lanAddress: active?.config.lanHost ? `https://${active.config.lanHost}:${active.config.port}` : null,
+      listeners: active ? [...active.servers, active.nat].filter(server => server?.listening).map(server => server.address().address) : [],
       fingerprint: this.identity?.fingerprint, deviceId: this.identity?.deviceId,
       lanNoPair: active?.config.lanNoPair === true, overlayNoPair: active?.config.overlayNoPair === true, discovery: !!active?.discovery, discoveryError: active?.discoveryError || '',
       chats: active?.bridge.snapshot().map(row => ({ id: row.id, name: row.name, ready: row.ready, writable: row.writable })) || [],
@@ -97,6 +121,8 @@ export class GatewayRuntime {
   async stop() {
     const active = this.active; if (!active) return;
     this.active = null; active.bridge.close(); if(active.discovery) active.discovery.close();
+    clearInterval(active.timer);
+    if (active.nat) active.servers.push(active.nat);
     await Promise.all(active.servers.map(server=>{server.closeAllConnections();return new Promise(resolve=>server.close(resolve));}));
   }
 }
