@@ -2709,16 +2709,19 @@ public final class MainActivity extends Activity {
                     if (api != original || isDestroyed()) return;
                     drafts.put(selectedThreadId, composer == null ? "" : composer.getText().toString());
                     selectedThreadId = response.optString("id");
+                    String createdName = response.optString("name", "新聊天");
                     if (composer != null) composer.setText("");
                     try {
                         startForegroundService(
                             new Intent(this, SessionService.class)
                                 .setAction(SessionService.ACTION_THREAD_CREATED)
                                 .putExtra("createdThreadId", selectedThreadId)
-                                .putExtra("name", response.optString("name", "新聊天"))
+                                .putExtra("name", createdName)
                                 .putExtra("baseThreadId", base)
                         );
-                        render(currentState);
+                    } catch (Exception ignored) {}
+                    try {
+                        render(MobileState.addCreatedThread(currentState, selectedThreadId, createdName, base));
                     } catch (Exception ignored) {}
                 });
             } catch (Exception e) {

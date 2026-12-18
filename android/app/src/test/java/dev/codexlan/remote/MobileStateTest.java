@@ -939,6 +939,11 @@ public class MobileStateTest {
         assertEquals("new-1", next.getString("selectedThreadId"));
         assertEquals(2, next.getJSONArray("catalog").length());
         assertEquals("project:p", next.getJSONArray("catalog").getJSONObject(1).getString("groupId"));
+        JSONObject created = next.getJSONArray("threads").getJSONObject(1);
+        assertEquals("new-1", created.getString("id"));
+        assertFalse(created.getBoolean("ready"));
+        assertTrue(created.getBoolean("historyReady"));
+        assertEquals(0, created.getJSONArray("turns").length());
         assertEquals(2, ChatCatalog.rows(next).size());
 
         JSONObject queuedThread = new JSONObject()
