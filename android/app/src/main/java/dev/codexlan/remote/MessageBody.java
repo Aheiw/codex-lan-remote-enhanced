@@ -2,6 +2,9 @@ package dev.codexlan.remote;
 
 import android.content.*;
 import android.widget.*;
+import android.view.ActionMode;
+import android.view.Menu;
+import android.view.MenuItem;
 import java.util.regex.*;
 
 /** Plain text stays native; rich messages use the bundled offline renderer. */
@@ -43,9 +46,34 @@ final class MessageBody {
         text.setTextSize(16);
         text.setLineSpacing(dp(context, 3), 1.12f);
         text.setTextIsSelectable(true);
+        enableQuote(text);
         text.setPadding(0, dp(context, 6), 0, dp(context, 8));
         parent.addView(text);
         return null;
+    }
+
+    static void enableQuote(TextView text) {
+        if (!(text.getContext() instanceof MainActivity activity)) return;
+        text.setCustomSelectionActionModeCallback(new ActionMode.Callback() {
+            private MenuItem quote;
+            public boolean onCreateActionMode(ActionMode mode, Menu menu) {
+                quote = menu.add(Menu.NONE, Menu.NONE, 0, "引用");
+                quote.setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
+                return true;
+            }
+            public boolean onPrepareActionMode(ActionMode mode, Menu menu) { return false; }
+            public void onDestroyActionMode(ActionMode mode) { quote = null; }
+            public boolean onActionItemClicked(ActionMode mode, MenuItem item) {
+                if (item != quote) return false;
+                int start = text.getSelectionStart();
+                int end = text.getSelectionEnd();
+                if (start < 0 || end < 0) return false;
+                String selection = text.getText().subSequence(Math.min(start, end), Math.max(start, end)).toString();
+                mode.finish();
+                activity.quoteSelection(selection);
+                return true;
+            }
+        });
     }
 
     static String fnv1a64Hex(String value) {

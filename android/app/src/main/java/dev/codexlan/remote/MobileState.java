@@ -118,6 +118,7 @@ final class MobileState {
                     }
                     while(turns.size()>50)turns.remove(turns.keySet().iterator().next());row=copyFields(history).put("turns",new JSONArray(turns.values()));
                     if(live.optBoolean("ready"))for(String field:new String[]{"ready","writable","activeTurnId","approvals","questions","queueSupported","queueResumeSupported","queuedMessages","metadataOnly","model","reasoningEffort","serviceTier","revision","runtimeStatus","activity","requestStatus"})if(live.has(field))row.put(field,live.get(field));
+                    for(String field:new String[]{"liveSyncStatus","liveSyncStage","liveSyncAttempts","liveSyncWaitMs"})if(live.has(field))row.put(field,live.get(field));
                 }
                 row.put("historyUpdatedAt",history.optLong("historyUpdatedAt"));}
             after.put(row);

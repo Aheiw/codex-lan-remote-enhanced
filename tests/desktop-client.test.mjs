@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +9,7 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
 import { ensureManager, restoreAutoStart } from '../desktop/client.mjs';
+import { desktopVersion } from '../desktop/version.mjs';
 
 test('Windows background entry does not launch a daemon when auto-start is disabled', async () => {
   const root=await mkdtemp(join(tmpdir(),'codex-lan-disabled-task-'));
@@ -27,7 +28,7 @@ async function fixture(t) {
   const server = http.createServer((request, response) => {
     requests++;
     assert.equal(request.headers.authorization, 'Bearer fixture-only');
-    setTimeout(() => { response.writeHead(200, {'content-type':'application/json'}); response.end('{"kind":"codex-lan-manager"}'); }, 150);
+    setTimeout(() => { response.writeHead(200, {'content-type':'application/json'}); response.end(JSON.stringify({kind:'codex-lan-manager',version:desktopVersion})); }, 150);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
@@ -35,6 +36,58 @@ async function fixture(t) {
   await writeFile(join(root,'manager.local.json'),JSON.stringify(endpoint));
   return {root,endpoint,requests:()=>requests};
 }
+
+test('a mismatched manager is shut down before the upgraded service is reused', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-lan-upgrade-'));
+  const endpointPath = join(root, 'manager.local.json');
+  const lockPath = join(root, 'manager.lock');
+  await mkdir(lockPath);
+  await writeFile(join(lockPath, 'pid'), '12345');
+  let shutdownRequests = 0;
+  let newEndpoint;
+  const oldServer = http.createServer((request, response) => {
+    assert.equal(request.headers.authorization, 'Bearer old-fixture');
+    response.writeHead(200, {'content-type':'application/json'});
+    if (request.url === '/api/shutdown') {
+      shutdownRequests++;
+      response.end('{"stopping":true}');
+      setTimeout(async () => {
+        await rm(lockPath, {recursive:true, force:true});
+        await unlink(endpointPath).catch(() => {});
+        oldServer.closeAllConnections();
+        await new Promise(resolve => oldServer.close(resolve));
+        await new Promise(resolve => newServer.listen(oldEndpointPort, '127.0.0.1', resolve));
+        await mkdir(lockPath);
+        await writeFile(join(lockPath, 'pid'), '67890');
+        await writeFile(endpointPath, JSON.stringify(newEndpoint));
+      }, 100);
+      return;
+    }
+    response.end('{"kind":"codex-lan-manager","version":"0.0.1"}');
+  });
+  const newServer = http.createServer((request, response) => {
+    assert.equal(request.headers.authorization, 'Bearer new-fixture');
+    response.writeHead(200, {'content-type':'application/json'});
+    response.end(JSON.stringify({kind:'codex-lan-manager',version:desktopVersion}));
+  });
+  await new Promise(resolve => oldServer.listen(0, '127.0.0.1', resolve));
+  const oldEndpointPort = oldServer.address().port;
+  t.after(async () => {
+    oldServer.closeAllConnections();
+    newServer.closeAllConnections();
+    if (oldServer.listening) await new Promise(resolve => oldServer.close(resolve));
+    if (newServer.listening) await new Promise(resolve => newServer.close(resolve));
+    await rm(lockPath, {recursive:true, force:true});
+  });
+  const oldEndpoint = {origin:`http://127.0.0.1:${oldServer.address().port}`,token:'old-fixture'};
+  newEndpoint = {origin:oldEndpoint.origin,token:'new-fixture'};
+  await writeFile(endpointPath, JSON.stringify(oldEndpoint));
+  const endpoint = await ensureManager(root);
+  assert.equal(endpoint.origin, newEndpoint.origin);
+  assert.equal(endpoint.token, newEndpoint.token);
+  assert.equal(shutdownRequests, 1);
+  assert.equal(await access(lockPath).then(() => true, () => false), true);
+});
 
 test('automatic restore honors the saved opt-in and shares concurrent startup checks', async t => {
   const f=await fixture(t);

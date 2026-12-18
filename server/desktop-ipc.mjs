@@ -88,10 +88,11 @@ export class DesktopIpcClient extends EventEmitter {
   #connected = false;
   #connecting;
   #controlThreadIds;
-  constructor({ pipePath = DEFAULT_PIPE, timeoutMs = 5000, maxFrameBytes, controlThreadIds = [] } = {}) {
+  constructor({ pipePath = DEFAULT_PIPE, timeoutMs = 5000, readinessTimeoutMs = Math.min(timeoutMs, 3000), maxFrameBytes, controlThreadIds = [] } = {}) {
     super();
     this.pipePath = pipePath;
     this.timeoutMs = timeoutMs;
+    this.readinessTimeoutMs = readinessTimeoutMs;
     this.#controlThreadIds = new Set(controlThreadIds);
     // A valid long desktop chat can exceed 32 MiB (tool payloads are part of
     // its snapshot). Keep a finite limit, separate from the bounded phone projection.
@@ -126,12 +127,12 @@ export class DesktopIpcClient extends EventEmitter {
       const onConnect = () => { cleanup(); this.#connected = true; resolveConnect(); };
       const onError = error => { cleanup(); reject(error); };
       const onClose = () => { cleanup(); reject(new Error('Desktop IPC disconnected during connect')); };
-      const timer = setTimeout(() => { cleanup(); reject(new Error('Desktop IPC connection timeout')); }, this.timeoutMs);
+      const timer = setTimeout(() => { cleanup(); reject(new Error('Desktop IPC connection timeout')); }, this.readinessTimeoutMs);
       socket.once('connect', onConnect);
       socket.once('error', onError);
       socket.once('close', onClose);
     });
-    const response = await this.#request('initialize', { clientType: 'codex-lan-adapter' });
+    const response = await this.#request('initialize', { clientType: 'codex-lan-adapter' }, undefined, this.readinessTimeoutMs);
     if (typeof response.result?.clientId !== 'string') throw new Error('Invalid desktop IPC initialize response');
     this.#clientId = response.result.clientId;
   }
@@ -149,15 +150,15 @@ export class DesktopIpcClient extends EventEmitter {
     this.#socket.write(encodeFrame(message));
   }
 
-  #request(method, params, targetClientId) {
+  #request(method, params, targetClientId, timeoutMs = this.timeoutMs) {
     if (!Object.hasOwn(PROTOCOL_VERSIONS, method)) throw new Error('IPC method is not allowed');
     return new Promise((resolveRequest, reject) => {
       const requestId = randomUUID();
-      const timer = setTimeout(() => { this.#pending.delete(requestId); reject(new Error(`Desktop IPC ${method} timeout`)); }, this.timeoutMs);
+      const timer = setTimeout(() => { this.#pending.delete(requestId); reject(new Error(`Desktop IPC ${method} timeout`)); }, timeoutMs);
       this.#pending.set(requestId, { resolve: resolveRequest, reject, timer, method, targetClientId });
       try {
         this.#send({ type: 'request', requestId, sourceClientId: this.#clientId,
-          method, version: PROTOCOL_VERSIONS[method], params, targetClientId, timeoutMs: this.timeoutMs });
+          method, version: PROTOCOL_VERSIONS[method], params, targetClientId, timeoutMs });
       } catch (error) { clearTimeout(timer); this.#pending.delete(requestId); reject(error); }
     });
   }
@@ -209,7 +210,7 @@ export class DesktopIpcClient extends EventEmitter {
   async discoverOwner(threadId) {
     validateThreadId(threadId);
     if (!this.initialized) throw new Error('Initialize desktop IPC first');
-    const response = await this.#request('thread-owner-discovery', { hostId: 'local', conversationId: threadId });
+    const response = await this.#request('thread-owner-discovery', { hostId: 'local', conversationId: threadId }, undefined, this.readinessTimeoutMs);
     if (!response.handledByClientId) throw new Error('Desktop did not identify the thread owner');
     return response.handledByClientId;
   }

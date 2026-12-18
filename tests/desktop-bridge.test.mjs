@@ -86,6 +86,185 @@ test('slow model discovery does not delay fetching the live complete history', a
   const connecting=bridge.connect();await new Promise(resolve=>setTimeout(resolve,10));
   assert.deepEqual(client.historyRequests,['active']);assert.equal(bridge.snapshot()[0].ready,true);release({});await connecting;
 });
+test('a failed live subscription retries quickly and clears retry state on the first desktop snapshot', async t => {
+  const {bridge,client}=fixture([{id:'active'}]);t.after(()=>bridge.close());
+  let attempts=0;
+  client.loadHistory=()=>new Promise(()=>{});
+  client.followThread=async function(id){
+    attempts++;
+    if(attempts<3)throw Error('temporary desktop response failure');
+    if(attempts===3)this.emit('threadState',{conversationId:id,change:{type:'snapshot',revision:1,conversationState:{turns:[],requests:[]}}});
+  };
+  await bridge.connect();
+  assert.equal(bridge.thread('active').ready,false);
+  assert.equal(bridge.thread('active').liveSyncStatus,'retrying');
+  assert.equal(bridge.thread('active').liveSyncStage,'follow');
+  await waitUntil(()=>bridge.thread('active')?.ready===true);
+  assert.equal(attempts,3);
+  assert.equal(bridge.thread('active').liveSyncStatus,'ready');
+  assert.equal(bridge.thread('active').liveSyncAttempts,0);
+});
+test('a late subscription failure does not overwrite transport disconnect status', async t => {
+  const {bridge,client}=fixture([{id:'active'}]);t.after(()=>bridge.close());
+  let rejectFollow;
+  client.followThread=()=>new Promise((_resolve,reject)=>{rejectFollow=reject;});
+  const connecting=bridge.connect();
+  await waitUntil(()=>typeof rejectFollow==='function');
+
+  client.initialized=false;
+  client.emit('disconnected');
+  assert.equal(bridge.thread('active').liveSyncStatus,'disconnected');
+  rejectFollow(Error('connection closed'));
+  await connecting;
+
+  assert.equal(bridge.thread('active').liveSyncStatus,'disconnected');
+  assert.equal(bridge.thread('active').liveSyncStage,'follow');
+  assert.equal(bridge.entries.get('active').retryTimer,null);
+});
+test('a stale follow completion cannot replace the current readiness stage', async t => {
+  const {bridge,client}=fixture([{id:'active'}]);t.after(()=>bridge.close());
+  let releaseOld,releaseCurrent,calls=0;
+  client.followThread=()=>new Promise(resolve=>{
+    if(++calls===1)releaseOld=resolve;
+    else releaseCurrent=resolve;
+  });
+
+  const oldConnect=bridge.connect();
+  await waitUntil(()=>calls===1);
+  const currentConnect=bridge.connect();
+  await waitUntil(()=>calls===2&&bridge.thread('active')?.liveSyncStage==='follow');
+
+  releaseOld();
+  await oldConnect;
+  assert.equal(bridge.thread('active').liveSyncStage,'follow');
+
+  releaseCurrent();
+  await currentConnect;
+  assert.equal(bridge.thread('active').liveSyncStage,'snapshot');
+});
+test('a snapshot received after a protocol gap cannot report ready before repair',async t=>{
+  const {bridge,client}=fixture([{id:'active'}]);t.after(()=>bridge.close());
+  let follows=0;
+  client.followThread=async function(id){
+    follows++;
+    if(follows===1)this.emit('protocolMismatch',{conversationId:id});
+    this.emit('threadState',{conversationId:id,change:{type:'snapshot',revision:follows,conversationState:{turns:[],requests:[]}}});
+  };
+
+  await bridge.connect();
+  assert.equal(bridge.thread('active').ready,false);
+  assert.equal(bridge.entries.get('active').repairPending,true);
+  assert.equal(bridge.thread('active').liveSyncStage,'snapshot');
+
+  await waitUntil(()=>bridge.thread('active')?.ready===true);
+  assert.equal(follows,2);
+});
+test('desktop bridge connection failures expose a retry stage and recover without stale attempts',async t=>{
+  const {bridge,client}=fixture([{id:'active'}]);t.after(()=>bridge.close());
+  client.connect=async()=>{client.initialized=false;throw Error('desktop bridge unavailable');};
+  await bridge.connect();
+  assert.equal(bridge.thread('active').ready,false);
+  assert.equal(bridge.thread('active').liveSyncStatus,'retrying');
+  assert.equal(bridge.thread('active').liveSyncStage,'bridge');
+  assert.equal(bridge.thread('active').liveSyncAttempts,1);
+
+  await bridge.connect();
+  assert.equal(bridge.thread('active').liveSyncAttempts,2);
+
+  client.connect=async()=>{client.initialized=true;};
+  await bridge.connect();
+  assert.equal(bridge.thread('active').ready,true);
+  assert.equal(bridge.thread('active').liveSyncStatus,'ready');
+  assert.equal(bridge.thread('active').liveSyncStage,'');
+  assert.equal(bridge.thread('active').liveSyncAttempts,0);
+});
+test('live readiness stage changes are emitted while waiting for the first desktop snapshot', async t => {
+  const {bridge,client}=fixture([{id:'active'}]);t.after(()=>bridge.close());
+  let resumeFollow;
+  client.followThread=()=>new Promise(resolve=>{resumeFollow=resolve;});
+  const observed=[];
+  bridge.on('changed',()=>observed.push(bridge.thread('active')?.liveSyncStage));
+  const connecting=bridge.connect();
+  await waitUntil(()=>bridge.thread('active')?.liveSyncStage==='follow');
+  resumeFollow();
+  await waitUntil(()=>bridge.thread('active')?.liveSyncStage==='snapshot');
+  await connecting;
+  assert.deepEqual([...new Set(observed.filter(Boolean))],['bridge','owner','follow','snapshot']);
+  assert.equal(bridge.thread('active').ready,false);
+});
+test('snapshot wait diagnostics advance, survive hydration retries, and clear on live state', async t => {
+  const {bridge,client}=fixture([{id:'active'}]);t.after(()=>bridge.close());
+  client.followThread=async()=>{};
+  client.loadHistory=()=>new Promise(()=>{});
+  await bridge.connect();
+  const entry=bridge.entries.get('active');
+  assert.equal(bridge.thread('active').liveSyncStage,'snapshot');
+  assert.equal(bridge.thread('active').liveSyncWaitMs,0);
+
+  entry.liveSyncWaitStartedAt=performance.now()-6000;
+  const first=bridge.thread('active');
+  assert.ok(first.liveSyncWaitMs>=6000);
+  entry.liveSyncWaitStartedAt=performance.now()-12000;
+  const nextBucket=bridge.thread('active');
+  assert.notEqual(nextBucket,first);
+  assert.ok(nextBucket.liveSyncWaitMs>=12000);
+
+  entry.liveSyncWaitStartedAt=performance.now()-4900;
+  bridge.stopLiveSyncWaitTimer(entry);
+  bridge.startLiveSyncWait(entry);
+  let advanced=false;
+  const observe=()=>{if((bridge.thread('active')?.liveSyncWaitMs||0)>=5000)advanced=true;};
+  bridge.on('changed',observe);
+  await waitUntil(()=>advanced,1500);
+  bridge.off('changed',observe);
+
+  const startedAt=entry.liveSyncWaitStartedAt;
+  await bridge.hydrate(entry,bridge.generation);
+  assert.equal(entry.liveSyncWaitStartedAt,startedAt);
+  client.emit('threadState',{conversationId:'active',change:{type:'snapshot',revision:1,conversationState:{turns:[],requests:[]}}});
+  assert.equal(entry.liveSyncWaitStartedAt,undefined);
+  assert.equal('liveSyncWaitMs' in bridge.thread('active'),false);
+});
+test('transport disconnect resets snapshot wait before reconnect starts a new clock',async t=>{
+  const {bridge,client}=fixture([{id:'active'}]);t.after(()=>bridge.close());
+  client.followThread=async()=>{};
+  client.loadHistory=()=>new Promise(()=>{});
+  await bridge.connect();
+  const entry=bridge.entries.get('active');
+  entry.liveSyncWaitStartedAt=performance.now()-20000;
+  assert.ok(bridge.thread('active').liveSyncWaitMs>=20000);
+
+  client.emit('disconnected');
+  assert.equal(entry.liveSyncWaitStartedAt,undefined);
+  await bridge.connect();
+  assert.equal(bridge.thread('active').liveSyncStage,'snapshot');
+  assert.ok(entry.liveSyncWaitStartedAt>=performance.now()-1000);
+  assert.ok(bridge.thread('active').liveSyncWaitMs<1000);
+});
+test('reconnect does not let a stale history request block the current generation', async t => {
+  const {bridge,client}=fixture([{id:'active'}]);t.after(()=>bridge.close());
+  let releaseOldPersisted, releaseOldLive, persistedCalls=0, liveCalls=0;
+  bridge.historyReader.turns=()=>++persistedCalls===1
+    ? new Promise(resolve=>{releaseOldPersisted=resolve;})
+    : Promise.resolve(stored);
+  client.loadHistory=()=>++liveCalls===1
+    ? new Promise(resolve=>{releaseOldLive=resolve;})
+    : Promise.resolve(stored);
+
+  await bridge.connect();
+  await waitUntil(()=>releaseOldPersisted&&releaseOldLive);
+  assert.equal(bridge.thread('active').historyReady,false);
+
+  await bridge.connect();
+  await waitUntil(()=>bridge.thread('active')?.historyReady===true);
+  assert.equal(persistedCalls,2);
+  assert.equal(liveCalls,2);
+
+  releaseOldPersisted(stored);
+  releaseOldLive(stored);
+  await new Promise(resolve=>setTimeout(resolve,0));
+  assert.equal(bridge.thread('active').historyReady,true);
+});
 test('late hydration with a different history window retains canonical live order before trimming',async t=>{
   const {bridge,client}=fixture([{id:'active'}]);t.after(()=>bridge.close());await bridge.connect();
   const turns=Array.from({length:51},(_,i)=>({turnId:'turn-'+i,status:'completed',items:[{type:'userMessage',id:'u'+i,content:[{type:'text',text:'message-'+i}]}]}));
@@ -138,6 +317,11 @@ function fixture(threads, options = {}) {
   const historyReader = { list: async () => [{ id: 'active', name: 'active' }, { id: 'other', name: 'other' }], turns: async () => structuredClone(stored), close() {} };
   const bridge = new DesktopBridge(threads, { clientFactory: () => client, historyReader, ...options });
   return { client, bridge };
+}
+async function waitUntil(predicate, timeoutMs = 3000) {
+  const deadline=Date.now()+timeoutMs;
+  while(Date.now()<deadline){if(predicate())return;await new Promise(resolve=>setTimeout(resolve,25));}
+  assert.fail('condition was not met before timeout');
 }
 test('initial subscription loads history without sending a model message and retains text over thin snapshots', async t => {
   const { bridge, client } = fixture([{ id: 'active' }]); t.after(() => bridge.close());
@@ -199,13 +383,14 @@ test('snapshot reuses unchanged entry projections and invalidates on updates', a
 });
 
 test('re-opening an already hydrated thread keeps historyReady and existing turns intact', async t => {
-  const { bridge } = fixture([{ id: 'active' }]);
+  const { bridge, client } = fixture([{ id: 'active' }]);
   t.after(() => bridge.close());
   await bridge.connect();
   const before = bridge.thread('active');
   assert.equal(before.historyReady, true);
   assert.ok(before.turns.length > 0);
   await bridge.openThread('active');
+  await waitUntil(()=>client.historyRequests.length===2);
   const after = bridge.thread('active');
   assert.equal(after.historyReady, true);
   assert.ok(after.turns.length > 0);

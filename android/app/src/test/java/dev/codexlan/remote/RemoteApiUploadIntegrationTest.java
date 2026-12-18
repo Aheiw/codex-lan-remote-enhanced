@@ -1,0 +1,256 @@
+package dev.codexlan.remote;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.ServerSocket;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.cert.X509Certificate;
+import java.util.Comparator;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLServerSocket;
+import javax.net.ssl.SSLSocket;
+import org.json.JSONObject;
+import org.junit.Test;
+import static org.junit.Assert.*;
+
+public class RemoteApiUploadIntegrationTest {
+    @Test public void uploadSendsOriginalBytesOverPinnedTlsAndReadsDesktopReceipt() throws Exception {
+        Path root = Files.createTempDirectory("remote-api-upload-test-");
+        ExecutorService serverWorker = Executors.newSingleThreadExecutor();
+        SSLServerSocket server = null;
+        Future<?> serverTask = null;
+        try {
+            Path keyStorePath = root.resolve("server.p12");
+            createKeyStore(keyStorePath);
+            char[] password = "upload-test-password".toCharArray();
+            KeyStore keyStore = KeyStore.getInstance("PKCS12");
+            try (InputStream input = Files.newInputStream(keyStorePath)) {
+                keyStore.load(input, password);
+            }
+            X509Certificate certificate = (X509Certificate) keyStore.getCertificate("upload-test");
+            KeyManagerFactory keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            keys.init(keyStore, password);
+            SSLContext serverTls = SSLContext.getInstance("TLS");
+            serverTls.init(keys.getKeyManagers(), null, null);
+
+            AtomicReference<byte[]> received = new AtomicReference<>();
+            AtomicReference<String> authorization = new AtomicReference<>();
+            AtomicReference<String> idempotencyKey = new AtomicReference<>();
+            AtomicReference<String> contentLength = new AtomicReference<>();
+            server = (SSLServerSocket) serverTls.getServerSocketFactory().createServerSocket(0, 1,
+                java.net.InetAddress.getByName("127.0.0.1"));
+            server.setSoTimeout(10000);
+            SSLServerSocket listening = server;
+            serverTask = serverWorker.submit(() -> {
+                try (SSLSocket socket = (SSLSocket) listening.accept()) {
+                    socket.setSoTimeout(10000);
+                    socket.startHandshake();
+                    InputStream input = socket.getInputStream();
+                    String requestLine = readHttpLine(input);
+                    assertTrue(requestLine.startsWith("POST /v1/upload?"));
+                    java.util.Map<String, String> headers = new java.util.HashMap<>();
+                    for (String line; !(line = readHttpLine(input)).isEmpty();) {
+                        int separator = line.indexOf(':');
+                        if (separator > 0) headers.put(line.substring(0, separator).trim().toLowerCase(java.util.Locale.ROOT),
+                            line.substring(separator + 1).trim());
+                    }
+                    authorization.set(headers.get("authorization"));
+                    idempotencyKey.set(headers.get("idempotency-key"));
+                    contentLength.set(headers.get("content-length"));
+                    int expectedLength = Integer.parseInt(contentLength.get());
+                    ByteArrayOutputStream bytes = new ByteArrayOutputStream(expectedLength);
+                    byte[] buffer = new byte[65536];
+                    int remaining = expectedLength;
+                    while (remaining > 0) {
+                        int count = input.read(buffer, 0, Math.min(buffer.length, remaining));
+                        if (count < 0) throw new java.io.EOFException("upload body ended early");
+                        bytes.write(buffer, 0, count);
+                        remaining -= count;
+                    }
+                    received.set(bytes.toByteArray());
+                    byte[] response = new JSONObject().put("file",
+                        new JSONObject().put("id", "server-file-id").put("size", bytes.size()))
+                        .toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    OutputStream output = socket.getOutputStream();
+                    output.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
+                        + response.length + "\r\nConnection: close\r\n\r\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                    output.write(response);
+                    output.flush();
+                } catch (Throwable error) {
+                    throw new java.util.concurrent.CompletionException(error);
+                }
+            });
+
+            byte[] original = new byte[2_308_328];
+            for (int i = 0; i < original.length; i++) original[i] = (byte) (i * 31 + (i >>> 8));
+            File source = root.resolve("source.bin").toFile();
+            Files.write(source.toPath(), original);
+            String fingerprint = hex(MessageDigest.getInstance("SHA-256").digest(certificate.getEncoded()));
+            String address = "https://127.0.0.1:" + server.getLocalPort();
+            String operationId = "integration-upload-operation-001";
+            RemoteApi api = new RemoteApi(address, fingerprint, "integration-test-token");
+
+            JSONObject receipt = api.upload(source, "thread-id", source.getName(),
+                "application/octet-stream", operationId, bytes -> {});
+            serverTask.get(15, TimeUnit.SECONDS);
+
+            assertEquals("server-file-id", receipt.getString("id"));
+            assertEquals(original.length, receipt.getLong("size"));
+            assertArrayEquals(original, received.get());
+            assertEquals("Bearer integration-test-token", authorization.get());
+            assertEquals(operationId, idempotencyKey.get());
+            assertEquals(String.valueOf(original.length), contentLength.get());
+            assertFalse(api.hasActiveUploads());
+        } finally {
+            if (server != null) server.close();
+            if (serverTask != null && !serverTask.isDone()) serverTask.cancel(true);
+            serverWorker.shutdownNow();
+            try (java.util.stream.Stream<Path> paths = Files.walk(root)) {
+                paths.sorted(Comparator.reverseOrder()).forEach(path -> {
+                    try { Files.deleteIfExists(path); }
+                    catch (java.io.IOException error) { throw new java.io.UncheckedIOException(error); }
+                });
+            }
+        }
+    }
+
+    @Test public void uploadPreservesCapacityDiagnosticsFromPinnedTls429Response() throws Exception {
+        Path root = Files.createTempDirectory("remote-api-upload-429-test-");
+        ExecutorService serverWorker = Executors.newSingleThreadExecutor();
+        SSLServerSocket server = null;
+        Future<?> serverTask = null;
+        try {
+            Path keyStorePath = root.resolve("server.p12");
+            createKeyStore(keyStorePath);
+            char[] password = "upload-test-password".toCharArray();
+            KeyStore keyStore = KeyStore.getInstance("PKCS12");
+            try (InputStream input = Files.newInputStream(keyStorePath)) {
+                keyStore.load(input, password);
+            }
+            X509Certificate certificate = (X509Certificate) keyStore.getCertificate("upload-test");
+            KeyManagerFactory keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            keys.init(keyStore, password);
+            SSLContext serverTls = SSLContext.getInstance("TLS");
+            serverTls.init(keys.getKeyManagers(), null, null);
+
+            server = (SSLServerSocket) serverTls.getServerSocketFactory().createServerSocket(0, 1,
+                java.net.InetAddress.getByName("127.0.0.1"));
+            server.setSoTimeout(10000);
+            SSLServerSocket listening = server;
+            serverTask = serverWorker.submit(() -> {
+                try (SSLSocket socket = (SSLSocket) listening.accept()) {
+                    socket.setSoTimeout(10000);
+                    socket.startHandshake();
+                    InputStream input = socket.getInputStream();
+                    assertTrue(readHttpLine(input).startsWith("POST /v1/upload?"));
+                    java.util.Map<String, String> headers = new java.util.HashMap<>();
+                    for (String line; !(line = readHttpLine(input)).isEmpty();) {
+                        int separator = line.indexOf(':');
+                        if (separator > 0) headers.put(line.substring(0, separator).trim().toLowerCase(java.util.Locale.ROOT),
+                            line.substring(separator + 1).trim());
+                    }
+                    int expectedLength = Integer.parseInt(headers.get("content-length"));
+                    assertEquals(expectedLength, input.readNBytes(expectedLength).length);
+
+                    JSONObject body = new JSONObject()
+                        .put("error", "电脑上传通道已满，请稍后重试")
+                        .put("reason", "UPLOAD_CAPACITY")
+                        .put("activeUploads", new org.json.JSONArray()
+                            .put(new JSONObject().put("idleMs", 8200).put("receivedBytes", 1700)
+                                .put("name", "private.png").put("id", "private-upload-id"))
+                            .put(new JSONObject().put("idleMs", 300).put("receivedBytes", 64)));
+                    byte[] response = body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    OutputStream output = socket.getOutputStream();
+                    output.write(("HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
+                        + response.length + "\r\nConnection: close\r\n\r\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                    output.write(response);
+                    output.flush();
+                } catch (Throwable error) {
+                    throw new java.util.concurrent.CompletionException(error);
+                }
+            });
+
+            byte[] original = "original image bytes without transformation".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            File source = root.resolve("source.png").toFile();
+            Files.write(source.toPath(), original);
+            String fingerprint = hex(MessageDigest.getInstance("SHA-256").digest(certificate.getEncoded()));
+            RemoteApi api = new RemoteApi("https://127.0.0.1:" + server.getLocalPort(),
+                fingerprint, "integration-test-token");
+
+            RemoteApi.UploadException rejection = assertThrows(RemoteApi.UploadException.class,
+                () -> api.upload(source, "thread-id", source.getName(), "image/png",
+                    "integration-upload-capacity-001", bytes -> {}));
+            serverTask.get(15, TimeUnit.SECONDS);
+
+            assertEquals(429, rejection.status);
+            assertTrue(rejection.getMessage().contains("电脑上传通道已满"));
+            assertTrue(rejection.getMessage().contains("原因码：HTTP_429"));
+            assertTrue(rejection.getMessage().contains("失败阶段：校验回执"));
+            assertTrue(rejection.getMessage().contains("未结束 2 条"));
+            assertTrue(rejection.getMessage().contains("最久空闲 8 秒"));
+            assertTrue(rejection.getMessage().contains("单条最多已收 1700 字节"));
+            assertFalse(rejection.getMessage().contains("private.png"));
+            assertFalse(rejection.getMessage().contains("private-upload-id"));
+            assertFalse(rejection.getMessage().contains("integration-test-token"));
+            assertFalse(api.hasActiveUploads());
+        } finally {
+            if (server != null) server.close();
+            if (serverTask != null && !serverTask.isDone()) serverTask.cancel(true);
+            serverWorker.shutdownNow();
+            try (java.util.stream.Stream<Path> paths = Files.walk(root)) {
+                paths.sorted(Comparator.reverseOrder()).forEach(path -> {
+                    try { Files.deleteIfExists(path); }
+                    catch (java.io.IOException error) { throw new java.io.UncheckedIOException(error); }
+                });
+            }
+        }
+    }
+
+    private static String readHttpLine(InputStream input) throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        for (;;) {
+            int value = input.read();
+            if (value < 0) throw new java.io.EOFException("HTTP headers ended early");
+            if (value == '\r') {
+                if (input.read() != '\n') throw new java.io.IOException("invalid HTTP line ending");
+                return bytes.toString("US-ASCII");
+            }
+            bytes.write(value);
+            if (bytes.size() > 8192) throw new java.io.IOException("HTTP header line too long");
+        }
+    }
+
+    private static void createKeyStore(Path destination) throws Exception {
+        String executable = System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win")
+            ? "keytool.exe" : "keytool";
+        Path keytool = Path.of(System.getProperty("java.home"), "bin", executable);
+        Process process = new ProcessBuilder(keytool.toString(), "-genkeypair", "-alias", "upload-test",
+            "-keyalg", "RSA", "-keysize", "2048", "-validity", "2", "-dname", "CN=localhost",
+            "-ext", "SAN=ip:127.0.0.1", "-storetype", "PKCS12", "-keystore", destination.toString(),
+            "-storepass", "upload-test-password", "-keypass", "upload-test-password", "-noprompt")
+            .redirectErrorStream(true).start();
+        String output;
+        try (InputStream input = process.getInputStream()) {
+            output = new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        }
+        assertTrue("keytool timed out", process.waitFor(60, TimeUnit.SECONDS));
+        assertEquals(output, 0, process.exitValue());
+    }
+
+    private static String hex(byte[] bytes) {
+        StringBuilder value = new StringBuilder(bytes.length * 2);
+        for (byte item : bytes) value.append(String.format(java.util.Locale.ROOT, "%02x", item & 255));
+        return value.toString();
+    }
+}

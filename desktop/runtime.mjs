@@ -11,6 +11,7 @@ import { atomicJson, readJson, addresses } from './config.mjs';
 import { desktopVersion } from './version.mjs';
 import { startLanDiscovery } from '../server/lan-access.mjs';
 import { UploadStore } from '../server/upload-store.mjs';
+import { startLiveSync } from './live-sync.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 async function createCertificate(input) {
   return new Promise((resolve, reject) => {
@@ -57,7 +58,7 @@ export class GatewayRuntime {
     gateway.server.on('controlAction', event => { void appendFile(join(this.root, 'actions.local.jsonl'), JSON.stringify(event) + '\n', { mode: 0o600 }).catch(() => {}); });
     try {
       await new Promise((resolve, reject) => { gateway.server.once('error', reject); gateway.server.listen(config.port, config.host, resolve); });
-      if(config.lanHost && config.lanHost!==config.host){const lan=gateway.createListener();servers.push(lan);await new Promise((resolve,reject)=>{lan.once('error',reject);lan.listen(config.port,config.lanHost,resolve);});}
+      if(config.mode !== 'bundled' && config.lanHost && config.lanHost!==config.host){const lan=gateway.createListener();servers.push(lan);await new Promise((resolve,reject)=>{lan.once('error',reject);lan.listen(config.port,config.lanHost,resolve);});}
     } catch { bridge.close(); for(const server of servers){server.closeAllConnections();server.close();} throw Error('无法监听远控地址，请检查端口占用和网卡状态'); }
     let discovery = null, discoveryError = '';
     if (config.lanNoPair && lanHost) {
@@ -65,28 +66,34 @@ export class GatewayRuntime {
       catch { discoveryError = '局域网发现端口不可用，可手动输入电脑地址直连'; }
     }
     const active = { config, gateway, bridge, servers, discovery, discoveryError };
-    if (config.natHost && ![config.host,config.lanHost].includes(config.natHost)) {
-      // The virtual adapter can appear after Windows sign-in.
-      const syncNat = () => {
-        const available = addresses().some(row => row.address === config.natHost && /natpierce|皎月/i.test(row.name));
-        if (!available && active.nat) {
-          active.nat.closeAllConnections();
-          active.nat.close();
-          active.nat = null;
+    const optionalHosts = [];
+    if (config.mode === 'bundled' && config.lanHost && config.lanHost !== config.host) optionalHosts.push('lanHost');
+    if (config.natHost && ![config.host,config.lanHost].includes(config.natHost)) optionalHosts.push('natHost');
+    if (optionalHosts.length) {
+      const syncListener = key => {
+        const available = addresses().some(row => row.address === config[key] &&
+          (key !== 'natHost' || /natpierce|皎月/i.test(row.name)));
+        if (!available && active[key]) {
+          active[key].closeAllConnections();
+          active[key].close();
+          active[key] = null;
         }
-        if (!available || active.nat) return;
+        if (!available || active[key]) return;
         const listener = gateway.createListener();
-        active.nat = listener;
+        active[key] = listener;
         listener.on('error', () => {
-          if (active.nat === listener) active.nat = null;
+          if (active[key] === listener) active[key] = null;
           listener.close();
         });
-        listener.listen(config.port, config.natHost);
+        listener.listen(config.port, config[key]);
       };
-      syncNat();
-      active.timer = setInterval(syncNat, 5000);
+      const syncListeners = () => optionalHosts.forEach(syncListener);
+      syncListeners();
+      active.timer = setInterval(syncListeners, 5000);
       active.timer.unref();
     }
+    const sync = await readJson(join(this.root, 'live-sync.local.json'), null);
+    if (sync?.enabled === true) active.sync = startLiveSync(active, this.tls);
     void bridge.connect();
     return active;
   }
@@ -107,10 +114,15 @@ export class GatewayRuntime {
     const active = this.active;
     return { running: !!active, mode: active?.config.mode || null, address: active ? `https://${active.config.host}:${active.config.port}` : null,
       lanAddress: active?.config.lanHost ? `https://${active.config.lanHost}:${active.config.port}` : null,
-      listeners: active ? [...active.servers, active.nat].filter(server => server?.listening).map(server => server.address().address) : [],
+      listeners: active ? [...active.servers, active.natHost, active.lanHost].filter(server => server?.listening).map(server => server.address().address) : [],
       fingerprint: this.identity?.fingerprint, deviceId: this.identity?.deviceId,
       lanNoPair: active?.config.lanNoPair === true, overlayNoPair: active?.config.overlayNoPair === true, discovery: !!active?.discovery, discoveryError: active?.discoveryError || '',
-      chats: active?.bridge.snapshot().map(row => ({ id: row.id, name: row.name, ready: row.ready, writable: row.writable })) || [],
+      chats: active?.bridge.snapshot().map(row => ({
+        id: row.id, name: row.name, ready: row.ready, writable: row.writable,
+        liveSyncStatus: row.liveSyncStatus, liveSyncStage: row.liveSyncStage,
+        liveSyncAttempts: row.liveSyncAttempts,
+        ...(row.liveSyncWaitMs !== undefined ? { liveSyncWaitMs: row.liveSyncWaitMs } : {}),
+      })) || [],
       devices: active?.gateway.listDevices() || [] };
   }
   pairing(rotate = false) {
@@ -122,7 +134,9 @@ export class GatewayRuntime {
     const active = this.active; if (!active) return;
     this.active = null; active.bridge.close(); if(active.discovery) active.discovery.close();
     clearInterval(active.timer);
-    if (active.nat) active.servers.push(active.nat);
+    active.sync?.close();
+    if (active.natHost) active.servers.push(active.natHost);
+    if (active.lanHost) active.servers.push(active.lanHost);
     await Promise.all(active.servers.map(server=>{server.closeAllConnections();return new Promise(resolve=>server.close(resolve));}));
   }
 }

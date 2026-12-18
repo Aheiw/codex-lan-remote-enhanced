@@ -6,10 +6,14 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -82,14 +86,48 @@ final class ChatFolders extends ListView {
         final GradientDrawable background;
         final TextView title;
         final TextView subtitle;
+        final SyncedSpinner working;
+        final View unread;
         final ImageView more;
 
-        ChatHolder(LinearLayout box, GradientDrawable background, TextView title, TextView subtitle, ImageView more) {
+        ChatHolder(LinearLayout box, GradientDrawable background, TextView title, TextView subtitle,
+                SyncedSpinner working, View unread, ImageView more) {
             this.box = box;
             this.background = background;
             this.title = title;
             this.subtitle = subtitle;
+            this.working = working;
+            this.unread = unread;
             this.more = more;
+        }
+    }
+
+    private static final class SyncedSpinner extends View {
+        private static final long ROTATION_PERIOD_MS = 900;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF arc = new RectF();
+
+        SyncedSpinner(Context context, float density, int color) {
+            super(context);
+            paint.setColor(color);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1f, 2f * density));
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            setContentDescription("正在工作");
+            setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            setFocusable(false);
+            setWillNotDraw(false);
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            if (!isShown()) return;
+            float inset = paint.getStrokeWidth() / 2f;
+            arc.set(inset, inset, getWidth() - inset, getHeight() - inset);
+            float rotation = (SystemClock.uptimeMillis() % ROTATION_PERIOD_MS)
+                * 360f / ROTATION_PERIOD_MS;
+            canvas.drawArc(arc, -90f + rotation, 280f, false, paint);
+            postInvalidateOnAnimation();
         }
     }
 
@@ -251,12 +289,29 @@ final class ChatFolders extends ListView {
         subtitle.setPadding(0, dp(3), 0, 0);
         labels.addView(subtitle);
 
+        SyncedSpinner working = new SyncedSpinner(activity, density, palette.accent);
+        working.setVisibility(View.GONE);
+        LinearLayout.LayoutParams workingSpace = new LinearLayout.LayoutParams(dp(20), dp(20));
+        workingSpace.rightMargin = dp(8);
+        box.addView(working, workingSpace);
+
+        View unread = new View(activity);
+        GradientDrawable dot = new GradientDrawable();
+        dot.setShape(GradientDrawable.OVAL);
+        dot.setColor(0xff0a84ff);
+        unread.setBackground(dot);
+        unread.setContentDescription("有未读回复");
+        unread.setVisibility(View.GONE);
+        LinearLayout.LayoutParams unreadSpace = new LinearLayout.LayoutParams(dp(8), dp(8));
+        unreadSpace.rightMargin = dp(8);
+        box.addView(unread, unreadSpace);
+
         ImageView more = new ImageView(activity);
         more.setImageDrawable(icon("more", palette.muted));
         more.setPadding(dp(9), dp(9), dp(9), dp(9));
         box.addView(more, new LinearLayout.LayoutParams(dp(36), dp(36)));
 
-        ChatHolder holder = new ChatHolder(box, background, title, subtitle, more);
+        ChatHolder holder = new ChatHolder(box, background, title, subtitle, working, unread, more);
         box.setTag(holder);
         return holder;
     }
@@ -272,7 +327,17 @@ final class ChatFolders extends ListView {
             : row.optBoolean("historyReady") ? "历史已同步"
             : "正在同步历史";
         holder.subtitle.setText(detail);
-        holder.box.setOnClickListener(v -> open.accept(id));
+        boolean isWorking = ConversationStatus.working(row);
+        boolean unread = !isWorking && ConversationUnread.isUnread(activity, computer, id);
+        holder.working.setVisibility(isWorking ? View.VISIBLE : View.GONE);
+        holder.unread.setVisibility(unread ? View.VISIBLE : View.GONE);
+        holder.box.setContentDescription(name + "，" + detail
+            + (isWorking ? "，Codex 正在工作" : unread ? "，有未读回复" : ""));
+        holder.box.setOnClickListener(v -> {
+            ConversationUnread.markRead(activity, computer, id);
+            rebuild(false);
+            open.accept(id);
+        });
         holder.more.setContentDescription("会话操作：" + name);
         holder.more.setVisibility(manage == null ? View.GONE : View.VISIBLE);
         holder.more.setOnClickListener(v -> {
@@ -378,7 +443,10 @@ final class ChatFolders extends ListView {
                 .append(row.optInt("groupOrder"))
                 .append(row.optInt("order"))
                 .append(row.optBoolean("ready"))
-                .append(row.optBoolean("historyReady"));
+                .append(row.optBoolean("historyReady"))
+                .append(row.optString("activeTurnId"))
+                .append(row.optString("runtimeStatus"))
+                .append(ConversationUnread.turnId(activity, computer, row.optString("id")));
         }
         String nextSignature = next.toString();
         if (!force && nextSignature.equals(signature)) return;

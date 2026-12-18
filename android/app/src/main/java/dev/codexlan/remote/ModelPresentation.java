@@ -1,6 +1,43 @@
 package dev.codexlan.remote;
 
 final class ModelPresentation {
+    static org.json.JSONObject currentSettings(org.json.JSONObject supplied, org.json.JSONObject thread) {
+        org.json.JSONObject result;
+        try {
+            result = supplied == null ? new org.json.JSONObject() : new org.json.JSONObject(supplied.toString());
+            if (thread == null || thread.optString("model").trim().isEmpty()) return result;
+            result.put("model", thread.optString("model"));
+            String effort = thread.optString("reasoningEffort").trim();
+            if (!effort.isEmpty()) result.put("effort", effort);
+            String serviceTier = thread.optString("serviceTier").trim();
+            if (!serviceTier.isEmpty()) result.put("serviceTier", serviceTier);
+        } catch (org.json.JSONException ignored) {
+            return supplied == null ? new org.json.JSONObject() : supplied;
+        }
+        return result;
+    }
+
+    static org.json.JSONObject currentModel(org.json.JSONArray models, org.json.JSONObject current) {
+        if (models == null || models.length() == 0) return null;
+        String currentId = current == null ? "" : current.optString("model").trim();
+        if (currentId.isEmpty()) return models.optJSONObject(0);
+        for (int i = 0; i < models.length(); i++) {
+            org.json.JSONObject model = models.optJSONObject(i);
+            if (model != null && currentId.equals(model.optString("model"))) return model;
+        }
+        return null;
+    }
+
+    static boolean sameSettings(org.json.JSONObject left, org.json.JSONObject right) {
+        return value(left, "model").equals(value(right, "model"))
+            && value(left, "effort").equals(value(right, "effort"))
+            && value(left, "serviceTier").equals(value(right, "serviceTier"));
+    }
+
+    private static String value(org.json.JSONObject object, String key) {
+        return object == null ? "" : object.optString(key).trim();
+    }
+
     static org.json.JSONArray sliderEfforts(org.json.JSONArray available, String current, String defaultEffort) {
         boolean hasUltra = false;
         boolean persistent = false;

@@ -110,17 +110,24 @@ export function applyNativeEvent(state,method,params) {
 }
 
 export class ModernDesktopClient extends EventEmitter {
-  constructor({controlThreadIds=[],timeoutMs=30000,descriptorPath,historyReader}={}) {
-    super();this.controls=new Set(controlThreadIds);this.states=new Map();this.revisions=new Map();this.loads=new Map();this.settings=new Map();this.dirty=new Set();this.timeoutMs=timeoutMs;this.requestLogs=[];this.metricsFetchedAt=0;
+  constructor({controlThreadIds=[],timeoutMs=30000,readinessTimeoutMs=timeoutMs+2000,descriptorPath,historyReader}={}) {
+    super();this.controls=new Set(controlThreadIds);this.states=new Map();this.revisions=new Map();this.loads=new Map();this.settings=new Map();this.dirty=new Set();this.timeoutMs=timeoutMs;this.readinessTimeoutMs=readinessTimeoutMs;this.requestLogs=[];this.metricsFetchedAt=0;
     this.historyReader=historyReader;
     this.watching=new Set();
+    this.initializing=new Set();
+    this.watchOperations=new Map();
+    this.wantedWatches=new Set();
+    this.loadStates=new Map();
+    this.pendingEvents=new Map();
+    this.pendingEventOverflows=new Set();
+    this.maxPendingEventsPerThread=512;
     this.descriptorPath=descriptorPath||path.join(process.env.LOCALAPPDATA,'CodexLAN','secrets','live-bridge.local.json');
     this.initialized=false;this.closed=false;this.cursor=0;this.clientId=randomUUID();
   }
   async connect(){
     this.endpoint=JSON.parse(await readFile(this.descriptorPath,'utf8'));
     if(!/^http:\/\/127\.0\.0\.1:\d+$/.test(this.endpoint.origin)||typeof this.endpoint.token!=='string')throw Error('本机实时桥地址无效');
-    const health=await this.http('/health');if(!health.ready)throw Error('Codex++ 实时聊天兼容桥尚未就绪');
+    const health=await this.http('/health',undefined,{timeoutMs:Math.min(this.timeoutMs,3000),extraTimeoutMs:0});if(!health.ready)throw Error('Codex++ 实时聊天兼容桥尚未就绪');
     this.archiveAvailable=health.methods?.includes('thread/archive')===true;
     this.historyEditAvailable=health.methods?.includes('lan/history-edit')===true;
     this.queueResumeAvailable=Array.isArray(health.methods)&&health.methods.includes('thread/queue/start');
@@ -159,24 +166,90 @@ export class ModernDesktopClient extends EventEmitter {
       this.emit('proxyStatus',{conversationId,status,observedAtMs});
     }
   }
-  async http(route,body) {
-    const response=await fetch(this.endpoint.origin+route,{method:body===undefined?'GET':'POST',headers:{authorization:'Bearer '+this.endpoint.token,...body===undefined?{}:{'content-type':'application/json'}},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(this.timeoutMs+2000),redirect:'error'});
+  async http(route,body,{timeoutMs=this.timeoutMs,extraTimeoutMs=2000}={}) {
+    const response=await fetch(this.endpoint.origin+route,{method:body===undefined?'GET':'POST',headers:{authorization:'Bearer '+this.endpoint.token,...body===undefined?{}:{'content-type':'application/json'}},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(timeoutMs+extraTimeoutMs),redirect:'error'});
     const result=await response.json();if(!response.ok)throw Error(result.error||'实时桥请求失败');return result;
   }
-  async rpc(method,params){if(this.closed||!this.initialized)throw Error('桌面实时接口已断开');return(await this.http('/rpc',{method,params})).result;}
+  async rpc(method,params,timeout={}){if(this.closed||!this.initialized)throw Error('桌面实时接口已断开');return(await this.http('/rpc',{method,params},timeout)).result;}
   async discoverOwner(id){if(!this.initialized)throw Error('桌面实时接口未初始化');return 'codexpp-native-local';}
   enableThreadControl(id){this.controls.add(id);}
   guard(id){if(!this.controls.has(id))throw Error('此聊天未授权手机控制');}
+  bufferPendingEvent(id,event){
+    let events=this.pendingEvents.get(id);
+    if(!events){events=[];this.pendingEvents.set(id,events);}
+    if(events.length>=this.maxPendingEventsPerThread){
+      events.shift();
+      this.pendingEventOverflows.add(id);
+    }
+    events.push(event);
+  }
+  applyWatchedEvent(id,state,event){
+    const {method,params}=event;
+    if(method==='lan/refresh'||method==='thread/reverted'){
+      void this.refreshAfterEdit(id).catch(()=>{});
+      return false;
+    }
+    if(method==='thread/settings/updated')this.captureSettings(id,params);
+    if(method==='thread/queue/changed'){
+      void this.refreshQueue(id).catch(()=>{});
+      return false;
+    }
+    const applied=applyNativeEvent(state,method,params);
+    if(applied&&method==='turn/completed'){
+      void this.refreshCompletedTurn(id,params.turn.id||params.turn.turnId).catch(()=>{});
+    }
+    return applied;
+  }
   async followThread(id){
-    await this.http('/watch',{threadId:id,following:true,clientId:this.clientId});
-    this.watching.add(id);
-    let resumed=await this.rpc('thread/read',{threadId:id,includeTurns:false});
-    if(['notLoaded','unloaded'].includes(resumed.thread?.status?.type))resumed=await this.rpc('thread/resume',{threadId:id,excludeTurns:true});
-    this.captureSettings(id,resumed);
-    const thread=resumed.thread;
-    if(!thread?.id)throw Error('桌面未确认聊天已加载');
-    this.states.set(id,{id,cwd:thread.cwd,turns:[],requests:[],threadRuntimeStatus:thread.status,latestThreadSettings:this.settings.get(id),latestModel:this.settings.get(id)?.model});
-    await this.refresh(id);
+    const operation={};
+    this.watchOperations.set(id,operation);
+    this.wantedWatches.add(id);
+    const readinessDeadline=Date.now()+this.readinessTimeoutMs;
+    const readinessHttp=(route,body)=>{
+      const timeoutMs=readinessDeadline-Date.now();
+      if(timeoutMs<=0)throw Error('桌面聊天就绪确认超时');
+      return this.http(route,body,{timeoutMs,extraTimeoutMs:0});
+    };
+    const readinessRpc=(method,params)=>{
+      const timeoutMs=readinessDeadline-Date.now();
+      if(timeoutMs<=0)throw Error('桌面聊天就绪确认超时');
+      return this.rpc(method,params,{timeoutMs,extraTimeoutMs:0});
+    };
+    const isCurrent=()=>!this.closed&&this.watchOperations.get(id)===operation&&this.wantedWatches.has(id);
+    const cleanupIfUnwanted=async()=>{
+      if(this.wantedWatches.has(id))return;
+      this.watching.delete(id);
+      await this.http('/watch',{threadId:id,following:false,clientId:this.clientId}).catch(()=>{});
+    };
+    this.initializing.add(id);
+    try {
+      await readinessHttp('/watch',{threadId:id,following:true,clientId:this.clientId});
+      if(!isCurrent()){await cleanupIfUnwanted();return;}
+      this.watching.add(id);
+      let resumed=await readinessRpc('thread/read',{threadId:id,includeTurns:false});
+      if(!isCurrent()){await cleanupIfUnwanted();return;}
+      if(['notLoaded','unloaded'].includes(resumed.thread?.status?.type))resumed=await readinessRpc('thread/resume',{threadId:id,excludeTurns:true});
+      if(!isCurrent()){await cleanupIfUnwanted();return;}
+      this.captureSettings(id,resumed);
+      const thread=resumed.thread;
+      if(!thread?.id)throw Error('桌面未确认聊天已加载');
+      if(['notLoaded','unloaded'].includes(thread.status?.type))throw Error('桌面聊天仍未加载');
+      const state={id,cwd:thread.cwd,turns:[],requests:[],threadRuntimeStatus:thread.status,latestThreadSettings:this.settings.get(id),latestModel:this.settings.get(id)?.model};
+      this.states.set(id,state);
+      this.initializing.delete(id);
+      const pending=this.pendingEvents.get(id)||[];
+      this.pendingEvents.delete(id);
+      for(const event of pending)this.applyWatchedEvent(id,state,event);
+      if(this.pendingEventOverflows.delete(id))this.emit('protocolMismatch',{conversationId:id});
+    } catch(error) {
+      if(!isCurrent()){await cleanupIfUnwanted();return;}
+      this.initializing.delete(id);
+      if(!this.states.has(id))this.pendingEvents.delete(id);
+      throw error;
+    }
+    if(!isCurrent())return;
+    this.publish(id);
+    void this.refresh(id).catch(()=>{});
   }
   async archiveThread(id){
     this.guard(id);
@@ -213,14 +286,19 @@ export class ModernDesktopClient extends EventEmitter {
     this.publish(id);
   }
   async refresh(id){
-    if(this.loads.has(id))return this.loads.get(id);
-    const operation=(async()=>{
+    const state=this.states.get(id);
+    if(!state)return;
+    if(this.loads.has(id)&&this.loadStates.get(id)===state)return this.loads.get(id);
+    let operation;
+    operation=(async()=>{
       let result;
       try{result=await this.rpc('thread/turns/list',{threadId:id,limit:50,sortDirection:'desc',itemsView:'full'});}
       catch(error){if(!/not materialized yet.*before first user message/.test(error.message))throw error;result={data:[]};}
+      if(this.states.get(id)!==state)return;
       const rows=result.data||[];
       if(rows.some(turn=>turn.localItems)&&this.historyReader?.rawTurns){
         const saved=await this.historyReader.rawTurns(id,rows.length).catch(()=>[]);
+        if(this.states.get(id)!==state)return;
         const byId = new Map(saved.map(turn => [turn.id, turn]));
         for (const turn of rows) if (turn.localItems) {
           const stored = byId.get(turn.id);
@@ -228,15 +306,18 @@ export class ModernDesktopClient extends EventEmitter {
           if (stored?.error && turn.status === 'failed') turn.error = stored.error;
         }
       }
-      const state=this.states.get(id);if(!state)return;
       state.turns=(result.data||[]).slice().reverse().map(normalizeTurn);
       state.canonicalWindow=true;
       state.latestThreadSettings=this.settings.get(id)||state.latestThreadSettings;
       // A native roundtrip completed against the desktop-owned app-server.
       this.publish(id);
-      await this.refreshQueue(id).catch(()=>{});
-    })().finally(()=>this.loads.delete(id));
-    this.loads.set(id,operation);return operation;
+      if(this.states.get(id)===state)await this.refreshQueue(id,state).catch(()=>{});
+    })().finally(()=>{
+      if(this.loads.get(id)===operation){this.loads.delete(id);this.loadStates.delete(id);}
+    });
+    this.loads.set(id,operation);
+    this.loadStates.set(id,state);
+    return operation;
   }
   publish(id, urgent = false){
     const state=this.states.get(id);if(!state||this.closed)return;
@@ -251,18 +332,15 @@ export class ModernDesktopClient extends EventEmitter {
       const transitions = new Set();
       for(const event of batch.events||[]){
         const id=event.params?.threadId,state=this.states.get(id);
-        if(!state)continue;
-        if(event.method==='lan/refresh'||event.method==='thread/reverted'){void this.refreshAfterEdit(id).catch(()=>{});continue;}
-        if(event.method==='thread/settings/updated')this.captureSettings(id,event.params);
-        if(event.method==='thread/queue/changed'){void this.refreshQueue(id).catch(()=>{});continue;}
-        if(applyNativeEvent(state,event.method,event.params)){
+        if(!state){
+          if(id&&(this.initializing.has(id)||this.watching.has(id)))this.bufferPendingEvent(id,event);
+          continue;
+        }
+        if(this.applyWatchedEvent(id,state,event)){
           const type = event.params.item?.type;
           if ((event.method === 'item/started' || event.method === 'item/completed') &&
               ['commandExecution','fileChange','imageView','contextCompaction'].includes(type)) transitions.add(id);
           this.dirty.add(id);
-          if(event.method==='turn/completed'){
-            void this.refreshCompletedTurn(id,event.params.turn.id||event.params.turn.turnId).catch(()=>{});
-          }
         }
       }
       for (const id of transitions) {
@@ -283,9 +361,11 @@ export class ModernDesktopClient extends EventEmitter {
     const active = [...this.states.values()].some(state => state.turns.at(-1)?.status === 'inProgress');
     this.pollTimer=setTimeout(()=>void this.poll(),active ? 60 : 180);this.pollTimer.unref();
   }
-  // followThread already loads the canonical snapshot and the queue.
+  // Readiness is published from thread/read; history remains pending until
+  // the canonical turn window is loaded independently.
   async loadHistory(id){
     if(!this.states.has(id))throw Error('桌面未加载此会话');
+    await this.refresh(id);
     return {loaded:true};
   }
   async readModelSettings(id){return this.settings.get(id)||{};}
@@ -319,8 +399,9 @@ export class ModernDesktopClient extends EventEmitter {
   async steerTurn(id,text,{attachments=[],input}={}){this.guard(id);const turn=this.states.get(id)?.turns.at(-1);return this.rpc('turn/steer',{threadId:id,input:Array.isArray(input)&&input.length?input:attachmentInput(text,attachments),...(turn?.status==='inProgress'?{expectedTurnId:turn.turnId}:{})});}
 
   async interruptTurn(id,turnId){this.guard(id);return this.rpc('turn/interrupt',{threadId:id,turnId});}
-  async refreshQueue(id){
+  async refreshQueue(id,expectedState){
     const result=await this.rpc('thread/queue/list',{threadId:id,limit:100});
+    if(expectedState&&this.states.get(id)!==expectedState)return [];
     const messages=(result.data||[]).map(row=>({id:row.id,clientUserMessageId:row.clientUserMessageId,prompt:(row.input||[]).filter(part=>part.type==='text').map(part=>part.text).join('\n'),input:row.input,serverQueued:true}));
     this.queues||=new Map();this.queues.set(id,messages);this.emit('queuedMessages',{conversationId:id,messages});return messages;
   }
@@ -363,7 +444,12 @@ export class ModernDesktopClient extends EventEmitter {
   async replyFileApproval(){throw Error('当前兼容模式请在电脑处理审批');}
   async replyUserInput(){throw Error('当前兼容模式请在电脑处理原生问题卡片');}
   recentRequests(){return this.requestLogs||[];}
-  unfollowThread(id){this.watching.delete(id);this.states.delete(id);if(this.initialized)void this.http('/watch',{threadId:id,following:false,clientId:this.clientId}).catch(()=>{});}
+  unfollowThread(id){
+    this.wantedWatches.delete(id);this.watchOperations.delete(id);this.watching.delete(id);
+    this.initializing.delete(id);this.pendingEvents.delete(id);this.pendingEventOverflows.delete(id);
+    this.states.delete(id);this.loads.delete(id);this.loadStates.delete(id);
+    if(this.initialized)void this.http('/watch',{threadId:id,following:false,clientId:this.clientId}).catch(()=>{});
+  }
   close(){
     if(this.closed)return;
     this.closed=true;
@@ -371,7 +457,14 @@ export class ModernDesktopClient extends EventEmitter {
     clearInterval(this.proxyTimer);
     clearTimeout(this.pollTimer);
     clearTimeout(this.flushTimer);
-    for(const id of this.watching)void this.http('/watch',{threadId:id,following:false,clientId:this.clientId}).catch(()=>{});
+    for(const id of new Set([...this.watching,...this.initializing])){
+      this.wantedWatches.delete(id);this.watchOperations.delete(id);
+      void this.http('/watch',{threadId:id,following:false,clientId:this.clientId}).catch(()=>{});
+    }
     this.states.clear();
+    this.loads.clear();this.loadStates.clear();
+    this.initializing.clear();
+    this.pendingEvents.clear();
+    this.pendingEventOverflows.clear();
   }
 }

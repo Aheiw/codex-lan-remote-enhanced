@@ -41,6 +41,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.PopupWindow;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import java.io.File;
@@ -83,6 +84,7 @@ public final class MainActivity extends Activity {
     private LaunchAnimationView launchAnimation;
     private LinearLayout root;
     private TextView status, usageStrip;
+    private ProgressBar connectionProgress;
     private ComposerStatusView sendStatus;
     private UsageRingsView usageRings;
     private TextView usageBadge;
@@ -153,6 +155,12 @@ public final class MainActivity extends Activity {
 
     void openRemoteImage(String url) {
         chatFiles.remoteImage(url);
+    }
+
+    void loadPicture(String chat, JSONObject file, java.util.function.BiConsumer<String, String> ready) {
+        if (api != null && currentThread != null && chat.equals(currentThread.optString("id"))) {
+            chatFiles.loadPicture(api, chat, file, ready);
+        }
     }
 
     void openChatFile(String chat, JSONObject file) {
@@ -312,6 +320,7 @@ public final class MainActivity extends Activity {
             @Override public LinearLayout currentRoot() { return root; }
             @Override public void onPaired(RemoteApi client) {
                 if (api != null && !api.fingerprint.equals(client.fingerprint)) {
+                    if (attachments != null) attachments.cancelUploadsForComputer(api.fingerprint);
                     generation++;
                     api.cancel();
                     stopService(new Intent(MainActivity.this, SessionService.class));
@@ -326,6 +335,7 @@ public final class MainActivity extends Activity {
                 if (visible) beginPolling();
             }
             @Override public void onConnectionSwitched(RemoteApi candidate, JSONObject verified, String mode) throws Exception {
+                if (attachments != null && api != null) attachments.cancelUploadsForComputer(api.fingerprint);
                 api = candidate;
                 generation++;
                 render(verified);
@@ -370,7 +380,10 @@ public final class MainActivity extends Activity {
             @Override public void onOpenPrompts() { promptManager.open(); }
             @Override public void onClearPairing() {
                 generation++;
-                if (api != null) api.cancel();
+                if (api != null) {
+                    if (attachments != null) attachments.cancelUploadsForComputer(api.fingerprint);
+                    api.cancel();
+                }
                 stopService(new Intent(MainActivity.this, SessionService.class));
                 SessionService.latest = null;
                 api = null;
@@ -525,6 +538,14 @@ public final class MainActivity extends Activity {
         status.setContentDescription("切换连接方式");
         statusLine.addView(status);
         heading.addView(statusLine);
+        connectionProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        connectionProgress.setIndeterminate(true);
+        connectionProgress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(ui.accent));
+        connectionProgress.setContentDescription("聊天连接进度");
+        LinearLayout.LayoutParams connectionProgressParams = new LinearLayout.LayoutParams(-1, ui.dp(2));
+        connectionProgressParams.topMargin = ui.dp(2);
+        heading.addView(connectionProgress, connectionProgressParams);
+        connectionProgress.setVisibility(View.GONE);
         status.setOnClickListener(v -> connection.connectionModeDialog(v));
         statusLine.setOnClickListener(v -> connection.connectionModeDialog(status));
 
@@ -794,11 +815,19 @@ public final class MainActivity extends Activity {
             if (permission != null) {
                 pendingVpnMode = mode;
                 startActivityForResult(permission, 206);
+            } else {
+                startSavedVpnRestore(mode);
             }
         } catch (Exception ignored) {
             pendingVpnMode = "";
             ui.toast("自动连接失败，请检查" + (nat ? "皎月连" : "EasyTier") + "设置");
         }
+    }
+
+    private void startSavedVpnRestore(String mode) {
+        Intent service = new Intent(this, "natpierce".equals(mode) ? NatPierceVpnService.class : EasyTierVpnService.class)
+            .setAction("restore");
+        startForegroundService(service);
     }
 
     private void scheduleRows() {
@@ -929,7 +958,9 @@ public final class MainActivity extends Activity {
         String id = UUID.randomUUID().toString();
         String chat = payload.optString("threadId");
         final Set<String> before;
+        final JSONArray sentFiles;
         try {
+            sentFiles = attachments.sentFiles(payload.optJSONArray("attachments"));
             before = new HashSet<>(SentMessages.users(currentThread).keySet());
         } catch (Exception e) {
             return;
@@ -940,11 +971,19 @@ public final class MainActivity extends Activity {
         commandChannels.put(id, channel);
         worker.execute(() -> {
             try {
-                channel.call("POST", "/v1/command", payload, id);
+                try {
+                    channel.call("POST", "/v1/command", payload, id);
+                } catch (java.net.ConnectException unavailable) {
+                    // Only retry a message when the connection failed before sending the request.
+                    if (!clearComposer || epoch != generation) throw unavailable;
+                    Thread.sleep(ReconnectPolicy.lanDelay(1));
+                    if (epoch != generation) throw unavailable;
+                    channel.call("POST", "/v1/command", payload, id);
+                }
                 runOnUiThread(() -> {
                     if (epoch == generation && client == api) {
                         if (clearComposer && ("start".equals(payload.optString("op")) || "steer".equals(payload.optString("op")))) {
-                            sentMessages.accepted(chat, id, payload.optString("text"), before);
+                            sentMessages.accepted(chat, id, payload.optString("text"), before, sentFiles);
                             if (chat.equals(selectedThreadId)) {
                                 renderRevision++;
                                 scheduleRows();
@@ -1328,8 +1367,15 @@ public final class MainActivity extends Activity {
             visibleThread.put("questions", shown);
             currentThread = visibleThread;
         }
+        if (currentThread != null) {
+            String computer = api == null ? state.optString("computer") : api.fingerprint;
+            ConversationUnread.markRead(this, computer, selectedThreadId);
+        }
 
         updateConnectionDot();
+        if (connectionProgress != null) {
+            connectionProgress.setVisibility(SessionService.phase == SessionService.ConnectionPhase.CONNECTING ? View.VISIBLE : View.GONE);
+        }
         updateUsageIndicator();
         updateQuestionCards();
 
@@ -2285,6 +2331,16 @@ public final class MainActivity extends Activity {
         parent.addView(horizontal);
     }
 
+    void quoteSelection(String selected) {
+        if (composer == null || selected == null || selected.trim().isEmpty()) return;
+        String quote = "> " + selected.trim().replace("\r\n", "\n").replace("\n", "\n> ") + "\n\n";
+        composer.getText().insert(0, quote);
+        composer.requestFocus();
+        composer.setSelection(composer.length());
+        composer.post(() -> getSystemService(android.view.inputmethod.InputMethodManager.class)
+            .showSoftInput(composer, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT));
+    }
+
     private View bubble(String key, String content, boolean user, JSONObject data) {
         JSONArray files = data.optJSONArray("files");
         String delivery = data.optString("delivery");
@@ -2298,7 +2354,11 @@ public final class MainActivity extends Activity {
                 : (ui.palette.dark ? ui.rounded(ui.surface(27, 27, 27), 20) : ui.cardSurface(27, 27, 27, 20))
         );
         if (!content.isEmpty()) {
-            if (user) card.addView(ui.text(content, 16, ui.foreground));
+            if (user) {
+                TextView message = ui.text(content, 16, ui.foreground);
+                MessageBody.enableQuote(message);
+                card.addView(message);
+            }
             else {
                 RichMessageView reusable = key.isEmpty() || chatAdapter == null ? null : chatAdapter.richCache.get(key);
                 RichMessageView created = MessageBody.add(this, card, content, ui.foreground, ui.muted, streaming, reusable);
@@ -2975,7 +3035,10 @@ public final class MainActivity extends Activity {
             String mode = pendingVpnMode;
             pendingVpnMode = "";
             networkRestoreAttempted = true;
-            if (result == RESULT_OK && NetworkSettings.canRestore(this, mode)) beginPolling(true);
+            if (result == RESULT_OK && NetworkSettings.canRestore(this, mode)) {
+                startSavedVpnRestore(mode);
+                beginPolling(true);
+            }
             else if (result != RESULT_OK) {
                 NetworkSettings.pauseVpn(this, mode);
                 ui.toast("VPN 未授权，可在连接设置中重新连接");
@@ -2999,7 +3062,7 @@ public final class MainActivity extends Activity {
             selectedThreadId = id;
             if (composer != null) composer.setText(drafts.containsKey(id) ? drafts.get(id) : "");
         }
-        if (api != null && visible) beginPolling(true);
+        if (api != null && visible) beginPolling();
     }
 
     @Override protected void onSaveInstanceState(Bundle out) {
@@ -3048,7 +3111,8 @@ public final class MainActivity extends Activity {
         connection.refreshPairingUi();
         if (api != null) {
             restoreSavedNetwork();
-            beginPolling(true);
+            // Reattach to the running poll. A forced refresh would invalidate a usable conversation.
+            beginPolling();
         }
         renderHandler.post(themeClock);
     }

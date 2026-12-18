@@ -3,6 +3,8 @@ const token = location.hash.slice(1) || sessionStorage.getItem('codex-lan-admin'
 if (token) sessionStorage.setItem('codex-lan-admin', token);
 history.replaceState(null, '', location.pathname);
 let initialized = false, latest, busy = false, settingsDirty = false;
+const deviceRows = new Map();
+let devicesEmpty = true;
 async function call(path, body) {
   const response = await fetch('/api/' + path, { method: body === undefined ? 'GET' : 'POST',
     headers: { authorization: 'Bearer ' + token, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
@@ -39,8 +41,9 @@ function populate(config, state) {
   $('peers').value = (et.peers || []).join('\n'); $('listenPort').value = et.listenPort || 11011; $('rpcPort').value = et.rpcPort || 15899;
   $('networkSecret').placeholder = value.hasSecret ? '已加密保存；留空保留原密钥' : '填写组网密钥'; showMode();
 }
-async function refresh() {
-  latest = await call('status'); const running = latest.gateway.running;
+function renderStatus(status) {
+  latest = status; const running = latest.gateway.running;
+  $('version').textContent = latest.version || '';
   const nat = latest.addresses.filter(row => /natpierce|皎月/i.test(row.name));
   $('natAddresses').replaceChildren(...nat.map(row => new Option(row.name,row.address)));
   const config = latest.config || {};
@@ -62,7 +65,7 @@ async function refresh() {
     return row;
   }));
   $('badge').textContent = running ? `已监听 ${listeners.length} 条线路` : '尚未启动'; $('activeMode').textContent = running ? '当前启用 · ' + modeName(latest.gateway.mode || latest.config?.mode) : '当前连接'; $('address').textContent = latest.gateway.address || '尚未启动';
-  $('desktopStatus').textContent = running ? `实时可控聊天 ${latest.gateway.chats.filter(row => row.ready && row.writable).length} 个` : '选择连接方式，保存并启用';
+  $('desktopStatus').textContent = running ? window.codexLanChatStatus(latest.gateway.chats) : '选择连接方式，保存并启用';
   if (!running && ['starting','waiting'].includes(latest.recovery?.state)) {
     $('badge').textContent = latest.recovery.state === 'starting' ? '正在恢复连接' : '等待网络就绪';
     $('desktopStatus').textContent = '正在自动恢复已保存的连接，第 ' + latest.recovery.attempts + ' 次尝试；网络就绪后会自动重试，也可点击停止取消。';
@@ -72,18 +75,66 @@ async function refresh() {
   $('lanAddresses').replaceChildren(...latest.addresses.map(row => { const option = document.createElement('option'); option.value = row.address; option.label = row.name; return option; }));
   const adapterOptions = [Object.assign(document.createElement('option'), {value:'',textContent:'手动填写地址'}), ...latest.addresses.map(row => Object.assign(document.createElement('option'), {value:row.address,textContent:row.name+' · '+row.address}))];
   $('lanAdapter').replaceChildren(...adapterOptions); $('lanAdapter').value = latest.addresses.some(row=>row.address === $('lanIp').value) ? $('lanIp').value : '';
-  $('devices').replaceChildren();
-  if (!latest.gateway.devices.length) $('devices').textContent = '暂无已授权手机，或连接服务尚未启动。';
-  for (const device of latest.gateway.devices) {
-    const row = document.createElement('div'); row.className = 'device'; const info = document.createElement('div'); info.textContent = device.name;
-    const note = document.createElement('small'); note.textContent = device.recentlyOnline ? '最近 45 秒内有连接' : '已授权'; info.append(note);
-    const button = document.createElement('button'); button.className = 'secondary'; button.textContent = '撤销授权';
-    button.onclick = () => { if (confirm('撤销这台手机的授权？它需要重新配对才能访问电脑。')) action(() => call('revoke', { id: device.id }), '授权已撤销'); };
-    row.append(info, button); $('devices').append(row);
-  }
+  renderDevices(latest.gateway.devices);
   updatePairButton();
   $('events').replaceChildren(...latest.events.slice().reverse().map(event => { const row = document.createElement('div'); row.className = 'event'; row.textContent = new Date(event.at).toLocaleTimeString() + ' · ' + event.message; return row; }));
 }
+function renderDevices(devices) {
+  const container = $('devices');
+  if (!devices.length) {
+    if (!devicesEmpty) {
+      container.replaceChildren();
+      container.textContent = '暂无已授权手机，或连接服务尚未启动。';
+      deviceRows.clear();
+      devicesEmpty = true;
+    }
+    return;
+  }
+  if (devicesEmpty) {
+    container.textContent = '';
+    devicesEmpty = false;
+  }
+
+  const focused = container.contains(document.activeElement) ? document.activeElement : null;
+  const ids = new Set(devices.map(device => device.id));
+  for (const [id, row] of deviceRows) {
+    if (!ids.has(id)) {
+      row.remove();
+      deviceRows.delete(id);
+    }
+  }
+  devices.forEach((device, index) => {
+    let row = deviceRows.get(device.id);
+    if (!row) {
+      row = document.createElement('div');
+      row.className = 'device';
+      const info = document.createElement('div');
+      const name = document.createElement('span');
+      const note = document.createElement('small');
+      info.append(name, note);
+      const button = document.createElement('button');
+      button.className = 'secondary';
+      button.textContent = '撤销授权';
+      button.onclick = () => {
+        if (confirm('撤销这台手机的授权？它需要重新配对才能访问电脑。')) {
+          action(() => call('revoke', { id: device.id }), '授权已撤销');
+        }
+      };
+      row.append(info, button);
+      row.deviceName = name;
+      row.deviceNote = note;
+      deviceRows.set(device.id, row);
+    }
+    row.deviceName.textContent = device.name;
+    row.deviceNote.textContent = device.recentlyOnline ? '最近 45 秒内有连接' : '已授权';
+    const current = container.children[index];
+    if (current !== row) container.insertBefore(row, current || null);
+  });
+  if (focused && document.activeElement !== focused && container.contains(focused)) {
+    focused.focus({ preventScroll: true });
+  }
+}
+const refresh = window.codexLanCreateLatestRefresh(() => call('status'), renderStatus);
 async function action(fn, success) {
   if (busy) return; busy = true; const controls = Array.from(document.querySelectorAll('button,input,textarea,select')).map(node => [node,node.disabled]); controls.forEach(([node]) => node.disabled = true);
   try { await fn(); feedback(success); await refresh(); } catch (error) { feedback(error.message, true); }
@@ -152,7 +203,10 @@ document.querySelectorAll('#settings input, #settings textarea, #settings select
 document.querySelectorAll('#settings input, #settings textarea, #settings select, #phoneCidr').forEach(input => input.addEventListener('input', clearPairing));
 $('lanAdapter').onchange = () => { if ($('lanAdapter').value) $('lanIp').value = $('lanAdapter').value; settingsDirty = true; clearPairing(); updatePairButton(); };
 
-document.addEventListener('visibilitychange', () => { if (document.hidden) clearPairing(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) clearPairing();
+  else if (!busy) refresh().catch(backendUnavailable);
+});
 document.querySelectorAll('[data-section]').forEach(button => button.onclick = () => $(button.dataset.section).scrollIntoView({ behavior: 'smooth', block: 'center' }));
 $('settingsHelp').onclick = () => feedback('在 Windows 开始菜单搜索“手机连接设置”，或使用桌面同名快捷方式。设置地址的访问凭据会自动获取，不需要保存网址或向聊天发送指令。旧版安装可重新运行新版安装器来创建入口。');
 function backendUnavailable(error) {
@@ -161,4 +215,4 @@ function backendUnavailable(error) {
   feedback('无法连接本机设置后台。若刚请求管理员启动，请完成系统授权，并从插件入口重新打开设置。\n' + error.message, true);
 }
 refresh().catch(backendUnavailable);
-setInterval(() => { if (!busy) refresh().catch(backendUnavailable); }, 5000);
+setInterval(() => { if (!busy && !document.hidden) refresh().catch(backendUnavailable); }, 5000);

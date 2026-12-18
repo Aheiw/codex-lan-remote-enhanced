@@ -3,12 +3,15 @@
     [string]$JavaPath = $env:JAVA_HOME,
     [string]$GradlePath,
     [string]$GradleUserHome = $env:GRADLE_USER_HOME,
+    [ValidatePattern('^\d+[mMgG]$')][string]$GradleMaxHeap = '2048m',
     [string]$BuildRoot,
     [string]$SigningKey,
     [string]$MavenRepository,
     [string]$NatPierceApk,
+    [ValidatePattern('^\.[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*$')][string]$ApplicationIdSuffix = '.render',
     [ValidateSet('arm64-v8a','x86_64')][string]$Abi = 'arm64-v8a',
-    [switch]$Offline
+    [switch]$Offline,
+    [switch]$TestOnly
 )
 $ErrorActionPreference = 'Stop'
 $taskRoot = Split-Path -Parent $PSScriptRoot
@@ -23,8 +26,10 @@ if (-not $BuildRoot) { $BuildRoot = Join-Path $taskRoot '.local\android-build' }
 if (-not $GradleUserHome) { $GradleUserHome = Join-Path $taskRoot '.local\gradle-home' }
 if (-not $SigningKey) { $SigningKey = Join-Path $taskRoot '.local\secrets\android-debug.keystore' }
 $BuildRoot = [IO.Path]::GetFullPath($BuildRoot)
-New-Item -ItemType Directory -Force -Path $BuildRoot,(Join-Path $BuildRoot 'tmp'),(Join-Path $BuildRoot 'android-user'),(Split-Path -Parent $SigningKey) | Out-Null
-if (-not (Test-Path -LiteralPath $SigningKey)) {
+$taskDirectories = @($BuildRoot,(Join-Path $BuildRoot 'tmp'),(Join-Path $BuildRoot 'android-user'))
+if (-not $TestOnly) { $taskDirectories += (Split-Path -Parent $SigningKey) }
+New-Item -ItemType Directory -Force -Path $taskDirectories | Out-Null
+if (-not $TestOnly -and -not (Test-Path -LiteralPath $SigningKey)) {
     & (Join-Path $JavaPath 'bin\keytool.exe') -genkeypair -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Codex LAN Enhanced Local Build' -keystore $SigningKey -storepass android -keypass android -noprompt
     if ($LASTEXITCODE -ne 0) { throw '无法创建本地构建签名' }
 }
@@ -38,11 +43,20 @@ $env:PATH = $env:PATH.Replace('"','')
 $env:TEMP = Join-Path $BuildRoot 'tmp'
 $env:TMP = $env:TEMP
 $taskTmpJava = $env:TEMP.Replace('\','/')
-$taskArgs = @('-p',(Join-Path $taskRoot 'android'),'--project-cache-dir',(Join-Path $BuildRoot 'project-cache'),'--no-daemon','--max-workers=2','--console=plain',
-    ('-Dorg.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8 -Djava.io.tmpdir=' + $taskTmpJava),
+$taskMaxHeap = $GradleMaxHeap
+$taskGcOption = ''
+$taskWorkers = '--max-workers=2'
+if ($TestOnly) {
+    if (-not $PSBoundParameters.ContainsKey('GradleMaxHeap')) { $taskMaxHeap = '768m' }
+    $taskGcOption = ' -XX:+UseSerialGC'
+    $taskWorkers = '--max-workers=1'
+}
+$taskArgs = @('-p',(Join-Path $taskRoot 'android'),'--project-cache-dir',(Join-Path $BuildRoot 'project-cache'),'--no-daemon',$taskWorkers,'--console=plain',
+    ('-Dorg.gradle.jvmargs=-Xmx' + $taskMaxHeap + $taskGcOption + ' -Dfile.encoding=UTF-8 -Djava.io.tmpdir=' + $taskTmpJava),
     ('-PcodexRootBuildDir=' + (Join-Path $BuildRoot 'root').Replace('\','/')),
     ('-PcodexBuildDir=' + (Join-Path $BuildRoot 'app').Replace('\','/')),
     ('-PcodexSigningKey=' + [IO.Path]::GetFullPath($SigningKey).Replace('\','/')),
+    ('-PcodexApplicationIdSuffix=' + $ApplicationIdSuffix),
     ('-PcodexTestAbi=' + $Abi),
     ('-Pandroid.aapt2FromMavenOverride=' + (Join-Path $SdkPath 'build-tools\36.0.0\aapt2.exe').Replace('\','/')))
 if ($Offline) { $taskArgs += '--offline' }
@@ -66,13 +80,17 @@ settingsEvaluated { settings ->
     [IO.File]::WriteAllText($taskInit,$taskInitText,[Text.UTF8Encoding]::new($false))
     $taskArgs += @('-I',$taskInit)
 }
-$taskArgs += @('testDebugUnitTest','assembleDebug')
+if ($TestOnly) { $taskArgs += 'testDebugUnitTest' } else { $taskArgs += @('testDebugUnitTest','assembleDebug') }
 # Recreate the archive when switching full/light variants. Incremental ZIP updates
 # can leave removed asset bytes in unused regions even when no ZIP entry remains.
 $taskPreviousApk = Join-Path $BuildRoot 'app\outputs\apk\debug\app-debug.apk'
-if (Test-Path -LiteralPath $taskPreviousApk -PathType Leaf) { Remove-Item -LiteralPath $taskPreviousApk -Force }
+if (-not $TestOnly -and (Test-Path -LiteralPath $taskPreviousApk -PathType Leaf)) { Remove-Item -LiteralPath $taskPreviousApk -Force }
 & $GradlePath @taskArgs
 if ($LASTEXITCODE -ne 0) { throw 'Android 测试或构建失败' }
+if ($TestOnly) {
+    Write-Output 'Android 单元测试通过（未读取签名密钥，未构建 APK）'
+    return
+}
 $taskOutput = Join-Path $taskRoot '.local\releases'
 New-Item -ItemType Directory -Force -Path $taskOutput | Out-Null
 $taskAppGradle = [IO.File]::ReadAllText((Join-Path $taskRoot 'android\app\build.gradle'))
@@ -80,6 +98,7 @@ $taskVersion = [regex]::Match($taskAppGradle, "versionName\s+'([0-9A-Za-z.-]+)'"
 if (-not $taskVersion) { throw '无法读取 Android 版本号' }
 $taskVariant = if ($NatPierceApk) { '-full' } else { '' }
 $taskArchitecture = if ($Abi -eq 'arm64-v8a') { 'arm64' } else { $Abi }
-$taskApk = Join-Path $taskOutput ('Codex-LAN-Enhanced-' + $taskVersion + $taskVariant + '-' + $taskArchitecture + '.apk')
+$taskTestVariant = if ($ApplicationIdSuffix -eq '.render') { '' } else { '-emutest' }
+$taskApk = Join-Path $taskOutput ('Codex-LAN-Enhanced-' + $taskVersion + $taskVariant + '-' + $taskArchitecture + $taskTestVariant + '.apk')
 Copy-Item -LiteralPath (Join-Path $BuildRoot 'app\outputs\apk\debug\app-debug.apk') -Destination $taskApk -Force
 Write-Output $taskApk

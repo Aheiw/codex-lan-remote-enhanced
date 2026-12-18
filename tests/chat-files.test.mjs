@@ -71,3 +71,11 @@ test('inline visualize directives become HTML visual file references while respe
   assert.equal(rows[0].files.length,1);
   assert.deepEqual(rows[0].files[0].visual,{title:'事件关系',mode:'wide'});
 });
+
+test('a closed interval inside an image label preserves the scoped SVG reference', () => {
+  const label = 'y = sin t 在 [-π/6, 4π/3] 上的取值范围';
+  const files = messageFiles(`![${label}](D:/数学/sin-t-range-ex1.svg) [说明](D:/数学/note.md)`);
+  assert.deepEqual(files.map(file => file.name), ['sin-t-range-ex1.svg', 'note.md']);
+  assert.equal(files[0].label, label);
+  assert.equal(messageFiles(`![${label}](D:/secrets/hidden.svg)`).length, 0);
+});

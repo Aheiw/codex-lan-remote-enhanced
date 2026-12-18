@@ -22,7 +22,8 @@
       if(source[i]==='`') {
         const run=/^`+/.exec(source.slice(i))[0];let close=source.indexOf(run,i+run.length);
         while(close>=0&&(source[close-1]==='`'||source[close+run.length]==='`'))close=source.indexOf(run,close+run.length);
-        if(close>=0){text+=source.slice(i,close+run.length);i=close+run.length;continue;}
+        // Inline code cannot span Markdown paragraphs (including stray backticks in emoticons).
+        if(close>=0 && !/\n[ \t]*\r?\n/.test(source.slice(i,close))){text+=source.slice(i,close+run.length);i=close+run.length;continue;}
         text+=run;i+=run.length;continue;
       }
       if(source[i]==='\\'&&!escaped(source,i)) {
@@ -78,7 +79,7 @@
   if(!root.document||!root.marked)return;
   const document=root.document;
   const escape=value=>String(value).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-  root.marked.use({renderer:{html(token){const raw=typeof token==='string'?token:token.text||token.raw||'';return /^\s*<svg[\s>]/i.test(raw)&&/<\/svg>\s*$/i.test(raw)?'<pre><code class="language-svg">'+escape(raw)+'</code></pre>':escape(raw);}}});
+  root.marked.use({renderer:{html(token){const raw=typeof token==='string'?token:token.text||token.raw||'';return /^\s*<svg[\s>]/i.test(raw)&&/<\/svg>\s*$/i.test(raw)?'<pre><code class="language-rawsvg">'+escape(raw)+'</code></pre>':escape(raw);}}});
   const tags=new Set('P BR HR H1 H2 H3 H4 H5 H6 STRONG B EM I DEL S BLOCKQUOTE UL OL LI PRE CODE A TABLE THEAD TBODY TFOOT TR TH TD SPAN DIV SUP SUB KBD INPUT'.split(' '));
   function safeUrl(value){try{const parsed=new URL(value);return /^(https?:|mailto:)$/.test(parsed.protocol)?parsed.href:null;}catch{return value?.startsWith('#')?value:null;}}
   function bindLink(link,target,image=false){
@@ -98,11 +99,80 @@
     if(/^[a-z][\w+.-]*:/i.test(path)&&! /^(?:[a-z]:[\\/]|file:\/\/\/)/i.test(path))return;
     const revision=version;
     link.setAttribute('href','#');
+    if (image && /\.(svg|png|jpe?g|gif|webp|bmp)$/i.test(path)) link.dataset.picture = path;
+    else link.className = 'chat-file';
     link.addEventListener('click',event=>{
       event.preventDefault();
       event.stopPropagation();
       root.CodexNative.openChatFile(path,revision);
     });
+  }
+  function loadPictures(content) {
+    const paths = new Set();
+    for (const link of content.querySelectorAll('a[data-picture]')) {
+      paths.add(link.dataset.picture);
+    }
+    for (const path of paths) root.CodexNative?.loadPicture?.(path, version);
+  }
+  function pictureControls(link, svg) {
+    const frame = document.createElement('span');
+    frame.className = 'picture-frame';
+    link.replaceWith(frame);
+    frame.append(link);
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'picture-toggle';
+    const full = document.createElement('button');
+    full.type = 'button';
+    full.textContent = '全屏';
+    const controls = document.createElement('span');
+    controls.className = 'picture-controls';
+    controls.append(toggle, full);
+    frame.prepend(controls);
+    function expand(value) {
+      frame.classList.toggle('expanded', value);
+      toggle.textContent = value ? '↙ 收起' : '↗ 放大';
+      toggle.setAttribute('aria-expanded', String(value));
+      notifyHeight();
+    }
+    toggle.onclick = () => expand(!frame.classList.contains('expanded'));
+    full.onclick = () => link.click();
+    if (svg) {
+      link.addEventListener('click', event => {
+        if (!root.CodexNative?.openVisual) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        root.CodexNative.openVisual('svg', svg);
+      }, true);
+    }
+    expand(false);
+  }
+  function showPicture(path, revision, mime, encoded) {
+    if (revision !== version) return;
+    let svg = '';
+    let url = 'data:' + mime + ';base64,' + encoded;
+    if (mime === 'image/svg+xml') {
+      try {
+        const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+        svg = root.CodexVisual.safeSvg(new TextDecoder().decode(bytes));
+        url = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+      } catch { return; }
+    }
+    if (svg) url = 'data:' + 'image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+    for (const link of document.querySelectorAll('#content a[data-picture]')) {
+      if (link.dataset.picture !== path) continue;
+      const img = document.createElement('img');
+      img.alt = link.textContent.replace(/^查看图片：/, '');
+      img.onload = () => {
+        if (revision !== version || !link.isConnected) return;
+        link.replaceChildren(img);
+        link.className = 'chat-picture';
+        pictureControls(link, svg);
+        root.CodexNative.pictureReady(path, revision);
+        notifyHeight();
+      };
+      img.src = url;
+    }
   }
   function sanitize(html) {
     const template=document.createElement('template');template.innerHTML=html;
@@ -130,6 +200,8 @@
     const result=document.createDocumentFragment();for(const child of template.content.childNodes)result.append(clean(child));return result;
   }
   const mathCache=new Map(),hljsCache=new Map();
+  const STREAM_RENDER_INTERVAL_MS=120;
+  let lastStreamRenderAt=-Infinity,renderTimer=null,pendingRender=null;
   function cacheGet(cache,key){if(!cache.has(key))return undefined;const value=cache.get(key);cache.delete(key);cache.set(key,value);return value;}
   function cacheSet(cache,key,value,limit){if(cache.has(key))cache.delete(key);else if(cache.size>=limit)cache.delete(cache.keys().next().value);cache.set(key,value);}
   function copy(value){if(root.CodexNative?.copyCode)root.CodexNative.copyCode(value);else root.navigator?.clipboard?.writeText(value).catch(()=>{});}
@@ -137,6 +209,7 @@
   function extractPlain(node,inVisual=false){
     if(node.nodeType===3)return node.nodeValue||'';
     if(node.nodeType!==1||node.tagName==='BUTTON')return '';
+    if(node.tagName==='IMG')return node.alt||'';
     if(node.tagName==='BR')return '\n';
     const list=node.classList;
     if(list&&(list.contains('message-copy')||list.contains('code-bar')))return '';
@@ -154,6 +227,7 @@
   }
   let version=0,lastHeight=-1,lastVersion=-1;
   function copyBody() {
+    flushPendingRender();
     root.CodexStream?.finish?.();
     copy(extractPlain(document.getElementById('content')).replace(/\n+$/, ''));
   }
@@ -163,7 +237,8 @@
     root.CodexNative?.messageTapped?.(version);
   });
   function notifyHeight(){const el=document.getElementById('content');if(!el)return;const height=Math.max(1,Math.ceil(el.getBoundingClientRect().height));if(height===lastHeight&&version===lastVersion)return;lastHeight=height;lastVersion=version;root.CodexNative?.heightChanged(height,version);}
-  function update(source,dark,revision,preview,streaming) {
+  function renderUpdate(source,dark,revision,preview,streaming,fullscreen=false) {
+    document.documentElement.dataset.fullscreen = String(fullscreen);
     version=revision||0;document.documentElement.dataset.theme=dark?'dark':'light';
     document.documentElement.dataset.preview=preview?'true':'false';
     const scanned=scanMath(String(source)),content=document.getElementById('content');
@@ -197,7 +272,7 @@
       for(const pre of [...fragment.querySelectorAll('pre')]){
         const code=pre.querySelector('code');if(!code)continue;
         const raw=code.textContent,language=(/language-([^\s]+)/.exec(code.className)||[])[1]||'';
-        if((language==='svg'||language==='mermaid')&&root.CodexVisual){const slot=document.createComment('diagram');pre.replaceWith(slot);slot.replaceWith(root.CodexVisual.create(raw,language,pre,button('复制源码',raw),notifyHeight));continue;}
+        if(['rawsvg','svg','mermaid'].includes(language)&&root.CodexVisual){const slot=document.createComment('diagram');pre.replaceWith(slot);slot.replaceWith(root.CodexVisual.create(raw,language==='rawsvg'?'svg':language,pre,button('复制源码',raw),notifyHeight,language==='rawsvg'));continue;}
         if(raw.length<=30000&&language&&root.hljs?.getLanguage(language)){
           const hKey=language+'\0'+raw;let highlighted=cacheGet(hljsCache,hKey);
           if(highlighted===undefined)try{highlighted=root.hljs.highlight(raw,{language,ignoreIllegals:true}).value;cacheSet(hljsCache,hKey,highlighted,64);}catch{}
@@ -206,15 +281,41 @@
         const wrap=document.createElement('section');wrap.className='code-block';const bar=document.createElement('div');bar.className='code-bar';const label=document.createElement('span');label.textContent=language||'代码';bar.append(label,button('复制',raw));pre.replaceWith(wrap);wrap.append(bar,pre);
       }
       content.replaceChildren(fragment);
-      if (preview) {
+      if (!streaming && !preview) loadPictures(content);
+      if (preview && !fullscreen) {
         const tools=document.createElement('div');tools.className='message-copy';
-        tools.append(button('复制正文',()=>{root.CodexStream?.finish?.();return extractPlain(content);}),button('复制 Markdown',String(source)));
+        tools.append(button('复制正文',()=>{flushPendingRender();root.CodexStream?.finish?.();return extractPlain(content);}),button('复制 Markdown',String(source)));
         content.append(tools);
       }
       root.CodexStream?.update(content,String(source),!!streaming,notifyHeight);
     }catch {content.textContent=String(source);}
     notifyHeight();requestAnimationFrame(notifyHeight);document.fonts?.ready.then(notifyHeight);
   }
-  root.CodexRich={update,sanitize,safeUrl,extractPlain,copyBody};
+  function flushPendingRender() {
+    if(!pendingRender)return false;
+    if(renderTimer!==null)clearTimeout(renderTimer);
+    renderTimer=null;
+    const args=pendingRender;pendingRender=null;
+    if(args[4])lastStreamRenderAt=Date.now();
+    renderUpdate(...args);
+    return true;
+  }
+  function update(source,dark,revision,preview,streaming,fullscreen=false) {
+    const args=[source,dark,revision,preview,streaming,fullscreen];
+    if(!streaming) {
+      if(renderTimer!==null)clearTimeout(renderTimer);
+      renderTimer=null;pendingRender=null;
+      renderUpdate(...args);
+      return;
+    }
+    pendingRender=args;
+    const delay=STREAM_RENDER_INTERVAL_MS-(Date.now()-lastStreamRenderAt);
+    if(delay<=0) {
+      flushPendingRender();
+    } else if(renderTimer===null) {
+      renderTimer=setTimeout(flushPendingRender,delay);
+    }
+  }
+  root.CodexRich={showPicture,update,sanitize,safeUrl,extractPlain,copyBody};
   new ResizeObserver(notifyHeight).observe(document.body);
 })(globalThis);

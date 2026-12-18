@@ -40,6 +40,10 @@ $$\begin{bmatrix}1&2\\3&4\end{bmatrix}$$
   assert.equal(value.tokens.filter(token=>token.display).length,3);
   assert.match(value.tokens[2].latex,/bmatrix/);
 });
+test('unmatched emoticon backtick cannot hide math before a later inline path',()=>{
+  const result=scan('(つД`)ノ\n\n### 系数 $2$\n$$2\\sin x$$\n\n文件 `D:/notes.md`');
+  assert.deepEqual(Array.from(result.tokens,t=>t.latex),['2','2\\sin x']);
+});
 test('code, escaped money, and ordinary prices are not parsed as formulas',()=>{
   const text='`$x$` and ``\\(x\\)``\n\n```python\nprice = "$x$"\n```\n\nPrices: $5 and $10, or \\$25.';
   const value=scan(text);assert.equal(value.tokens.length,0);assert.equal(value.text,text);
@@ -69,7 +73,7 @@ test('bundled renderers actually parse math and highlight common languages offli
   assert.match(sandbox.hljs.highlight('def example(x): return x + 1',{language:'python'}).value,/hljs-keyword/);
   assert.match(sandbox.marked.parse('- one\n  - nested\n\n~~done~~'),/<del>done<\/del>/);
 });
-test('streaming updates reuse math/code caches, deduplicate height notifications, and compute plain text lazily on click',()=>{
+test('streaming rich rendering rate-limits full parses and flushes the latest text before copying',()=>{
   const makeNode=(type,tag='')=>{
     const attrs=new Map(),listeners=new Map(),style={};
     const node={
@@ -98,7 +102,7 @@ test('streaming updates reuse math/code caches, deduplicate height notifications
   };
   const makeText=v=>{const t=makeNode(3);t.nodeValue=String(v);return t;};
   const content=makeNode(1,'div');content.id='content';
-  const copied=[],heights=[];let katexCalls=0,hljsCalls=0,streamFinishCalls=0,cloneCalls=0;
+  const copied=[],heights=[],timers=new Map();let katexCalls=0,hljsCalls=0,streamFinishCalls=0,cloneCalls=0,markdownCalls=0,clock=0,timerId=0;
   content.cloneNode=()=>{cloneCalls++;return content;};
   const doc={
     documentElement:{dataset:{}},
@@ -123,14 +127,17 @@ test('streaming updates reuse math/code caches, deduplicate height notifications
     },
     getElementById:id=>id==='content'?content:null
   };
+  const runTimers=()=>{for(const [id,timer] of [...timers])if(timer.at<=clock){timers.delete(id);timer.callback();}};
   const sandbox=vm.createContext({
     document:doc,
     NodeFilter:{SHOW_TEXT:4},
     ResizeObserver:class{observe(){}},
     requestAnimationFrame:()=>{},
-    setTimeout:()=>{},
+    setTimeout:(callback,delay)=>{const id=++timerId;timers.set(id,{callback,at:clock+delay});return id;},
+    clearTimeout:id=>timers.delete(id),
+    Date:{now:()=>clock},
     URL,
-    marked:{use(){},parse:text=>'<p>'+text+'</p>'},
+    marked:{use(){},parse:text=>{markdownCalls++;return '<p>'+text+'</p>';}},
     katex:{renderToString(l){katexCalls++;return '<span>'+l+'</span>';},render(){}},
     hljs:{getLanguage:l=>l==='python',highlight(c){hljsCalls++;return {value:'<b>'+c+'</b>'};}},
     CodexStream:{update(){},finish(){streamFinishCalls++;}},
@@ -138,15 +145,104 @@ test('streaming updates reuse math/code caches, deduplicate height notifications
   });
   vm.runInContext(fs.readFileSync(new URL('../android/app/src/main/assets/renderer/rich-message.js',import.meta.url),'utf8'),sandbox);
   sandbox.CodexRich.update('Hello $x^2$',true,1,false,true);
+  clock=40;
   sandbox.CodexRich.update('Hello $x^2$ more',true,2,false,true);
-  sandbox.CodexRich.update('Hello $x^2$ more',true,2,false,true);
+  clock=80;
+  sandbox.CodexRich.update('Hello $x^2$ latest',true,3,false,true);
+  assert.equal(markdownCalls,1);
+  clock=120;
+  runTimers();
+  assert.equal(markdownCalls,2);
   assert.equal(cloneCalls,0);
   assert.equal(katexCalls,1);
   assert.equal(hljsCalls,1);
   assert.equal(heights.length,2);
   assert.ok(!content.childNodes.some(child=>child.className==='message-copy'));
+  clock=130;
+  sandbox.CodexRich.update('Hello $x^2$ copy latest',true,4,false,true);
   sandbox.CodexRich.copyBody();
+  assert.equal(markdownCalls,3);
   assert.equal(streamFinishCalls,1);
   assert.match(copied[0],/x\^2/);
+  assert.match(copied[0],/copy latest/);
   assert.doesNotMatch(copied[0],/复制正文|python/);
+});
+
+test('SVG picture preview uses a decodable data URL and signals the loaded image', () => {
+  const makeNode = tag => {
+    const node = {
+      tagName: tag.toUpperCase(),
+      childNodes: [],
+      className: '',
+      dataset: {},
+      classList: {
+        contains(name) { return node.className.split(/\s+/).includes(name); },
+        toggle(name, enabled) {
+          const classes = new Set(node.className.split(/\s+/).filter(Boolean));
+          if (enabled) classes.add(name); else classes.delete(name);
+          node.className = [...classes].join(' ');
+        },
+      },
+      append(...items) {
+        for (const item of items) {
+          item.parentNode = node;
+          node.childNodes.push(item);
+        }
+      },
+      prepend(...items) {
+        for (const item of items) item.parentNode = node;
+        node.childNodes.unshift(...items);
+      },
+      replaceChildren(...items) { node.childNodes = []; node.append(...items); },
+      replaceWith(item) {
+        const parent = node.parentNode;
+        parent.childNodes[parent.childNodes.indexOf(node)] = item;
+        item.parentNode = parent;
+        node.parentNode = null;
+      },
+      addEventListener() {},
+      setAttribute() {},
+    };
+    return node;
+  };
+  const path = 'C:/chat/图表.svg';
+  const link = makeNode('a');
+  link.dataset.picture = path;
+  link.textContent = '查看图片：图表.svg';
+  link.isConnected = true;
+  const parent = makeNode('div');
+  parent.append(link);
+  const ready = [];
+  const images = [];
+  const sandbox = vm.createContext({
+    document: {
+      body: {},
+      querySelectorAll: () => [link],
+      getElementById: () => ({ addEventListener() {}, getBoundingClientRect: () => ({ height: 80 }) }),
+      createElement: tag => {
+        const node = makeNode(tag);
+        if (tag === 'img') images.push(node);
+        return node;
+      },
+    },
+    ResizeObserver: class { observe() {} },
+    marked: { use() {} },
+    atob,
+    TextDecoder,
+    CodexVisual: { safeSvg: value => value },
+    CodexNative: { pictureReady: (...args) => ready.push(args), heightChanged() {} },
+  });
+  vm.runInContext(fs.readFileSync(new URL('../android/app/src/main/assets/renderer/rich-message.js', import.meta.url), 'utf8'), sandbox);
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><text>图表</text></svg>';
+  sandbox.CodexRich.showPicture(path, 0, 'image/svg+xml', Buffer.from(svg).toString('base64'));
+
+  const image = images[0];
+  assert.match(image.src, /^data:image\/svg\+xml;charset=utf-8,/);
+  assert.equal(decodeURIComponent(image.src.split(',').slice(1).join(',')), svg);
+  image.onload();
+  const frame = parent.childNodes[0];
+  assert.equal(frame.className, 'picture-frame');
+  assert.equal(frame.childNodes[1], link);
+  assert.equal(ready.length, 1);
+  assert.deepEqual(ready[0], [path, 0]);
 });

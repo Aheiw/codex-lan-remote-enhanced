@@ -14,13 +14,17 @@ public final class EasyTierProfile {
     }
     public final String name, secret, address, subnet, peers;
     public final int prefix;
-    public final boolean dhcp;
+    public final boolean dhcp, kcpProxy;
     public EasyTierProfile(String name, String secret, String cidr, String peers) throws Exception {
         this(name, secret, cidr, peers, false);
     }
     // In DHCP mode cidr describes the expected network, never a requested phone IP.
     public EasyTierProfile(String name, String secret, String cidr, String peers, boolean dhcp) throws Exception {
+        this(name, secret, cidr, peers, dhcp, true);
+    }
+    public EasyTierProfile(String name, String secret, String cidr, String peers, boolean dhcp, boolean kcpProxy) throws Exception {
         this.dhcp = dhcp;
+        this.kcpProxy = kcpProxy;
         this.name = name.trim(); this.secret = secret; this.peers = peers.trim();
         if (this.name.isEmpty() || this.name.length() > 128 || secret.length() > 512) throw new Exception("网络名称不能为空，且名称/密钥长度不能过长");
         String[] parts = cidr.trim().split("/", -1);
@@ -75,7 +79,8 @@ public final class EasyTierProfile {
         config.append("\nlisteners = []\nrpc_portal = \"127.0.0.1:0\"\n[network_identity]\nnetwork_name = ").append(quote(name))
             .append("\nnetwork_secret = ").append(quote(secret)).append('\n');
         for (String peer : peers.split("\\r?\\n")) if (!peer.trim().isEmpty()) config.append("\n[[peer]]\nuri = ").append(quote(peer.trim())).append('\n');
-        return config.append("\n[flags]\nenable_encryption = true\nenable_ipv6 = false\n").toString();
+        return config.append("\n[flags]\nenable_encryption = true\nenable_ipv6 = false\nenable_kcp_proxy = ")
+            .append(kcpProxy).append('\n').toString();
     }
     public EasyTierProfile assigned(org.json.JSONObject value) throws Exception {
         org.json.JSONObject raw = value.getJSONObject("address");
@@ -84,7 +89,7 @@ public final class EasyTierProfile {
         long ip = ((Number)number).longValue(); int bits = ((Number)length).intValue();
         if (ip < 0 || ip > 0xffffffffL || ((Number)number).doubleValue() != ip || ((Number)length).doubleValue() != bits) throw new Exception("虚拟地址格式无效");
         String host = ((ip >>> 24)&255)+"."+((ip >>> 16)&255)+"."+((ip >>> 8)&255)+"."+(ip&255);
-        EasyTierProfile assigned = new EasyTierProfile(name,secret,host+"/"+bits,peers);
+        EasyTierProfile assigned = new EasyTierProfile(name,secret,host+"/"+bits,peers,false,kcpProxy);
         if (assigned.prefix != prefix || !assigned.subnet.equals(subnet)) throw new Exception("分配地址不在电脑虚拟子网中");
         return assigned;
     }
