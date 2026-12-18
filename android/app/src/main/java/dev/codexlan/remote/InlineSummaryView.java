@@ -27,7 +27,6 @@ final class InlineSummaryView extends LinearLayout {
     private float reveal;
     private ValueAnimator animation;
     private String identity = "";
-    private String rawText = "";
     private CharSequence renderedText = "";
     private int visibleChars;
     private int charactersPerSecond = 60;
@@ -77,26 +76,25 @@ final class InlineSummaryView extends LinearLayout {
         String nextRaw = raw.toString();
         String nextIdentity = key == null ? "" : key;
         boolean sameIdentity = nextIdentity.equals(identity);
-        boolean appended = sameIdentity && nextRaw.startsWith(rawText);
-        boolean progressive = nextLive && (!sameIdentity || appended);
+        CharSequence nextRenderedText = DocumentStyle.render(nextRaw, ui.accent, ui.muted);
+        int nextVisibleChars = sameIdentity
+            ? SummaryReveal.retainVisible(renderedText, nextRenderedText, visibleChars)
+            : 0;
         identity = nextIdentity;
-        rawText = nextRaw;
         live = nextLive;
-        renderedText = DocumentStyle.render(nextRaw, ui.accent, ui.muted);
+        renderedText = nextRenderedText;
         charactersPerSecond = Math.max(60, Math.min(600, renderedText.length() * 1000 / 1600));
         if (live) title.showActivity(data.optString("label", "正在思考…"));
         else title.setStatusText("思考摘要");
         boolean open = choice != null ? choice : live;
         if (expanded != open) setExpanded(open, false);
+        visibleChars = live ? nextVisibleChars : renderedText.length();
+        if (!live) revealHandler.removeCallbacks(revealTicker);
         if (!open) return;
-        if (progressive) {
-            if (!sameIdentity) visibleChars = 0;
-            visibleChars = Math.min(visibleChars, renderedText.length());
+        if (live) {
             showPrefix();
             scheduleReveal();
         } else {
-            revealHandler.removeCallbacks(revealTicker);
-            visibleChars = renderedText.length();
             body.setText(renderedText);
         }
     }

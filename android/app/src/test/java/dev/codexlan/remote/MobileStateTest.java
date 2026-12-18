@@ -961,6 +961,19 @@ public class MobileStateTest {
         assertEquals(3, SummaryReveal.advance(text, 1, 48, 20));
         assertEquals(text.length(), SummaryReveal.advance(text, 3, 48, 600));
     }
+    @Test public void summaryRevisionRetainsOnlyTheVisibleCommonCodePointPrefix() {
+        String previous = "你好🌙旧内容";
+        String revised = "你好🌙新内容";
+        int visible = "你好🌙旧".length();
+        int retained = SummaryReveal.retainVisible(previous, revised, visible);
+        assertEquals("你好🌙".length(), retained);
+        assertEquals("你好🌙", revised.substring(0, retained));
+
+        assertEquals(2, SummaryReveal.retainVisible("你好😀旧", "你好😃新", 5));
+        assertEquals(3, SummaryReveal.retainVisible("abcdef", "abc", 6));
+        assertEquals(3, SummaryReveal.retainVisible("abc", "abcdef", 3));
+        assertEquals(0, SummaryReveal.retainVisible("old summary", "new summary", 7));
+    }
     @Test public void createdThreadRetainsGroupAndQueuedRowsExposeQueueIdentity() throws Exception {
         JSONObject state = new JSONObject()
             .put("catalog", new JSONArray().put(new JSONObject().put("id", "base").put("groupId", "project:p").put("groupName", "Codex").put("groupOrder", 0)))

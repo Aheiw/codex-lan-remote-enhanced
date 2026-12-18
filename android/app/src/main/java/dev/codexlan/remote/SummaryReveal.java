@@ -3,6 +3,21 @@ package dev.codexlan.remote;
 final class SummaryReveal {
     private SummaryReveal() {}
 
+    static int retainVisible(CharSequence previous, CharSequence next, int visible) {
+        if (next == null) return 0;
+        int oldLength = previous == null ? 0 : previous.length();
+        int nextLength = next.length();
+        int common = 0;
+        while (common < oldLength && common < nextLength) {
+            int oldCodePoint = Character.codePointAt(previous, common);
+            int nextCodePoint = Character.codePointAt(next, common);
+            if (oldCodePoint != nextCodePoint) break;
+            int width = Character.charCount(oldCodePoint);
+            common += width;
+        }
+        return Math.min(Math.max(0, visible), common);
+    }
+
     static int advance(CharSequence text, int visible, long elapsedMillis, int charactersPerSecond) {
         int total = text == null ? 0 : text.length();
         if (visible >= total) return total;
