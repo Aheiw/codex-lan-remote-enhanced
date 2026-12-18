@@ -2718,8 +2718,8 @@ public final class MainActivity extends Activity {
                                 .putExtra("name", response.optString("name", "新聊天"))
                                 .putExtra("baseThreadId", base)
                         );
+                        render(currentState);
                     } catch (Exception ignored) {}
-                    beginPolling(false);
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {

@@ -49,8 +49,7 @@ public final class SessionService extends Service {
     private LiveSyncBridge liveSync;
     private HistoryCache cache;
     private final ExecutorService cacheWorker=Executors.newSingleThreadExecutor();
-    private final java.util.concurrent.atomic.AtomicBoolean cacheWriting=new java.util.concurrent.atomic.AtomicBoolean();
-    private final java.util.concurrent.atomic.AtomicReference<String> pendingCache=new java.util.concurrent.atomic.AtomicReference<>();
+    private AsyncHistorySnapshotWriter historyWriter;
     static volatile String cacheFailure="";
     private void syncConnectedMessage() {
         if (phase != ConnectionPhase.CONNECTED) return;
@@ -114,17 +113,28 @@ public final class SessionService extends Service {
         }
     }
     private void saveHistory(){
-        JSONObject current;
-        synchronized(stateLock){current=latest;}
-        if(current==null)return;
-        try{String snapshot=current.toString();if(snapshot==null)throw new Exception("历史快照正在变化");pendingCache.set(snapshot);}
-        catch(Exception error){cacheFailure=error.getClass().getSimpleName();return;}
-        flushHistory();
+        AsyncHistorySnapshotWriter writer=historyWriter;
+        if(writer!=null)writer.request();
     }
-    private void flushHistory(){
-        if(cacheWorker.isShutdown()||!cacheWriting.compareAndSet(false,true))return;
-        cacheWorker.execute(()->{try{String snapshot;while((snapshot=pendingCache.getAndSet(null))!=null){try{cache.save(snapshot);cacheFailure="";syncConnectedMessage();}catch(Exception error){cacheFailure=error.getClass().getSimpleName();syncConnectedMessage();}if(!stopped)broadcast();}}
-            finally{cacheWriting.set(false);if(pendingCache.get()!=null&&!cacheWorker.isShutdown())flushHistory();}});
+    private String historySnapshot() throws Exception {
+        synchronized(stateLock){
+            if(latest==null)return null;
+            String snapshot=latest.toString();
+            if(snapshot==null)throw new Exception("历史快照正在变化");
+            return snapshot;
+        }
+    }
+    private void createHistoryWriter(){
+        historyWriter=new AsyncHistorySnapshotWriter(cacheWorker,this::historySnapshot,snapshot->cache.save(snapshot),error->{
+            cacheFailure=error==null?"":error.getClass().getSimpleName();
+            syncConnectedMessage();
+            if(!stopped)broadcast();
+        });
+    }
+    static boolean reloadSavedConnectionForAction(String action) {
+        return "refresh".equals(action)
+            || "switch-address".equals(action)
+            || ACTION_RESUME_NETWORK.equals(action);
     }
     private final ExecutorService catalogWorker=Executors.newSingleThreadExecutor();
     private final java.util.concurrent.atomic.AtomicBoolean catalogLoading=new java.util.concurrent.atomic.AtomicBoolean();
@@ -175,7 +185,7 @@ public final class SessionService extends Service {
             boolean manualSwitch = "switch-address".equals(intent.getAction());
             boolean refresh = "refresh".equals(intent.getAction());
             boolean resumeNetwork = ACTION_RESUME_NETWORK.equals(intent.getAction());
-            if(started) {
+            if(started && reloadSavedConnectionForAction(intent.getAction())) {
                 JSONObject saved=new SecureSession(this).load();
                 if(saved==null || !api.fingerprint.equals(saved.optString("fingerprint")))throw new Exception("切换地址需要相同电脑身份");
                 if(refresh || manualSwitch || resumeNetwork || !ConnectionProfile.matches(saved,api.address,api.fingerprint,api.token)){
@@ -199,6 +209,7 @@ public final class SessionService extends Service {
                 cache = new HistoryCache(this, api.fingerprint);
                 try { latest = MobileState.offline(cache.load()); } catch (Exception damaged) { latest = new JSONObject(); }
                 latest.put("computer", api.fingerprint); selection = latest.optString("selectedThreadId");
+                createHistoryWriter();
                 notifications = new ChatNotifications(this, api.fingerprint);
                 if (Build.VERSION.SDK_INT >= 34) startForeground(8, notifications.background(), ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
                 else startForeground(8, notifications.background());
@@ -213,6 +224,37 @@ public final class SessionService extends Service {
                 connectionAnnounced = false;
                 broadcast();
                 if (latest.optJSONArray("threads") != null) broadcast();
+            }
+            if (ACTION_THREAD_CREATED.equals(intent.getAction())) {
+                String createdId = intent.getStringExtra("createdThreadId");
+                String createdName = intent.getStringExtra("name");
+                String baseId = intent.getStringExtra("baseThreadId");
+                if (!initialStart) {
+                    refreshVersion++;
+                    cancelReads();
+                }
+                cacheWorker.execute(() -> {
+                    try {
+                        synchronized (stateLock) {
+                            if (latest != null && createdId != null && !createdId.isEmpty()) {
+                                latest = MobileState.addCreatedThread(latest, createdId, createdName, baseId);
+                                JSONArray updatedCatalog = latest.optJSONArray("catalog");
+                                if (updatedCatalog != null) catalogRows = updatedCatalog;
+                                selection = createdId;
+                                recoveredSelectionFrom = "";
+                            }
+                        }
+                    } catch (Exception error) {
+                        cacheFailure=error.getClass().getSimpleName();
+                        syncConnectedMessage();
+                        broadcast();
+                        return;
+                    }
+                    saveHistory();
+                    broadcast();
+                    if (initialStart) worker.execute(this::poll);
+                });
+                return START_NOT_STICKY;
             }
             if (intent.hasExtra("threadId") && !intent.getStringExtra("threadId").equals(selection)) {
                 selection = intent.getStringExtra("threadId");recoveredSelectionFrom=""; refreshVersion++; usageFetchedAt = 0;
@@ -251,38 +293,6 @@ public final class SessionService extends Service {
                 saveHistory();
                 broadcast();
                 if (api != null && !stopped) refreshCatalog(api, refreshVersion);
-            } else if (ACTION_THREAD_CREATED.equals(intent.getAction())) {
-                String createdId = intent.getStringExtra("createdThreadId");
-                String createdName = intent.getStringExtra("name");
-                String baseId = intent.getStringExtra("baseThreadId");
-                synchronized (stateLock) {
-                    if (latest != null && createdId != null && !createdId.isEmpty()) {
-                        latest = MobileState.addCreatedThread(latest, createdId, createdName, baseId);
-                        JSONArray updatedCatalog = latest.optJSONArray("catalog");
-                        if (updatedCatalog != null) catalogRows = updatedCatalog;
-                        selection = createdId;
-                        recoveredSelectionFrom = "";
-                        refreshVersion++;
-                    }
-                }
-                saveHistory();
-                broadcast();
-            } else if (ACTION_THREAD_CREATED.equals(intent.getAction())) {
-                String createdId = intent.getStringExtra("createdThreadId");
-                String createdName = intent.getStringExtra("name");
-                String baseId = intent.getStringExtra("baseThreadId");
-                synchronized (stateLock) {
-                    if (latest != null && createdId != null && !createdId.isEmpty()) {
-                        latest = MobileState.addCreatedThread(latest, createdId, createdName, baseId);
-                        JSONArray updatedCatalog = latest.optJSONArray("catalog");
-                        if (updatedCatalog != null) catalogRows = updatedCatalog;
-                        selection = createdId;
-                        recoveredSelectionFrom = "";
-                        refreshVersion++;
-                    }
-                }
-                saveHistory();
-                broadcast();
             } else if (ACTION_REFRESH_CATALOG.equals(intent.getAction())) {
                 catalogFetchedAt = 0;
                 if (api != null && !stopped) refreshCatalog(api, refreshVersion);
