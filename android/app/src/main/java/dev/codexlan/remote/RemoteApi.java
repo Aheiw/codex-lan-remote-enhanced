@@ -383,6 +383,10 @@ final class RemoteApi {
     private JSONObject call(String method, String path, JSONObject body, String operationId, int connectTimeout,
                             int readTimeout, int totalTimeout) throws Exception {
         HttpsURLConnection connection = (HttpsURLConnection) new URL(address + path).openConnection();
+        long requestStarted = System.nanoTime();
+        int status = -1;
+        Exception requestFailure = null;
+        String requestStage = "connect";
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(totalTimeout);
         // A read timeout alone is reset by every chunk of a slow response.
         ScheduledFuture<?> timeout = totalTimeout > 0
@@ -398,13 +402,16 @@ final class RemoteApi {
             if (token != null && !token.isEmpty()) connection.setRequestProperty("Authorization", "Bearer " + token);
             if (operationId != null) connection.setRequestProperty("Idempotency-Key", operationId);
             if (body != null) {
+                requestStage = "write";
                 byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
                 connection.setDoOutput(true); connection.setRequestProperty("Content-Type", "application/json"); connection.setFixedLengthStreamingMode(bytes.length);
                 try (java.io.OutputStream out = connection.getOutputStream()) { out.write(bytes); }
             }
-            int status = connection.getResponseCode();
+            requestStage = "response";
+            status = connection.getResponseCode();
             InputStream input = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
             if (input == null) throw new Exception("电脑未返回数据（" + status + "）");
+            requestStage = "read";
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             try (input) {
                 byte[] buffer = new byte[8192]; int read;
@@ -415,19 +422,48 @@ final class RemoteApi {
                 }
             }
             if (timeout != null && System.nanoTime() >= deadline) throw new java.net.SocketTimeoutException();
+            requestStage = "parse";
             JSONObject result = new JSONObject(bytes.toString("UTF-8"));
             if (status != 200) throw new ApiException(status,result.optString("error", "请求失败（" + status + "）"));
+            requestStage = "complete";
             return result;
         } catch (java.io.IOException failure) {
             if (timeout != null && System.nanoTime() >= deadline && !(failure instanceof javax.net.ssl.SSLException)) {
-                throw new java.net.SocketTimeoutException();
+                requestFailure = new java.net.SocketTimeoutException();
+                throw requestFailure;
             }
+            requestFailure = failure;
+            throw failure;
+        } catch (Exception failure) {
+            requestFailure = failure;
             throw failure;
         } finally {
+            Diagnostics.recordRequest(
+                method,
+                path,
+                requestStage,
+                status,
+                requestOutcome(status, requestFailure),
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - requestStarted)
+            );
             if (timeout != null) timeout.cancel(false);
             connections.remove(connection);
             connection.disconnect();
         }
+    }
+
+    private static String requestOutcome(int status, Exception failure) {
+        if (status >= 400) return "http_" + status;
+        if (failure == null) return "ok";
+        if (failure instanceof java.net.SocketTimeoutException) return "socket_timeout";
+        if (failure instanceof java.net.ConnectException) return "connect_failed";
+        if (failure instanceof java.net.UnknownHostException) return "dns_failed";
+        if (failure instanceof javax.net.ssl.SSLException
+            || failure instanceof java.security.cert.CertificateException) return "tls_failed";
+        if (failure instanceof org.json.JSONException) return "invalid_json";
+        if (failure instanceof java.io.InterruptedIOException) return "io_interrupted";
+        if (failure instanceof java.io.IOException) return "io_failed";
+        return "request_failed";
     }
     void downloadTo(java.io.File target,String threadId,String id) throws Exception {
         downloadTo(target, threadId, id, false);

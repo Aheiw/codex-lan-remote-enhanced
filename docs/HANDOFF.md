@@ -62,3 +62,9 @@
 - **远端基线：**`fix/anr-main-thread` 为 `20f0deb0fc85a055de4f32b21a6e137cc41ddde8`；同 SHA Actions `50378175083` 的 Node/Android jobs 成功，artifact `17262607723`（16,809,345 bytes）。这些是构建证据，不是 ANR 修复证据。
 
 本轮未改产品代码，未运行源码单测或重建 APK；ANR 根因仍未证实。下一步先恢复 `online=true` 的测试前提，再回归新建聊天/自动选中和正文、思考流式；若出现无响应，立即保存诊断导出与系统 ANR trace。
+
+## 诊断/API 批次（本地已验证，待云端）
+
+本批提交 `7f259334` 已将 Android `DiagnosticLogStore`、`Diagnostics`、`RemoteApi` 接入白名单路由、请求阶段、HTTP 状态、结果类别和耗时记录；成功快速轮询不写入，失败或慢请求保留；查询参数、token、正文和响应体不写入。桌面桥对非 2xx、连接失败和无效 JSON 保留安全的 `status`、pathname 路由和阶段，异常消息不转发服务端响应文本。覆盖的 Android 请求路由包含线程、历史、状态、配对、上传/文件、提示词、模型和工具详情等白名单。
+
+本地定向验证（未构建 APK）：`scripts/build-android.ps1 -TestOnly` 的 Android `testDebugUnitTest` **200/200** 通过；`CODEX_LAN_TEST_KEYTOOL=.../keytool.exe node --test tests/live-recovery.test.mjs tests/gateway.test.mjs` **49/49** 通过。首次未设置该既有测试工具路径的执行失败为环境前提错误，重跑已通过。该批次只证明日志/API回归，不证明系统 ANR 已修复；仍需云端同 SHA 验证和 `emulator-5554` 在线连接后的实际回归。

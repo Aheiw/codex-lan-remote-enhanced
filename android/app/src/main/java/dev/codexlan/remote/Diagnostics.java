@@ -111,6 +111,15 @@ final class Diagnostics {
         }
     }
 
+    static void recordRequest(String method, String path, String stage, int status, String outcome, long durationMillis) {
+        DiagnosticLogStore current = store;
+        if (current == null) return;
+        // Fast successful polls are intentionally omitted; failures and slow responses
+        // retain the route/stage evidence needed to diagnose an intermittent bridge.
+        if (status >= 200 && status < 300 && durationMillis < 1000) return;
+        enqueueRecord(current.noteRequest(method, path, stage, status, outcome, durationMillis));
+    }
+
     static void export(Context context, Uri destination, ExportCallback callback) {
         Context appContext = context.getApplicationContext();
         DiagnosticLogStore current = store;

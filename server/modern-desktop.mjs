@@ -14,6 +14,11 @@ export function createDesktopClient(options) {
 export function normalizeTurn(turn) {
   return {...turn,turnId:turn.turnId||turn.id,turnStartedAtMs:turn.turnStartedAtMs??(turn.startedAt?turn.startedAt*1000:undefined),status:turn.status?.type||turn.status,items:turn.items||[]};
 }
+function requestRoute(route) {
+  const value = String(route || '');
+  const path = value.split(/[?#]/, 1)[0];
+  return (path.startsWith('/') ? path : '/').slice(0, 160);
+}
 function preserveSummary(previous, item) {
   if (previous?.type === item.type && item.type === 'commandExecution' && previous.command && !item.command) {
     item = {...item, command:previous.command};
@@ -167,8 +172,34 @@ export class ModernDesktopClient extends EventEmitter {
     }
   }
   async http(route,body,{timeoutMs=this.timeoutMs,extraTimeoutMs=2000}={}) {
-    const response=await fetch(this.endpoint.origin+route,{method:body===undefined?'GET':'POST',headers:{authorization:'Bearer '+this.endpoint.token,...body===undefined?{}:{'content-type':'application/json'}},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(timeoutMs+extraTimeoutMs),redirect:'error'});
-    const result=await response.json();if(!response.ok)throw Error(result.error||'实时桥请求失败');return result;
+    const safeRoute=requestRoute(route);
+    let response;
+    try {
+      response=await fetch(this.endpoint.origin+route,{method:body===undefined?'GET':'POST',headers:{authorization:'Bearer '+this.endpoint.token,...body===undefined?{}:{'content-type':'application/json'}},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(timeoutMs+extraTimeoutMs),redirect:'error'});
+    } catch (error) {
+      error.route=safeRoute;
+      error.stage='bridge-connect';
+      throw error;
+    }
+    let result;
+    try {
+      result=await response.json();
+    } catch (cause) {
+      const error=Error('实时桥返回无效响应');
+      error.status=response.status;
+      error.route=safeRoute;
+      error.stage='bridge-response';
+      error.cause=cause;
+      throw error;
+    }
+    if(!response.ok) {
+      const error=Error(`实时桥请求失败（HTTP ${response.status}）`);
+      error.status=response.status;
+      error.route=safeRoute;
+      error.stage='bridge-http';
+      throw error;
+    }
+    return result;
   }
   async rpc(method,params,timeout={}){if(this.closed||!this.initialized)throw Error('桌面实时接口已断开');return(await this.http('/rpc',{method,params},timeout)).result;}
   async discoverOwner(id){if(!this.initialized)throw Error('桌面实时接口未初始化');return 'codexpp-native-local';}

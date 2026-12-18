@@ -5,6 +5,31 @@ import {DesktopBridge} from '../server/desktop-bridge.mjs';
 import { turnTimeline } from '../server/turn-timeline.mjs';
 import { summarizeThread } from '../server/thread-state.mjs';
 import { findChatFile } from '../server/chat-files.mjs';
+import http from 'node:http';
+
+test('modern desktop preserves a safe status and route for bridge HTTP failures', async t => {
+  const server=http.createServer((request,response)=>{
+    response.writeHead(502,{'content-type':'application/json'});
+    response.end(JSON.stringify({error:'upstream unavailable',token:'should-not-leak'}));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const client=new ModernDesktopClient();
+  client.endpoint={origin:`http://127.0.0.1:${server.address().port}`,token:'fixture-token'};
+  await assert.rejects(
+    client.http('/events?after=secret-thread'),
+    error => {
+      assert.equal(error.status,502);
+      assert.equal(error.route,'/events');
+      assert.equal(error.stage,'bridge-http');
+      assert.equal(error.message,'实时桥请求失败（HTTP 502）');
+      assert.equal(error.token,undefined);
+      assert.doesNotMatch(JSON.stringify(error),/upstream unavailable|should-not-leak|secret-thread|fixture-token/);
+      return true;
+    },
+  );
+  client.close();
+});
 
 test('modern desktop publishes live readiness before slow canonical history loads', async t => {
   const client=new ModernDesktopClient({timeoutMs:1000,readinessTimeoutMs:150});

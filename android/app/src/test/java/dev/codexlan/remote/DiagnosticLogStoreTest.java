@@ -89,6 +89,38 @@ public class DiagnosticLogStoreTest {
         new File(log.getPath() + ".previous").delete();
     }
 
+    @Test public void requestDiagnosticsKeepOnlySafeRouteAndStatus() throws Exception {
+        File log = File.createTempFile("codex-diagnostics", ".log");
+        log.delete();
+        DiagnosticLogStore store = new DiagnosticLogStore(log);
+
+        String request = store.noteRequest(
+            "GET",
+            "/v1/state?delta=1&after=private-thread-token",
+            "parse",
+            502,
+            "http_502",
+            137
+        );
+        assertNotNull(request);
+        store.appendRecord(request);
+        assertNull(store.noteRequest("GET", "/gw/codex/v1/responses?token=private", "response", 502, "http_502", 1));
+        assertNull(store.noteRequest("PATCH", "/v1/state", "response", 502, "http_502", 1));
+
+        String contents = new String(store.readAll(), StandardCharsets.UTF_8);
+        assertTrue(contents.contains("REQUEST method=GET path=/v1/state stage=parse status=502 outcome=http_502 duration_ms=137"));
+        assertFalse(contents.contains("private-thread-token"));
+        assertFalse(contents.contains("private"));
+
+        DiagnosticLogStore restarted = new DiagnosticLogStore(log);
+        restarted.restoreRecentEvents();
+        assertTrue(restarted.recentEvents().stream().anyMatch(
+            line -> line.contains("REQUEST method=GET path=/v1/state stage=parse status=502 outcome=http_502")
+        ));
+        log.delete();
+        new File(log.getPath() + ".previous").delete();
+    }
+
     @Test public void recentEventRingIsBoundedAndRejectsUnrecognizedStateOrPhase() throws Exception {
         File log = File.createTempFile("codex-diagnostics", ".log");
         log.delete();

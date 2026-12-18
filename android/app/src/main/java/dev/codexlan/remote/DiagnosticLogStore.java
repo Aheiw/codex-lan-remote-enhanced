@@ -44,6 +44,42 @@ final class DiagnosticLogStore {
         "render.build_rows",
         "render.apply_rows"
     ));
+    private static final Set<String> REQUEST_METHODS = new HashSet<>(Arrays.asList(
+        "GET", "POST", "PUT", "DELETE"
+    ));
+    private static final Set<String> REQUEST_STAGES = new HashSet<>(Arrays.asList(
+        "connect", "write", "response", "read", "parse", "complete"
+    ));
+    private static final Set<String> REQUEST_PATHS = new HashSet<>(Arrays.asList(
+        "/v1/threads",
+        "/v1/history",
+        "/v1/state",
+        "/v1/select",
+        "/v1/info",
+        "/v1/pair",
+        "/v1/lan-connect",
+        "/v1/session",
+        "/v1/threads/new",
+        "/v1/threads/rename",
+        "/v1/threads/pin",
+        "/v1/threads/archive",
+        "/v1/threads/delete",
+        "/v1/command",
+        "/v1/usage",
+        "/v1/file",
+        "/v1/upload",
+        "/v1/computer-files/list",
+        "/v1/computer-files/attach",
+        "/v1/prompts",
+        "/v1/prompts/activate",
+        "/v1/prompts/disable",
+        "/v1/prompts/delete",
+        "/v1/prompts/save",
+        "/v1/prompts/builtin-reset",
+        "/v1/prompts/builtin-override",
+        "/v1/models",
+        "/v1/tool-detail"
+    ));
     private static final Set<String> ACTIVITIES = new HashSet<>(Arrays.asList(
         "MainActivity",
         "NatPierceActivity",
@@ -97,6 +133,30 @@ final class DiagnosticLogStore {
     String notePhase(String phase, long durationMillis) {
         if (!PHASES.contains(phase)) return null;
         return remember("PHASE " + phase + " duration_ms=" + Math.max(0, durationMillis), !phase.startsWith("render."));
+    }
+
+    String noteRequest(String method, String path, String stage, int status, String outcome, long durationMillis) {
+        if (!REQUEST_METHODS.contains(method)) return null;
+        String safePath = safeRequestPath(path);
+        if (safePath == null || !REQUEST_STAGES.contains(stage)
+            || outcome == null || !outcome.matches("[a-z][a-z0-9_]{0,31}")) return null;
+        if (status < -1 || status > 999) return null;
+        return remember(
+            "REQUEST method=" + method
+                + " path=" + safePath
+                + " stage=" + stage
+                + " status=" + status
+                + " outcome=" + outcome
+                + " duration_ms=" + Math.max(0, durationMillis),
+            true
+        );
+    }
+
+    static String safeRequestPath(String path) {
+        if (path == null) return null;
+        int query = path.indexOf('?');
+        String route = query < 0 ? path : path.substring(0, query);
+        return REQUEST_PATHS.contains(route) ? route : null;
     }
 
     List<String> recentEvents() {
@@ -301,16 +361,53 @@ final class DiagnosticLogStore {
             return separator > 0 && state.indexOf('=', separator + 1) < 0
                 && validState(state.substring(0, separator), state.substring(separator + 1));
         }
+        if (body.startsWith("REQUEST ")) return isSafeRequestRecord(body);
         if (!body.startsWith("PHASE ")) return false;
         String phaseAndDuration = body.substring("PHASE ".length());
         int separator = phaseAndDuration.indexOf(" duration_ms=");
         if (separator <= 0) return false;
         String phase = phaseAndDuration.substring(0, separator);
         if (!PHASES.contains(phase) || phase.startsWith("render.")) return false;
-        String duration = phaseAndDuration.substring(separator + " duration_ms=".length());
-        if (duration.isEmpty()) return false;
-        for (int i = 0; i < duration.length(); i++) {
-            if (!Character.isDigit(duration.charAt(i))) return false;
+        return isDigits(phaseAndDuration.substring(separator + " duration_ms=".length()));
+    }
+
+    private static boolean isSafeRequestRecord(String body) {
+        if (!body.startsWith("REQUEST ")) return false;
+        String[] fields = body.substring("REQUEST ".length()).split(" ");
+        if (fields.length != 6) return false;
+        String method = null, path = null, stage = null, outcome = null;
+        int status = Integer.MIN_VALUE;
+        String duration = null;
+        for (String field : fields) {
+            int separator = field.indexOf('=');
+            if (separator <= 0 || separator == field.length() - 1) return false;
+            String key = field.substring(0, separator);
+            String value = field.substring(separator + 1);
+            switch (key) {
+                case "method": method = value; break;
+                case "path": path = value; break;
+                case "stage": stage = value; break;
+                case "status":
+                    try { status = Integer.parseInt(value); }
+                    catch (NumberFormatException invalidStatus) { return false; }
+                    break;
+                case "outcome": outcome = value; break;
+                case "duration_ms": duration = value; break;
+                default: return false;
+            }
+        }
+        return REQUEST_METHODS.contains(method)
+            && REQUEST_PATHS.contains(path)
+            && REQUEST_STAGES.contains(stage)
+            && status >= -1 && status <= 999
+            && outcome != null && outcome.matches("[a-z][a-z0-9_]{0,31}")
+            && isDigits(duration);
+    }
+
+    private static boolean isDigits(String value) {
+        if (value == null || value.isEmpty()) return false;
+        for (int i = 0; i < value.length(); i++) {
+            if (!Character.isDigit(value.charAt(i))) return false;
         }
         return true;
     }
