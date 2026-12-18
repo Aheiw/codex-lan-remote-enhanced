@@ -1,6 +1,6 @@
 # 版本与接手说明
 
-权威公开仓库：[Aheiw/codex-lan-remote-enhanced](https://github.com/Aheiw/codex-lan-remote-enhanced)。记录时 `main` 为 `f4c3b40568021cda63b8990d955aa05e266929f1`；`fix/anr-main-thread` 当前推进到 `90f6093`，其 Android APK 仍是功能分支测试包，不是主线发布版；分支最新 SHA 和 CI 状态以 GitHub 为准。
+权威公开仓库：[Aheiw/codex-lan-remote-enhanced](https://github.com/Aheiw/codex-lan-remote-enhanced)。记录时 `main` 为 `f4c3b40568021cda63b8990d955aa05e266929f1`；`fix/anr-main-thread` 已包含侧栏遮罩与通知设置批次，其 Android APK 仍是功能分支测试包，不是主线发布版；分支最新 SHA 和 CI 状态以 GitHub 为准。
 
 ## 版本对账
 
@@ -21,7 +21,9 @@
 - `bfdd86b` 在创建 API 成功回调后用新会话占位状态立即刷新界面，避免旧快照暂时覆盖新聊天。
 - `f7d1d01` 持久恢复脱敏的最近事件和 ANR 上下文；按系统退出时间过滤事件；限制渲染阶段采样，避免日志导出 I/O 阻塞事件记录；同步等待计时按聊天和刷新周期隔离，并在切换/断线后重置。
 - `ffb5eb6` 只对会话抽屉清除透明全屏 Dialog 的默认 dim，保留应用自己的右侧 scrim，避免两层遮罩叠加成纯黑；尚无设备视觉回归。
-- `90f6093` 将通知设置改为显示应用权限、已创建类别及其“提醒/静默/关闭/尚未创建”状态，并为后台同步、连接成功、审批、任务结果、EasyTier、皎月连提供直达系统类别设置；本地定向测试通过，设备设置页尚未验收。
+- `d782002` 将通知设置改为显示应用权限、已创建类别及其“提醒/静默/关闭/尚未创建”状态，并为后台同步、连接成功、审批、任务结果、EasyTier、皎月连提供直达系统类别设置；本地定向测试通过，设备设置页尚未验收。
+
+`d78200241c1af027ae061575636a37c8ad82b8ae` 的云端 Actions [50372355540](https://github.com/Aheiw/codex-lan-remote-enhanced/actions/runs/50372355540) 已成功：Node 与 Android/APK 校验均通过，artifact `17260047810`（16,808,635 bytes）对应包名 `dev.codexlan.remote.render`、版本 `0.5.0-render.38` / versionCode `70`。该包已安装到专用 `emulator-5554` 并启动成功；通知设置页的设备专项回归仍在进行，`emulator-5556` 未操作。
 
 `f7d1d016a13e9ae4f8c0496be0989b921ce59dc2` 的 GitHub Actions [50338216726](https://github.com/Aheiw/codex-lan-remote-enhanced/actions/runs/50338216726) 已成功：Node **201/201**；Android `testDebugUnitTest`、`assembleDebug`、APK 身份检查与上传均成功。Artifact `codex-lan-remote-enhanced-android-f7d1d016a13e9ae4f8c0496be0989b921ce59dc2`（16,806,611 bytes，artifact ID `17244644753`，截至 `2026-12-19T16:28:51Z` 可下载）。包名 `dev.codexlan.remote.render`，versionCode `70`，versionName `0.5.0-render.38`，APK SHA-256 `1baa17e6af60984a4ae6a7b90c84c3a7736f1d4ed6c6edce8d948f5f76e817df`。这是 CI debug 测试包，不是发行签名。
 

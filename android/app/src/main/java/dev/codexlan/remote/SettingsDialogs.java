@@ -333,7 +333,6 @@ final class SettingsDialogs {
         int created = 0;
         int visible = 0;
         String[] items = new String[channels.length + 2];
-        items[0] = "应用通知权限 · " + NotificationPresentation.appStatus(appEnabled);
         for (int i = 0; i < channels.length; i++) {
             NotificationChannel channel = manager == null ? null : manager.getNotificationChannel(channels[i].id);
             if (channel != null) {
@@ -343,10 +342,11 @@ final class SettingsDialogs {
             items[i + 1] = channels[i].title + " · "
                 + NotificationPresentation.channelStatus(appEnabled, channel);
         }
+        items[0] = "应用通知权限 · " + NotificationPresentation.appStatus(appEnabled)
+            + "\n" + NotificationPresentation.summary(appEnabled, created, visible, channels.length);
         items[items.length - 1] = "后台运行与省电 · 打开系统设置";
         new AlertDialog.Builder(activity)
             .setTitle("通知与后台同步")
-            .setMessage(NotificationPresentation.summary(appEnabled, created, visible, channels.length))
             .setItems(items, (dialog, which) -> {
                 if (which == 0) {
                     openAppNotificationSettings();
