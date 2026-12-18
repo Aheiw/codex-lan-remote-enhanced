@@ -400,7 +400,19 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         return;
       }
       throw fail(404, '接口不存在');
-    } catch (error) { if(response.headersSent){response.destroy(error);return;}reply(response, error.status || 500, { error: error.status ? error.message : '服务请求失败' }); }
+    } catch (error) {
+      if(response.headersSent){response.destroy(error);return;}
+      const result={error:error.status?error.message:'服务请求失败'};
+      if(request.url?.split('?')[0]==='/v1/upload'&&error.reason==='UPLOAD_CAPACITY'){
+        result.reason='UPLOAD_CAPACITY';
+        result.activeUploads=Array.isArray(error.activeUploads)?error.activeUploads.slice(0,2).map(active=>({
+          ageMs:Number.isSafeInteger(active.ageMs)&&active.ageMs>=0?active.ageMs:0,
+          idleMs:Number.isSafeInteger(active.idleMs)&&active.idleMs>=0?active.idleMs:0,
+          receivedBytes:Number.isSafeInteger(active.receivedBytes)&&active.receivedBytes>=0?active.receivedBytes:0,
+        })):[];
+      }
+      reply(response,error.status||500,result);
+    }
   });
   server.requestTimeout = 0; server.headersTimeout = 10000; server.maxConnections = 40;
   server.on('close', () => { clearTimeout(publishTimer); bridge.off('changed', changed); for (const wake of [...waiters]) wake(); });

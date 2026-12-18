@@ -12,6 +12,7 @@ export function safeFilename(value){
   return !name||/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(name)||/^(?:metadata\.json|content\.partial)$/i.test(name)?'file_'+name:name;
 }
 export class UploadStore {
+  #activeOperations=new Map();
   constructor(root){this.root=path.resolve(root);this.records=new Map();this.inflight=new Set();this.activeUploads=0;this.uploadWaiters=[];this.used=0;this.ready=this.load();}
   async load(){
     await mkdir(this.root,{recursive:true,mode:0o700});
@@ -47,13 +48,24 @@ export class UploadStore {
     }
     this.activeUploads=Math.max(0,this.activeUploads-1);
   }
+  #activeUploadSnapshot(){
+    const now=Date.now();
+    return [...this.#activeOperations.values()].map(active=>({
+      ageMs:Math.max(0,now-active.startedAt),
+      idleMs:Math.max(0,now-active.lastProgressAt),
+      receivedBytes:active.receivedBytes,
+    })).sort((a,b)=>b.idleMs-a.idleMs);
+  }
   #acquireUploadSlot(signal,ready=()=>true){
     if(signal?.aborted)throw fail(499,'上传连接已中断');
     if(this.activeUploads<MAX_ACTIVE_UPLOADS&&ready()){
       this.activeUploads++;
       return Promise.resolve(this.#uploadLease());
     }
-    if(this.uploadWaiters.length>=MAX_WAITING_UPLOADS)throw fail(429,'电脑上传队列已满，请稍后重试');
+    if(this.uploadWaiters.length>=MAX_WAITING_UPLOADS)throw Object.assign(
+      fail(429,'电脑上传队列已满，请稍后重试'),
+      {reason:'UPLOAD_CAPACITY',activeUploads:this.#activeUploadSnapshot()},
+    );
     return new Promise((resolve,reject)=>{
       const waiter={resolve,reject,signal,ready,onAbort:null};
       waiter.onAbort=()=>{
@@ -74,8 +86,10 @@ export class UploadStore {
     const releaseSlot=await this.#acquireUploadSlot(signal,()=>!this.inflight.has(id));
     if(this.inflight.has(id)){releaseSlot();return this.#begin(session,threadId,key,signal);}
     this.inflight.add(id);
+    const startedAt=Date.now();
+    this.#activeOperations.set(id,{startedAt,lastProgressAt:startedAt,receivedBytes:0});
     let released=false;
-    return{id,release:()=>{if(released)return;released=true;this.inflight.delete(id);releaseSlot();}};
+    return{id,release:()=>{if(released)return;released=true;this.inflight.delete(id);this.#activeOperations.delete(id);releaseSlot();}};
   }
   // Only metadata belongs to the store. A directory never enters the download registry.
   async referenceDirectory({session,threadId,key,name,target,identity,authorized=()=>true}) {
@@ -123,7 +137,7 @@ export class UploadStore {
     try{
       if(!prior){await mkdir(directory,{recursive:true,mode:0o700});handle=await open(path.join(directory,'content.partial'),'w',0o600);}
       const hash=createHash('sha256');let size=0;
-      for await(const chunk of stream){size+=chunk.length;if(!authorized())throw fail(401,'设备授权已撤销');hash.update(chunk);if(handle){let offset=0;while(offset<chunk.length){const {bytesWritten}=await handle.write(chunk,offset,chunk.length-offset);offset+=bytesWritten;}}}
+      for await(const chunk of stream){size+=chunk.length;const active=this.#activeOperations.get(id);if(active){active.lastProgressAt=Date.now();active.receivedBytes=size;}if(!authorized())throw fail(401,'设备授权已撤销');hash.update(chunk);if(handle){let offset=0;while(offset<chunk.length){const {bytesWritten}=await handle.write(chunk,offset,chunk.length-offset);offset+=bytesWritten;}}}
       if(!authorized())throw fail(401,'设备授权已撤销');
       const digest=hash.digest('hex');
       if(prior){if(prior.digest!==digest||prior.name!==name||prior.mime!==mime)throw fail(409,'上传编号已被另一文件使用');return this.public(prior);}
