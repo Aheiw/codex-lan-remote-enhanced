@@ -172,8 +172,11 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         if(!thread||thread.writable===false)throw fail(403,'此聊天未授权上传附件');
         if(request.method==='DELETE'){reply(response,200,await uploadStore.discard(url.searchParams.get('id'),sessionHash,threadId));return;}
         if(!request.headers['content-type']?.startsWith('application/octet-stream'))throw fail(415,'文件上传需要二进制请求');
-        const file=await uploadStore.receive(request,{session:sessionHash,threadId,name:url.searchParams.get('name'),mime:url.searchParams.get('mime'),key:request.headers['idempotency-key'],authorized:()=>sessions.has(sessionHash)});
-        reply(response,200,{file});return;
+        request.setTimeout(60000,()=>request.destroy());
+        try{
+          const file=await uploadStore.receive(request,{session:sessionHash,threadId,name:url.searchParams.get('name'),mime:url.searchParams.get('mime'),key:request.headers['idempotency-key'],authorized:()=>sessions.has(sessionHash)});
+          reply(response,200,{file});return;
+        }finally{request.setTimeout(0);}
       }
       if (request.method === 'GET' && url.pathname === '/v1/file') {
         const threadId=url.searchParams.get('threadId');
