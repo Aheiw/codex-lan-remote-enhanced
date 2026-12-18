@@ -185,6 +185,7 @@ public final class MainActivity extends Activity {
     private final Runnable prepareRows = () -> {
         final JSONObject thread = currentThread;
         final int revision = renderRevision;
+        final int selectionGeneration = renderGate.selectionGeneration();
         if (thread == null || isDestroyed() || !renderGate.begin()) return;
         final ChatAdapter page = chatAdapter;
         final String chat = thread.optString("id");
@@ -195,12 +196,13 @@ public final class MainActivity extends Activity {
                 Diagnostics.recordPhase("render.build_rows", SystemClock.elapsedRealtime() - renderStarted);
                 runOnUiThread(() -> {
                     boolean samePage = !isDestroyed()
+                        && visible
                         && page == chatAdapter
                         && currentThread != null
                         && chat.equals(currentThread.optString("id"));
                     // Apply a completed same-chat result even if a newer snapshot is
                     // pending. Otherwise a busy stream can starve the UI forever.
-                    if (renderGate.complete(revision, samePage)) {
+                    if (renderGate.complete(revision, selectionGeneration, samePage)) {
                         if (listScrolling && chat.equals(displayedChat)) {
                             deferRows(rows);
                         } else {
@@ -1383,6 +1385,7 @@ public final class MainActivity extends Activity {
             visibleThread.put("questions", shown);
             currentThread = visibleThread;
         }
+        renderGate.selectChat(currentThread == null ? "" : currentThread.optString("id"));
         String diagnosticChat = currentThread == null ? "" : currentThread.optString("id");
         if (!diagnosticChat.equals(diagnosticSelectedChat)) {
             diagnosticSelectedChat = diagnosticChat;
@@ -3222,6 +3225,7 @@ public final class MainActivity extends Activity {
         renderHandler.removeCallbacks(themeClock);
         if (pendingVpnMode.isEmpty()) networkRestoreAttempted = false;
         visible = false;
+        renderGate.invalidate();
         SessionService.foreground = false;
         generation++;
         unregisterReceiver(updates);

@@ -551,12 +551,22 @@ public class MobileStateTest {
         thread.put("ready",false);assertEquals(1,ChatRows.build(thread).size());
     }
     @Test public void aNewDesktopMessageDuringPreparationCannotStarveTheChatList(){
-        RenderGate gate=new RenderGate();assertTrue(gate.begin());
+        RenderGate gate=new RenderGate();gate.selectChat("a");int selection=gate.selectionGeneration();assertTrue(gate.begin());
         // Many newer snapshots arrive while revision 1 is being prepared.
         for(int revision=2;revision<200;revision++)assertFalse(gate.begin());
-        assertTrue(gate.complete(1,true));assertTrue(gate.begin());assertTrue(gate.complete(200,true));
+        assertTrue(gate.complete(1,selection,true));assertTrue(gate.begin());assertTrue(gate.complete(200,selection,true));
         // An old chat/page must never overwrite the newly selected chat.
-        assertTrue(gate.begin());assertFalse(gate.complete(201,false));assertTrue(gate.begin());assertTrue(gate.complete(202,true));
+        assertTrue(gate.begin());gate.selectChat("b");assertFalse(gate.complete(201,selection,false));gate.selectChat("a");
+        int returnedSelection=gate.selectionGeneration();
+        assertTrue(gate.begin());assertFalse(gate.complete(202,selection,true));
+        assertTrue(gate.begin());assertTrue(gate.complete(203,returnedSelection,true));
+    }
+    @Test public void stoppedActivityRejectsAnInFlightTranscriptRender(){
+        RenderGate gate=new RenderGate();gate.selectChat("a");int beforeStop=gate.selectionGeneration();assertTrue(gate.begin());
+        gate.invalidate();
+        assertFalse(gate.complete(1,beforeStop,true));
+        int afterResume=gate.selectionGeneration();
+        assertTrue(gate.begin());assertTrue(gate.complete(2,afterResume,true));
     }
     @Test public void refreshCancellationDoesNotTurnAnOnlineSessionOfflineOrCommitAnOldChatResponse(){
         assertTrue(MobileState.pollObsolete(4,5,"chat","chat",true));
