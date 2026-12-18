@@ -33,4 +33,13 @@ public class SyncWaitTrackerTest {
 
         assertEquals(900, tracker.ready("chat-a", 4, 50900));
     }
+
+    @Test public void staleReadyDoesNotClearNewerChatWait() {
+        SyncWaitTracker tracker = new SyncWaitTracker();
+        tracker.waiting("chat-a", 4, 100);
+        tracker.waiting("chat-b", 5, 1000);
+
+        assertEquals(-1, tracker.ready("chat-a", 4, 5000));
+        assertEquals(700, tracker.ready("chat-b", 5, 1700));
+    }
 }

@@ -213,10 +213,7 @@ final class DiagnosticLogStore {
     }
 
     void writeTo(OutputStream output) throws IOException {
-        synchronized (ioLock) {
-            copyTo(previousFile, output);
-            copyTo(file, output);
-        }
+        output.write(readAll());
     }
 
     byte[] readAll() throws IOException {

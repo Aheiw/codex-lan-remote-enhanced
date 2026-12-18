@@ -233,7 +233,7 @@ public class DiagnosticLogStoreTest {
         new File(log.getPath() + ".previous").delete();
     }
 
-    @Test public void inMemoryEventRecordingDoesNotWaitForSlowExportOutput() throws Exception {
+    @Test public void fileAppendDoesNotWaitForSlowExportOutput() throws Exception {
         File log = File.createTempFile("codex-diagnostics", ".log");
         log.delete();
         DiagnosticLogStore store = new DiagnosticLogStore(log);
@@ -274,8 +274,7 @@ public class DiagnosticLogStoreTest {
         }, "diagnostic-export-test");
         Thread recorder = new Thread(() -> {
             try {
-                assertNotNull(store.noteEvent("main_thread.recovered"));
-                assertTrue(store.recentEvents().stream().anyMatch(line -> line.contains("main_thread.recovered")));
+                store.appendEvent("main_thread.recovered");
             } catch (Throwable failure) {
                 noteFailure.set(failure);
             } finally {
@@ -298,6 +297,9 @@ public class DiagnosticLogStoreTest {
         assertFalse(recorder.isAlive());
         assertNull(writerFailure.get());
         assertNull(noteFailure.get());
+        assertTrue(new String(store.readAll(), StandardCharsets.UTF_8)
+            .contains("main_thread.recovered"));
         log.delete();
+        new File(log.getPath() + ".previous").delete();
     }
 }

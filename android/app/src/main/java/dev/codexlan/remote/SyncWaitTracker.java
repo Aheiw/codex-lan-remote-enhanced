@@ -18,7 +18,6 @@ final class SyncWaitTracker {
 
     synchronized long ready(String readyThreadId, long readyEpoch, long nowMillis) {
         if (!pending || !Objects.equals(threadId, readyThreadId) || epoch != readyEpoch) {
-            reset();
             return -1;
         }
         long elapsed = Math.max(0, nowMillis - startedAt);
