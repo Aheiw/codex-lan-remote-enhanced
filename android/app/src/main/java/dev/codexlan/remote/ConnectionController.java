@@ -777,13 +777,21 @@ final class ConnectionController {
         addRoute(card, "局域网直连", "lan", current, this::showLanComputers);
         addRoute(card, "皎月连网络", "natpierce", current, host::onOpenNatPierce);
         addRoute(card, "EasyTier 网络", "easytier", current, this::easyTierDialog);
-        if (NetworkSettings.canRestore(activity, current) && SessionService.phase != SessionService.ConnectionPhase.CONNECTED) {
+        boolean canRestore = NetworkSettings.canRestore(activity, current);
+        if (canRestore && SessionService.phase != SessionService.ConnectionPhase.CONNECTED) {
             addNetworkRow(card, "停止重连", false, () -> {
                 NetworkSettings.pauseVpn(activity, current);
                 if ("natpierce".equals(current)) NatPierceVpnService.disconnect(activity);
                 else EasyTierVpnService.disconnect(activity);
                 ui.toast("已停止自动重连");
             });
+        } else if (!canRestore && "easytier".equals(current)) {
+            try {
+                boolean configured = new SecureSession(activity, "easytier").load() != null;
+                if (NetworkSettings.shouldOfferEasyTierReconnect(current, canRestore, configured)) {
+                    addNetworkRow(card, "恢复 EasyTier 连接", false, this::prepareEasyTier);
+                }
+            } catch (Exception ignored) {}
         }
         PopupWindow popup = AnchoredMenu.show(activity, anchor, card, ui.dp(240), false);
         activePopup = popup;
@@ -1158,6 +1166,12 @@ final class ConnectionController {
             });
             addressCard.addView(ui.text("公共节点用于发现和中转，可保留自己的节点。公共节点负载和可用性可能变化。", 12, ui.muted));
 
+            Switch kcpProxy = new Switch(activity);
+            kcpProxy.setText("抗丢包传输（KCP）");
+            kcpProxy.setTextColor(ui.foreground);
+            kcpProxy.setChecked(saved.optBoolean("kcpProxy", true));
+            addressCard.addView(kcpProxy);
+
             EditText computer = ui.field("电脑 EasyTier 虚拟 IP:端口");
             Button direct = addDirectConnection(statusCard, host.currentRoot(), computer);
             statusCard.removeView(computer);
@@ -1247,7 +1261,8 @@ final class ConnectionController {
                         secret.getText().toString(),
                         cidr.getText().toString(),
                         peers.getText().toString(),
-                        dhcp.isChecked()
+                        dhcp.isChecked(),
+                        kcpProxy.isChecked()
                     );
                     String target = computer.getText().toString().trim();
                     if (target.isEmpty() && profile.dhcp) target = profile.address;
@@ -1262,6 +1277,7 @@ final class ConnectionController {
                         .put("secret", secret.getText().toString())
                         .put(dhcp.isChecked() ? "networkCidr" : "cidr", cidr.getText().toString())
                         .put("dhcp", dhcp.isChecked())
+                        .put("kcpProxy", kcpProxy.isChecked())
                         .put("peers", peers.getText().toString()));
                     boolean shouldConnect = view == connect;
                     if (shouldConnect) {
@@ -1301,7 +1317,7 @@ final class ConnectionController {
                         direct.performClick();
                     }
                     boolean editable = !EasyTierVpnService.running;
-                    for (View input : new View[]{name, secret, cidr, dhcp, peers, official, connect, saveOnly, scan, edit}) {
+                    for (View input : new View[]{name, secret, cidr, dhcp, kcpProxy, peers, official, connect, saveOnly, scan, edit}) {
                         input.setEnabled(editable);
                         input.setAlpha(editable ? 1f : .45f);
                     }
@@ -1367,7 +1383,8 @@ final class ConnectionController {
         try {
             activity.startForegroundService(new Intent(activity, EasyTierVpnService.class));
             if (host.api() == null) NetworkSettings.preferences(activity).edit().putString("networkMode", "easytier").apply();
-            ui.toast("正在启动，请在 EasyTier 设置中查看状态");
+            else activity.startService(new Intent(activity, SessionService.class).setAction(SessionService.ACTION_RESUME_NETWORK));
+            ui.toast("正在启动，连接状态会显示在聊天顶部");
         } catch (Exception e) {
             ui.toast("系统未允许启动 VPN 服务，请保持 App 在前台重试");
         }

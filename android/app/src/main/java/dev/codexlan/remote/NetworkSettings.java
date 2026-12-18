@@ -39,6 +39,9 @@ final class NetworkSettings {
     static boolean shouldRestoreVpn(String mode, String paused) {
         return ("natpierce".equals(mode) || "easytier".equals(mode)) && !mode.equals(paused);
     }
+    static boolean shouldOfferEasyTierReconnect(String mode, boolean canRestore, boolean configured) {
+        return "easytier".equals(mode) && !canRestore && configured;
+    }
     static boolean canRestore(Context context, String mode) {
         SharedPreferences prefs = preferences(context);
         return mode.equals(prefs.getString("networkMode", "lan")) && !prefs.getBoolean("paused." + mode, false)

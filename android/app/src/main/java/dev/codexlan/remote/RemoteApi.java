@@ -19,6 +19,42 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 
 final class RemoteApi {
+    private static final String UPLOAD_LOG_TAG = "CodexLAN.Upload";
+    private static final long UPLOAD_STALL_NANOS = TimeUnit.SECONDS.toNanos(60);
+    private static final class UploadReconnectingException extends java.io.IOException {}
+    static final class UploadLease implements AutoCloseable {
+        private static final java.util.Map<String, Integer> active = new java.util.HashMap<>();
+        private static final Set<String> rebuilding = new java.util.HashSet<>();
+        private final String scope;
+        private boolean closed;
+        private UploadLease(String scope) throws UploadReconnectingException {
+            this.scope = scope;
+            synchronized (active) {
+                if (rebuilding.contains(scope)) throw new UploadReconnectingException();
+                active.merge(scope, 1, Integer::sum);
+            }
+        }
+        @Override public void close() {
+            synchronized (active) {
+                if (closed) return;
+                closed = true;
+                active.computeIfPresent(scope, (key, count) -> count == 1 ? null : count - 1);
+            }
+        }
+        static boolean contains(String scope) {
+            synchronized (active) { return active.containsKey(scope); }
+        }
+        static boolean rebuild(String scope, java.util.function.BooleanSupplier start) {
+            synchronized (active) {
+                if (active.containsKey(scope) || !start.getAsBoolean()) return false;
+                rebuilding.add(scope);
+                return true;
+            }
+        }
+        static void ready(String scope) {
+            synchronized (active) { rebuilding.remove(scope); }
+        }
+    }
     private static final ScheduledThreadPoolExecutor deadlines = new ScheduledThreadPoolExecutor(1, task -> {
         Thread thread = new Thread(task, "codex-lan-verification-timeout");
         thread.setDaemon(true);
@@ -26,6 +62,256 @@ final class RemoteApi {
     });
     static { deadlines.setRemoveOnCancelPolicy(true); }
     static final class ApiException extends Exception {final int status;ApiException(int status,String message){super(message);this.status=status;}}
+    static final class UploadException extends Exception {
+        final int status;
+        UploadException(UploadTrace trace, Exception cause) {
+            super((trace.stallTimeout ? "原图发送连续 60 秒无进展，已结束本次连接" : uploadFailure(cause))
+                + "\n原因码：" + (trace.stallTimeout ? "LOCAL_SEND_STALL_TIMEOUT" : uploadCauseCode(cause))
+                + "\n异常链：" + uploadCauseTypes(cause) + "\n" + trace.summary(), cause);
+            status = trace.status;
+        }
+    }
+    static final class UploadTrace {
+        enum Stage {
+            SOURCE("准备上传"), CONNECT("连接/TLS"), SEND("发送原图"), RECEIPT("等待电脑回执"), VALIDATE("校验回执");
+            final String label;
+            Stage(String label) { this.label = label; }
+        }
+        final String target;
+        final long expected;
+        final long started = System.nanoTime();
+        private final long[] times = new long[Stage.values().length];
+        private long phaseStarted = started;
+        volatile Stage stage = Stage.SOURCE;
+        volatile long lastSendProgress = started;
+        volatile boolean stallTimeout;
+        long sent;
+        long read;
+        long fileReadNanos;
+        long socketWriteNanos;
+        long progressNanos;
+        long slowestWriteNanos;
+        long lastWriteNanos;
+        int incompleteWriteBytes;
+        boolean cancelRequested;
+        boolean threadInterrupted;
+        int status = -1;
+        UploadTrace(String address, long expected) {
+            URI uri = URI.create(address);
+            String host = uri.getHost();
+            target = (host.contains(":") && !host.startsWith("[") ? "[" + host + "]" : host)
+                + ":" + (uri.getPort() < 0 ? 443 : uri.getPort());
+            this.expected = expected;
+        }
+        void next(Stage next) {
+            long now = System.nanoTime();
+            times[stage.ordinal()] += now - phaseStarted;
+            phaseStarted = now;
+            stage = next;
+            if (next == Stage.SEND) lastSendProgress = now;
+        }
+        boolean sendStalled(long now) { return stage == Stage.SEND && now - lastSendProgress >= UPLOAD_STALL_NANOS; }
+        String summary() {
+            long now = System.nanoTime();
+            long[] elapsed = times.clone();
+            elapsed[stage.ordinal()] += now - phaseStarted;
+            StringBuilder result = new StringBuilder("目标 ").append(target)
+                .append("\n失败阶段：").append(stage.label)
+                .append("\n本机写入完成 ").append(sent).append(" / ").append(expected).append(" 字节（计数来自手机）")
+                .append("\n本次耗时 ").append(TimeUnit.NANOSECONDS.toMillis(now - started)).append(" ms");
+            for (Stage phase : Stage.values()) {
+                if (phase.ordinal() > stage.ordinal()) break;
+                result.append("；").append(phase.label).append(' ')
+                    .append(TimeUnit.NANOSECONDS.toMillis(elapsed[phase.ordinal()])).append(" ms");
+            }
+            if (stage.ordinal() >= Stage.SEND.ordinal()) {
+                result.append("\n原文件实际读取 ").append(read).append(" 字节；读取累计 ")
+                    .append(TimeUnit.NANOSECONDS.toMillis(fileReadNanos)).append(" ms；连接写入累计 ")
+                    .append(TimeUnit.NANOSECONDS.toMillis(socketWriteNanos)).append(" ms；进度回调累计 ")
+                    .append(TimeUnit.NANOSECONDS.toMillis(progressNanos)).append(" ms")
+                    .append("\n最长单次写入 ").append(TimeUnit.NANOSECONDS.toMillis(slowestWriteNanos)).append(" ms");
+                if (incompleteWriteBytes > 0) {
+                    result.append("；中断写入块 ").append(incompleteWriteBytes).append(" 字节，耗时 ")
+                        .append(TimeUnit.NANOSECONDS.toMillis(lastWriteNanos)).append(" ms（该块接收量未知）");
+                }
+            }
+            result.append("\n本机取消请求：").append(cancelRequested ? "是" : "否")
+                .append("；工作线程中断：").append(threadInterrupted ? "是" : "否")
+                .append("；本机发送无进度超时：").append(stallTimeout ? "是" : "否");
+            if (status >= 0) result.append("\nHTTP ").append(status);
+            return result.toString();
+        }
+    }
+    private static final java.util.regex.Pattern UPLOAD_ERRNO = java.util.regex.Pattern.compile(
+        "\\b(ECONNRESET|EPIPE|ETIMEDOUT|ECONNABORTED|ENETRESET|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EHOSTDOWN|EBADF|ENOTCONN|ECONNREFUSED|EINTR)\\b");
+    private static java.util.List<Throwable> uploadCauses(Throwable error) {
+        java.util.List<Throwable> causes = new java.util.ArrayList<>();
+        while (error != null && causes.size() < 8) {
+            boolean seen = false;
+            for (Throwable prior : causes) if (prior == error) { seen = true; break; }
+            if (seen) break;
+            causes.add(error);
+            error = error.getCause();
+        }
+        return causes;
+    }
+    static String uploadCauseCode(Throwable error) {
+        java.util.List<Throwable> causes = uploadCauses(error);
+        for (Throwable cause : causes) {
+            String message = cause.getMessage();
+            if (message == null) continue;
+            java.util.regex.Matcher errno = UPLOAD_ERRNO.matcher(message.substring(0, Math.min(4096, message.length())));
+            if (errno.find()) return errno.group(1);
+        }
+        for (Throwable cause : causes) {
+            if (cause instanceof java.net.SocketTimeoutException) return "SOCKET_TIMEOUT";
+        }
+        // Only classify known transport phrases; raw messages can contain credentials or file names.
+        for (Throwable cause : causes) {
+            if (!(cause instanceof java.io.IOException)) continue;
+            String message = cause.getMessage();
+            if (message == null) continue;
+            String lower = message.substring(0, Math.min(4096, message.length())).toLowerCase(java.util.Locale.ROOT);
+            if (lower.contains("connection reset")) return "ECONNRESET";
+            if (lower.contains("broken pipe")) return "EPIPE";
+            if (lower.contains("software caused connection abort")) return "ECONNABORTED";
+            if (lower.contains("socket closed") || lower.contains("socket is closed")) return "SOCKET_CLOSED";
+            if (lower.contains("network is unreachable")) return "ENETUNREACH";
+            if (lower.contains("no route to host")) return "EHOSTUNREACH";
+            if (lower.contains("timed out")) return "SOCKET_TIMEOUT";
+        }
+        for (Throwable cause : causes) {
+            if (cause instanceof UploadReconnectingException) return "TUNNEL_RECONNECTING";
+            if (cause instanceof java.security.cert.CertificateException) return "CERTIFICATE_ERROR";
+            if (cause instanceof java.io.FileNotFoundException) return "SOURCE_NOT_FOUND";
+            if (cause instanceof java.net.NoRouteToHostException) return "EHOSTUNREACH";
+            if (cause instanceof java.net.ConnectException) return "CONNECT_FAILED";
+            if (cause instanceof java.net.UnknownHostException) return "DNS_FAILED";
+            if (cause instanceof java.io.InterruptedIOException) return "IO_INTERRUPTED";
+            if (cause instanceof org.json.JSONException) return "INVALID_RECEIPT";
+            if (cause instanceof ApiException) return "HTTP_" + ((ApiException) cause).status;
+        }
+        if (error instanceof javax.net.ssl.SSLException) return "TLS_ERROR";
+        if (error instanceof java.net.SocketException) return "SOCKET_ERROR";
+        if (error instanceof java.io.IOException) return "IO_ERROR";
+        return "UNKNOWN";
+    }
+    private static String uploadCauseTypes(Throwable error) {
+        StringBuilder result = new StringBuilder();
+        for (Throwable cause : uploadCauses(error)) {
+            if (result.length() > 0) result.append(" -> ");
+            String name = cause.getClass().getSimpleName();
+            result.append(name.matches("[a-zA-Z][a-zA-Z0-9_$]{0,79}") ? name : "Throwable");
+        }
+        return result.toString();
+    }
+    private static String uploadFailure(Exception error) {
+        if (error instanceof UploadReconnectingException) return "组网连接正在恢复，请稍后重试原图上传";
+        if (error instanceof ApiException) {
+            switch (((ApiException) error).status) {
+                case 401: return "手机授权已失效，请重新配对电脑";
+                case 403: return "此聊天未授权上传附件，请检查电脑端授权";
+                case 409: case 429: return error.getMessage();
+                case 507: return "电脑磁盘空间不足，请释放空间后重试";
+                default: return "电脑拒绝了图片上传";
+            }
+        }
+        switch (uploadCauseCode(error)) {
+            case "ECONNRESET": return "图片上传连接被重置";
+            case "EPIPE": return "图片上传连接已断开，无法继续写入";
+            case "ETIMEDOUT": case "SOCKET_TIMEOUT": return "图片上传连接超时";
+            case "ECONNABORTED": case "ENETRESET": return "图片上传连接被中止";
+            case "ENETUNREACH": case "EHOSTUNREACH": case "ENETDOWN": case "EHOSTDOWN":
+                return "电脑地址无法到达，请检查当前组网连接";
+            case "EBADF": case "ENOTCONN": case "SOCKET_CLOSED": return "图片上传连接已关闭";
+        }
+        if (error instanceof javax.net.ssl.SSLException) return "电脑证书验证或加密连接失败";
+        if (error instanceof java.net.SocketTimeoutException) return "图片上传连接超时";
+        if (error instanceof java.net.ConnectException) return "无法连接电脑的聊天端口";
+        if (error instanceof java.net.NoRouteToHostException) return "电脑地址无法到达，请检查当前组网连接";
+        if (error instanceof java.net.UnknownHostException) return "电脑地址无法解析";
+        if (error instanceof java.io.FileNotFoundException) return "手机上的原文件无法读取，请重新选择";
+        if (error instanceof org.json.JSONException) return "电脑未返回有效的上传回执，请检查插件版本";
+        if (error instanceof java.io.InterruptedIOException) return "图片上传已中断";
+        if (error instanceof java.io.IOException) return "图片上传连接中断（" + error.getClass().getSimpleName() + "）";
+        return "图片上传失败（" + error.getClass().getSimpleName() + "）";
+    }
+    static String uploadResponseMessage(int status, String reason) {
+        if (status == 409) {
+            return "UPLOAD_ID_IN_PROGRESS".equals(reason)
+                ? "相同上传编号仍在处理中，请稍后重试"
+                : "上传编号与已有附件冲突，请移除后重新选择原文件";
+        }
+        if (status == 429) {
+            return "UPLOAD_CAPACITY".equals(reason)
+                ? "电脑上传通道已满，请稍后重试"
+                : "电脑暂时无法接收本次上传，请稍后重试";
+        }
+        return "电脑拒绝了图片上传";
+    }
+    private static String safeUploadReason(String value) {
+        return value != null && value.matches("[A-Z0-9_-]{1,48}") ? value : "";
+    }
+    private static String safeUploadServerMessage(String value) {
+        if (value == null || value.isEmpty()) return "";
+        StringBuilder safe = new StringBuilder();
+        for (int offset = 0; offset < value.length();) {
+            int codePoint = value.codePointAt(offset);
+            offset += Character.charCount(codePoint);
+            int type = Character.getType(codePoint);
+            if (Character.isISOControl(codePoint) || type == Character.FORMAT) {
+                if (safe.length() > 0 && safe.charAt(safe.length() - 1) != ' ') safe.append(' ');
+                continue;
+            }
+            if (Character.isWhitespace(codePoint) || Character.isSpaceChar(codePoint)) {
+                if (safe.length() > 0 && safe.charAt(safe.length() - 1) != ' ') safe.append(' ');
+                continue;
+            }
+            if (!(Character.isLetterOrDigit(codePoint)
+                    || Character.UnicodeScript.of(codePoint) == Character.UnicodeScript.HAN
+                    || ".,，。！？!?：;；()（）+-_".indexOf(codePoint) >= 0)) return "";
+            if (safe.length() + Character.charCount(codePoint) > 160) break;
+            safe.appendCodePoint(codePoint);
+        }
+        String message = safe.toString().trim().replaceAll("\\s{2,}", " ");
+        String lower = message.toLowerCase(java.util.Locale.ROOT);
+        if (message.isEmpty() || lower.contains("bearer") || lower.contains("token")
+                || lower.contains("password") || lower.contains("secret")
+                || lower.matches(".*\\b[0-9a-f]{32,}\\b.*")) return "";
+        return message;
+    }
+    static ApiException uploadError(int status, String responseBody) {
+        String reason = "";
+        JSONObject body = null;
+        try { body = new JSONObject(responseBody); reason = body.optString("reason", ""); }
+        catch (org.json.JSONException malformedBody) {}
+        reason = safeUploadReason(reason);
+        String message = uploadResponseMessage(status, reason);
+        if (status == 429 && body != null) {
+            if (!"UPLOAD_CAPACITY".equals(reason)) {
+                Object serverError = body.opt("error");
+                String safeError = safeUploadServerMessage(serverError instanceof String ? (String) serverError : "");
+                if (!safeError.isEmpty()) message = safeError;
+                if (!reason.isEmpty()) message += "\n电脑端原因码：" + reason;
+            }
+            org.json.JSONArray activeUploads = body.optJSONArray("activeUploads");
+            long oldestIdleMs = 0, largestReceivedBytes = 0;
+            int activeCount = 0;
+            if ("UPLOAD_CAPACITY".equals(reason) && activeUploads != null) for (int i = 0; i < activeUploads.length(); i++) {
+                JSONObject active = activeUploads.optJSONObject(i);
+                if (active == null) continue;
+                activeCount++;
+                oldestIdleMs = Math.max(oldestIdleMs, Math.max(0, active.optLong("idleMs")));
+                largestReceivedBytes = Math.max(largestReceivedBytes, Math.max(0, active.optLong("receivedBytes")));
+            }
+            if (activeCount > 0) {
+                message += "\n电脑端接收状态：未结束 " + activeCount + " 条；最久空闲 "
+                    + TimeUnit.MILLISECONDS.toSeconds(oldestIdleMs) + " 秒；单条最多已收 "
+                    + largestReceivedBytes + " 字节";
+            }
+        }
+        return new ApiException(status, message);
+    }
     final String address;
     final String fingerprint;
     volatile String token;
@@ -33,6 +319,8 @@ final class RemoteApi {
     private final javax.net.ssl.SSLSocketFactory socketFactory;
     private final javax.net.ssl.HostnameVerifier verifier;
     private final Set<HttpsURLConnection> connections = ConcurrentHashMap.newKeySet();
+    private final Object cancellationLock = new Object();
+    private final java.util.concurrent.atomic.AtomicLong cancellationGeneration = new java.util.concurrent.atomic.AtomicLong();
     RemoteApi(String address, String fingerprint, String token) throws Exception {
         URI uri = new URI(address.trim());
         if (!"https".equals(uri.getScheme()) || uri.getHost() == null || uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null || !(uri.getPath().isEmpty() || uri.getPath().equals("/"))) throw new Exception("请输入 https://电脑IP:端口");
@@ -58,6 +346,26 @@ final class RemoteApi {
     private RemoteApi(RemoteApi owner){address=owner.address;fingerprint=owner.fingerprint;token=owner.token;ssl=owner.ssl;socketFactory=owner.socketFactory;verifier=owner.verifier;}
     // Share TLS sessions and connection-pool identity, with independent cancellation.
     RemoteApi readChannel(){return new RemoteApi(this);}
+    // The UI and background service create separate API owners for the same desktop.
+    private String uploadScope() { return fingerprint + "\n" + address; }
+    UploadLease beginUpload() throws java.io.IOException { return new UploadLease(uploadScope()); }
+    boolean hasActiveUploads() { return UploadLease.contains(uploadScope()); }
+    boolean rebuildWhenUploadsIdle(java.util.function.BooleanSupplier start) { return UploadLease.rebuild(uploadScope(), start); }
+    void uploadNetworkReady() { UploadLease.ready(uploadScope()); }
+    javax.net.ssl.SSLSocket openLiveSync() throws Exception {
+        String host = new URI(address).getHost();
+        javax.net.ssl.SSLSocket socket = (javax.net.ssl.SSLSocket) socketFactory.createSocket();
+        try {
+            socket.connect(new java.net.InetSocketAddress(host, 15984), 6000);
+            socket.setSoTimeout(10000);
+            socket.startHandshake();
+            socket.setSoTimeout(180000);
+            return socket;
+        } catch (Exception error) {
+            socket.close();
+            throw error;
+        }
+    }
     private boolean matches(java.security.cert.Certificate cert) throws Exception {
         byte[] expected = new byte[32];
         for (int i = 0; i < 32; i++) expected[i] = (byte) Integer.parseInt(fingerprint.substring(i * 2, i * 2 + 2), 16);
@@ -152,19 +460,94 @@ final class RemoteApi {
             if(expected>=0&&received!=expected)throw new Exception("文件下载不完整，请重试");
         }finally{connections.remove(connection);connection.disconnect();}
     }
-    void cancel() { for (HttpsURLConnection connection : connections) connection.disconnect(); }
+    void cancel() {
+        Set<HttpsURLConnection> active;
+        synchronized (cancellationLock) {
+            cancellationGeneration.incrementAndGet();
+            active = new java.util.HashSet<>(connections);
+        }
+        for (HttpsURLConnection connection : active) connection.disconnect();
+    }
+    void registerUploadConnection(HttpsURLConnection connection, long cancellationAtStart)
+            throws java.io.InterruptedIOException {
+        synchronized (cancellationLock) {
+            if (cancellationGeneration.get() != cancellationAtStart) {
+                throw new java.io.InterruptedIOException();
+            }
+            connections.add(connection);
+        }
+    }
+    static void writeUpload(InputStream input, java.io.OutputStream output, UploadTrace trace,
+                            java.util.function.LongConsumer progress) throws java.io.IOException {
+        byte[] block = new byte[65536];
+        while (true) {
+            int count;
+            long began = System.nanoTime();
+            try { count = input.read(block); }
+            finally { trace.fileReadNanos += System.nanoTime() - began; }
+            if (count == -1) break;
+            trace.read += count;
+            if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException();
+            trace.incompleteWriteBytes = count;
+            began = System.nanoTime();
+            try {
+                output.write(block, 0, count);
+                trace.sent += count;
+                trace.lastSendProgress = System.nanoTime();
+                trace.incompleteWriteBytes = 0;
+            } finally {
+                long elapsed = System.nanoTime() - began;
+                trace.socketWriteNanos += elapsed;
+                trace.lastWriteNanos = elapsed;
+                trace.slowestWriteNanos = Math.max(trace.slowestWriteNanos, elapsed);
+            }
+            began = System.nanoTime();
+            try { progress.accept(trace.sent); }
+            finally { trace.progressNanos += System.nanoTime() - began; }
+        }
+    }
     JSONObject upload(java.io.File file,String thread,String name,String mime,String uploadId,java.util.function.LongConsumer progress)throws Exception{
+        return upload(file,thread,name,mime,uploadId,cancellationToken(),progress);
+    }
+    long cancellationToken() { return cancellationGeneration.get(); }
+    JSONObject upload(java.io.File file,String thread,String name,String mime,String uploadId,long cancellationAtStart,java.util.function.LongConsumer progress)throws Exception{
+        UploadTrace trace = new UploadTrace(address, file.length());
         String path="/v1/upload?threadId="+java.net.URLEncoder.encode(thread,"UTF-8")+"&name="+java.net.URLEncoder.encode(name,"UTF-8")+"&mime="+java.net.URLEncoder.encode(mime,"UTF-8");
-        HttpsURLConnection connection=(HttpsURLConnection)new URL(address+path).openConnection();connections.add(connection);
-        try{
+        HttpsURLConnection connection=null;
+        ScheduledFuture<?> stallWatch = null;
+        try(UploadLease ignored=beginUpload()){
+            if(cancellationGeneration.get() != cancellationAtStart) throw new java.io.InterruptedIOException();
+            connection=(HttpsURLConnection)new URL(address+path).openConnection();registerUploadConnection(connection,cancellationAtStart);
             connection.setSSLSocketFactory(socketFactory);connection.setHostnameVerifier(verifier);connection.setInstanceFollowRedirects(false);connection.setConnectTimeout(8000);connection.setReadTimeout(180000);
             connection.setRequestMethod("POST");connection.setRequestProperty("Authorization","Bearer "+token);connection.setRequestProperty("Content-Type","application/octet-stream");connection.setRequestProperty("Idempotency-Key",uploadId);connection.setDoOutput(true);connection.setFixedLengthStreamingMode(file.length());
-            try(java.io.InputStream input=new java.io.FileInputStream(file);java.io.OutputStream output=connection.getOutputStream()){
-                byte[] block=new byte[65536];int count;long sent=0;while((count=input.read(block))!=-1){if(Thread.currentThread().isInterrupted())throw new java.io.InterruptedIOException();output.write(block,0,count);sent+=count;progress.accept(sent);}
+            try(java.io.InputStream input=new java.io.FileInputStream(file)){
+                trace.next(UploadTrace.Stage.CONNECT);
+                try(java.io.OutputStream output=connection.getOutputStream()){
+                    if(cancellationGeneration.get() != cancellationAtStart) throw new java.io.InterruptedIOException();
+                    trace.next(UploadTrace.Stage.SEND);
+                    HttpsURLConnection sending = connection;
+                    stallWatch = deadlines.scheduleWithFixedDelay(() -> {
+                        if (!trace.stallTimeout && trace.sendStalled(System.nanoTime())) {
+                            trace.stallTimeout = true;
+                            sending.disconnect();
+                        }
+                    }, 5, 5, TimeUnit.SECONDS);
+                    writeUpload(input, output, trace, progress);
+                }
             }
-            int status=connection.getResponseCode();InputStream input=status>=400?connection.getErrorStream():connection.getInputStream();if(input==null)throw new Exception("电脑未返回上传结果");ByteArrayOutputStream bytes=new ByteArrayOutputStream();
+            trace.next(UploadTrace.Stage.RECEIPT);
+            int status=connection.getResponseCode();trace.status=status;InputStream input=status>=400?connection.getErrorStream():connection.getInputStream();if(input==null)throw new ApiException(status,"电脑未返回上传结果");ByteArrayOutputStream bytes=new ByteArrayOutputStream();
             try(input){byte[] block=new byte[4096];int count;while((count=input.read(block))!=-1){if(bytes.size()+count>65536)throw new Exception("上传回执过大");bytes.write(block,0,count);}}
-            JSONObject result=new JSONObject(bytes.toString("UTF-8"));if(status!=200)throw new ApiException(status,result.optString("error","上传失败（"+status+"）"));return result.getJSONObject("file");
-        }finally{connections.remove(connection);connection.disconnect();}
+            trace.next(UploadTrace.Stage.VALIDATE);
+            String responseBody=bytes.toString("UTF-8");
+            if(status!=200)throw uploadError(status,responseBody);
+            JSONObject result=new JSONObject(responseBody);return result.getJSONObject("file");
+        }catch(Exception error){
+            trace.cancelRequested = cancellationGeneration.get() != cancellationAtStart;
+            trace.threadInterrupted = Thread.currentThread().isInterrupted();
+            UploadException diagnostic=new UploadException(trace,error);
+            android.util.Log.w(UPLOAD_LOG_TAG, diagnostic.getMessage());
+            throw diagnostic;
+        }finally{if(stallWatch!=null)stallWatch.cancel(false);if(connection!=null){connections.remove(connection);connection.disconnect();}}
     }
 }

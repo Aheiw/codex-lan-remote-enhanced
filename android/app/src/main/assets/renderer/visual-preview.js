@@ -33,13 +33,13 @@
   let mermaidLoading;const diagrams=new Map();
   function loadMermaid(){if(root.mermaid)return Promise.resolve(root.mermaid);if(!mermaidLoading)mermaidLoading=new Promise((resolve,reject)=>{const script=doc.createElement('script');script.src='mermaid.min.js';script.onload=()=>resolve(root.mermaid);script.onerror=()=>{mermaidLoading=null;reject(Error('离线图表组件加载失败'));};doc.head.append(script);});return mermaidLoading;}
   function renderMermaid(source){if(diagrams.has(source))return diagrams.get(source);if(diagrams.size>24)diagrams.clear();const job=loadMermaid().then(mermaid=>{mermaid.initialize({startOnLoad:false,securityLevel:'strict',theme:'neutral',suppressErrorRendering:true,maxTextSize:30000,maxEdges:300,htmlLabels:false,flowchart:{htmlLabels:false},fontFamily:'sans-serif'});return mermaid.render('codexDiagram'+(++create.sequence),source);});diagrams.set(source,job);job.catch(()=>diagrams.delete(source));return job;}
-  function create(raw,language,sourcePre,copyButton,onHeight){
+  function create(raw,language,sourcePre,copyButton,onHeight,showSource=false){
     const section=doc.createElement('section');section.className='visual-block';
     const bar=doc.createElement('div');bar.className='code-bar';const label=doc.createElement('span');label.textContent=language.toUpperCase();bar.append(label);
     const actions=doc.createElement('span');bar.append(actions);section.append(bar);
     const preview=doc.createElement('div');preview.className='visual-preview';section.append(preview);sourcePre.hidden=true;section.append(sourcePre);
     let mode='preview',svg='',rendered=false;
-    const views=root.CodexVisualViews||(root.CodexVisualViews=new Map()),key=language+':'+raw;mode=views.get(key)||'preview';
+    const views=root.CodexVisualViews||(root.CodexVisualViews=new Map()),key=(showSource?'raw:':'')+language+':'+raw;mode=views.get(key)||(showSource?'source':'preview');
     const action=(text,fn)=>{const b=doc.createElement('button');b.type='button';b.textContent=text;b.onclick=fn;actions.append(b);return b;};
     const toggle=action(mode==='preview'?'查看源码':'查看预览',()=>{mode=mode==='preview'?'source':'preview';if(views.size>50)views.clear();views.set(key,mode);apply();});
     actions.append(copyButton);

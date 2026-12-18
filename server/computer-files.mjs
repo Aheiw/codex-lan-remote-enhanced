@@ -132,7 +132,7 @@ export class ComputerFiles {
         if (bytes !== opened.size || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs) throw fail(409, '文件正在修改，请稍后重试');
       }
       const mime = { '.png':'image/png', '.jpeg':'image/jpeg', '.jpg':'image/jpeg', '.gif':'image/gif', '.webp':'image/webp' }[path.extname(target).toLowerCase()];
-      return await store.receive(snapshot(), { ...options, name: path.basename(target), mime });
+      return await store.receive(snapshot(), { ...options, name: path.basename(target), mime, cancelStream:()=>stream.destroy() });
     } finally { await handle.close(); }
   }
 }

@@ -16,7 +16,7 @@ export async function readJson(path, fallback) {
 export function addresses() {
   return Object.entries(networkInterfaces()).flatMap(([name, rows]) => rows.filter(row => row.family === 'IPv4' && !row.internal && !row.address.startsWith('169.254.')).map(row => ({ name, address: row.address, cidr: row.cidr })));
 }
-export function validateConfig(value) {
+export function validateConfig(value, { allowOfflineLan = false } = {}) {
   if (!value || !['existing', 'external', 'bundled'].includes(value.mode)) throw Error('请选择局域网或 EasyTier 连接');
   const host = String(value.host || '').trim();
   if (isIP(host) !== 4 || host === '0.0.0.0' || host.startsWith('127.') || host.startsWith('169.254.')) throw Error('请输入本机可达的局域网或虚拟 IPv4 地址');
@@ -25,7 +25,8 @@ export function validateConfig(value) {
   const lanHost=String(value.lanHost || '').trim();
   const natHost = String(value.natHost || '').trim();
   if (natHost && (isIP(natHost) !== 4 || !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(natHost))) throw Error('请填写皎月连虚拟网卡的私有 IPv4');
-  if(lanHost && (!/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(lanHost) || !addresses().some(row=>row.address===lanHost))) throw Error('局域网直连地址必须是本机的私有 IPv4 网卡地址');
+  if (lanHost && (isIP(lanHost) !== 4 || !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(lanHost) ||
+      (!allowOfflineLan && !addresses().some(row => row.address === lanHost)))) throw Error('局域网直连地址必须是本机的私有 IPv4 网卡地址');
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw Error('远控端口应在 1024–65535 之间');
   const threads = Array.isArray(value.threads) ? value.threads : [];
   if (threads.length > 24 || threads.some(row => !/^[a-zA-Z0-9_-]{1,128}$/.test(row.id))) throw Error('聊天范围无效');
@@ -94,7 +95,10 @@ export class ConfigStore {
   async save(input) {
     const prior = await this.load();
     // LAN/external edits cannot overwrite the separately owned bundled ET profile.
-    const next = validateConfig({ ...input, easytier: input.mode === 'bundled' ? input.easytier : prior?.easytier, lanHost: input.lanHost ?? prior?.lanHost ?? '' });
+    const next = validateConfig(
+      { ...input, easytier: input.mode === 'bundled' ? input.easytier : prior?.easytier, lanHost: input.lanHost ?? prior?.lanHost ?? '' },
+      { allowOfflineLan: input.mode === 'bundled' },
+    );
     next.profiles = { ...networkProfiles(prior), [next.mode]: { host: next.host, port: next.port } };
     const supplied = next.mode === 'bundled' ? input.networkSecret : undefined;
     if (supplied !== undefined && (typeof supplied !== 'string' || supplied.length > 512)) throw Error('组网密钥最多 512 字符');

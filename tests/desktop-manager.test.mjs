@@ -110,6 +110,70 @@ test('pairing API follows the applied mode and rejects stale settings before rot
   const info=await response.json();assert.equal(info.networkMode,'lan');assert.equal(info.code,'test_1');assert.equal(info.easytier,undefined);
   saved={...saved,port:9444};assert.equal((await request({mode:'existing',rotate:true})).status,400);assert.equal(rotations,1);
 });
+
+test('bundled pairing remains available while its optional LAN adapter is offline', async t => {
+  const host = addresses().find(row => {
+    const last = Number(row.address.split('.').at(-1));
+    return last > 1 && last < 255;
+  })?.address;
+  if (!host) { t.skip('No usable local IPv4 address'); return; }
+  const offlineLanHost = ['192.168.254.253', '172.31.254.253', '10.254.254.253']
+    .find(address => !addresses().some(row => row.address === address));
+  if (!offlineLanHost) { t.skip('No offline private IPv4 address available'); return; }
+
+  const root = await mkdtemp(join(tmpdir(), 'codex-lan-offline-lan-'));
+  const store = new ConfigStore(root);
+  const config = {
+    mode: 'bundled',
+    host,
+    port: 9443,
+    lanHost: offlineLanHost,
+    allowSelectedChats: true,
+    easytier: {
+      name: 'fixture-network',
+      cidr: `${host}/24`,
+      peers: ['tcp://example.invalid:11010'],
+      listenPort: 11011,
+      rpcPort: 15899,
+    },
+  };
+  let runtimeStarts = 0;
+  let easytierStarts = 0;
+  const runtime = {
+    active: null,
+    status: () => ({ running: !!runtime.active }),
+    stop: async () => { runtime.active = null; },
+    start: async next => { runtimeStarts++; runtime.active = { config: next }; },
+    pairing: () => ({
+      address: `https://${host}:9443`,
+      fingerprint: 'a'.repeat(64),
+      code: 'fixture-pairing',
+      expiresAt: '2100-01-01T00:00:00.000Z',
+    }),
+  };
+  const easytier = {
+    child: null,
+    status: () => ({ owned: !!easytier.child }),
+    start: async () => { easytierStarts++; easytier.child = {}; },
+    stop: async () => { easytier.child = null; },
+  };
+  const manager = await createManager({ root, assets: decodeURIComponent(assets), port: 0, runtime, easytier, store });
+  t.after(() => manager.close());
+
+  const response = await fetch(new URL('/api/pairing', manager.url), {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + manager.token, 'content-type': 'application/json' },
+    body: JSON.stringify({ mode: 'bundled', apply: true, config }),
+  });
+  assert.equal(response.status, 200);
+  const pairing = await response.json();
+  assert.equal(pairing.networkMode, 'easytier');
+  assert.equal(pairing.easytier.dhcp, true);
+  assert.equal(runtimeStarts, 1);
+  assert.equal(easytierStarts, 1);
+  assert.equal((await store.load()).lanHost, offlineLanHost);
+});
+
 test('local admin rejects missing token, hostile origin, rebinding and oversized mutation', async t => {
   const root = await mkdtemp(join(tmpdir(), 'codex-lan-manager-'));
   const runtime = { status: () => ({ running: false }), stop: async () => {} };
@@ -125,6 +189,9 @@ test('local admin rejects missing token, hostile origin, rebinding and oversized
   assert.equal(rebinding, 403);
   const status = await (await fetch(origin + '/api/status', { headers: auth })).json();
   assert.equal(status.kind, 'codex-lan-manager'); assert.equal(status.config, null);
+  const chatStatus = await fetch(origin + '/chat-status.js');
+  assert.equal(chatStatus.status, 200); assert.match(chatStatus.headers.get('content-type'), /^text\/javascript/);
+  assert.match(await chatStatus.text(), /等待桌面状态快照/);
   assert.equal((await fetch(origin + '/api/config', { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ data: 'x'.repeat(66000) }) })).status, 413);
   assert.equal((await fetch(origin + '/api/anything', { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: '{}' })).status, 404);
   const html = await fetch(origin + '/'); assert.equal(html.status, 200); assert.ok(html.headers.get('content-security-policy').includes("script-src 'self'"));

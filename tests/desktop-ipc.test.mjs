@@ -111,6 +111,13 @@ test('does not silently recover or create another runtime when no desktop owner 
   await assert.rejects(client.discoverOwner('test-thread'), error => error.reason === 'no-client-found');
 });
 
+test('owner discovery uses the short readiness deadline instead of the general IPC timeout', async t => {
+  const {client}=await fixture(t,()=>{}, {timeoutMs:800,readinessTimeoutMs:60});
+  const started=Date.now();
+  await assert.rejects(client.discoverOwner('test-thread'),/thread-owner-discovery timeout/);
+  assert.ok(Date.now()-started<500);
+});
+
 test('rejects a settings response from the wrong target and expires missing responses', async t => {
   const { client } = await fixture(t, (request, send) => {
     if (request.method === 'thread-follower-read-model-settings') respond(request, send, { settings: {} }, 'wrong-owner');

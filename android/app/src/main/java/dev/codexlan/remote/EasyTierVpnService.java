@@ -75,7 +75,7 @@ public final class EasyTierVpnService extends VpnService {
                 JSONObject saved = new SecureSession(this, "easytier").load();
                 if (saved == null) throw new Exception();
                 boolean dhcp = saved.optBoolean("dhcp");
-                profile = new EasyTierProfile(saved.getString("name"), saved.optString("secret"), saved.getString(dhcp?"networkCidr":"cidr"), EasyTierProfile.updatedPeers(saved.getString("peers")),dhcp);
+                profile = new EasyTierProfile(saved.getString("name"), saved.optString("secret"), saved.getString(dhcp?"networkCidr":"cidr"), EasyTierProfile.updatedPeers(saved.getString("peers")),dhcp,saved.optBoolean("kcpProxy",true));
                 if (stopping) return;
                 // Never log config or native error strings: they may contain network credentials.
                 if (EasyTierJNI.INSTANCE.parseConfig(profile.toml()) != 0 || EasyTierJNI.INSTANCE.runNetworkInstance(profile.toml()) != 0) throw new Exception();

@@ -1,8 +1,10 @@
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
+import { access } from 'node:fs/promises';
 import { readJson } from './config.mjs';
 import { fileURLToPath } from 'node:url';
 import { startBackgroundTask } from './autostart.mjs';
+import { desktopVersion } from './version.mjs';
 export function dataRoot() {
   if (process.env.CODEX_LAN_DATA_DIR) return process.env.CODEX_LAN_DATA_DIR;
   if (!process.env.LOCALAPPDATA) throw Error('此插件需要 Windows 本地执行环境');
@@ -22,17 +24,50 @@ export function ensureManager(root = dataRoot()) {
   const pending = findOrStartManager(root).finally(() => starting.delete(root));
   starting.set(root, pending); return pending;
 }
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function managerStatus(endpoint) {
+  if (!endpoint) return null;
+  try {
+    const status = await adminCall(endpoint, '/api/status', undefined, 1500);
+    return status.kind === 'codex-lan-manager' ? status : null;
+  } catch { return null; }
+}
+async function waitForManagerExit(root, path, oldEndpoint) {
+  try { await adminCall(oldEndpoint, '/api/shutdown', {}, 5000); } catch {}
+  const lock = join(root, 'manager.lock');
+  let exitedAt = 0;
+  for (let i = 0; i < 120; i++) {
+    const [current, lockExists] = await Promise.all([
+      readJson(path, null),
+      access(lock).then(() => true, () => false),
+    ]);
+    if (current && current.token !== oldEndpoint.token) {
+      const replacement = await managerStatus(current);
+      if (replacement && (!desktopVersion || replacement.version === desktopVersion)) return current;
+    }
+    if (!lockExists && (!current || current.token !== oldEndpoint.token)) {
+      if (!exitedAt) exitedAt = Date.now();
+      if (Date.now() - exitedAt >= 750) return current;
+    } else exitedAt = 0;
+    await delay(250);
+  }
+  throw Error('旧版手机连接后台仍在退出；为避免端口冲突，暂未启动另一版本，请稍后重试');
+}
 async function findOrStartManager(root) {
   const path = join(root, 'manager.local.json');
   let endpoint = await readJson(path, null);
-  const available = endpoint => endpoint && adminCall(endpoint, '/api/status', undefined, 1500).then(value => value.kind === 'codex-lan-manager', () => false);
+  const status = await managerStatus(endpoint);
+  const isCurrent = value => value?.kind === 'codex-lan-manager' && (!desktopVersion || value.version === desktopVersion);
+  if (status && isCurrent(status)) return endpoint;
+  if (status) endpoint = await waitForManagerExit(root, path, endpoint);
+  const available = async value => isCurrent(await managerStatus(value));
   if (await available(endpoint)) return endpoint;
   if (!await startBackgroundTask(root)) {
     const child = spawn(process.execPath, [fileURLToPath(new URL('./daemon.mjs', import.meta.url)), '--data', root], { detached: true, windowsHide: true, stdio: 'ignore', env: process.env });
     child.on('error', () => {}); child.unref();
   }
   for (let i = 0; i < 80; i++) {
-    await new Promise(resolve => setTimeout(resolve, 250)); endpoint = await readJson(path, null);
+    await delay(250); endpoint = await readJson(path, null);
     if (await available(endpoint)) return endpoint;
   }
   throw Error('后台启动失败，请检查管理端口占用或用启动脚本查看错误');

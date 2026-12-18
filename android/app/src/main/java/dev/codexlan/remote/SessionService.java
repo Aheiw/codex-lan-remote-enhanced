@@ -17,6 +17,7 @@ public final class SessionService extends Service {
     static final String UPDATE = "dev.codexlan.remote.STATE_CHANGED";
     static final String USAGE_UPDATE = "dev.codexlan.remote.USAGE_CHANGED";
     static final String ACTION_REFRESH_CATALOG = "refresh-catalog";
+    static final String ACTION_RESUME_NETWORK = "resume-network";
     static final String ACTION_THREAD_REMOVED = "thread-removed";
     static final String ACTION_THREAD_RENAMED = "thread-renamed";
     static final String ACTION_THREAD_CREATED = "thread-created";
@@ -30,6 +31,11 @@ public final class SessionService extends Service {
     static volatile String message = "尚未连接";
     static volatile boolean foreground;
     static volatile boolean waitingOnNatPiercePage;
+    static String liveSyncWaitSuffix(JSONObject thread) {
+        if (thread == null || !"snapshot".equals(thread.optString("liveSyncStage"))) return "";
+        long waitMs = thread.optLong("liveSyncWaitMs", -1);
+        return waitMs >= 1000 ? "，已等待 " + (waitMs / 1000) + " 秒" : "";
+    }
     private final ReconnectPolicy recovery = new ReconnectPolicy();
     private final Object wakeLock = new Object();
     private volatile boolean awaitingTunnel;
@@ -40,6 +46,7 @@ public final class SessionService extends Service {
     private volatile String recoveredSelectionFrom = "";
     private volatile long refreshVersion;
     private volatile RemoteApi api;
+    private LiveSyncBridge liveSync;
     private HistoryCache cache;
     private final ExecutorService cacheWorker=Executors.newSingleThreadExecutor();
     private final java.util.concurrent.atomic.AtomicBoolean cacheWriting=new java.util.concurrent.atomic.AtomicBoolean();
@@ -75,13 +82,35 @@ public final class SessionService extends Service {
         JSONObject thread = selectedThread(state);
         if (thread == null) {
             setConnecting(catalogSynced ? "已连接电脑，正在等待所选聊天…" : "已连接电脑，正在同步会话列表…");
-        } else if (!historyReady(thread)) {
-            setConnecting("已连接电脑，正在同步所选聊天历史…");
-        } else if (!thread.optBoolean("ready")) {
-            setConnecting("已连接电脑，正在等待桌面聊天就绪…");
-        } else {
+        } else if (thread.optBoolean("ready")) {
             phase = ConnectionPhase.CONNECTED;
             syncConnectedMessage();
+        } else {
+            String status = thread.optString("liveSyncStatus");
+            String stage = thread.optString("liveSyncStage");
+            if ("retrying".equals(status)) {
+                int attempts = thread.optInt("liveSyncAttempts");
+                String retry = attempts > 0 ? "（第 " + attempts + " 次重试）" : "";
+                if ("bridge".equals(stage)) setConnecting("网关已连接，正在重试初始化桌面实时桥" + retry + "…");
+                else if ("owner".equals(stage)) setConnecting("已连接电脑，正在重试定位桌面聊天" + retry + "…");
+                else if ("follow".equals(stage)) setConnecting("已连接电脑，正在重试建立实时订阅" + retry + "…");
+                else if ("snapshot".equals(stage)) setConnecting("已连接电脑，正在重试读取聊天状态" + liveSyncWaitSuffix(thread) + retry + "…");
+                else setConnecting("已连接电脑，正在等待桌面实时状态" + retry + "…");
+            } else if ("disconnected".equals(status)) {
+                setConnecting("桌面实时连接中断，正在重连…");
+            } else if ("bridge".equals(stage)) {
+                setConnecting("网关已连接，正在初始化桌面实时桥…");
+            } else if ("owner".equals(stage)) {
+                setConnecting("已连接电脑，正在定位所选桌面聊天…");
+            } else if ("follow".equals(stage)) {
+                setConnecting("已定位聊天，正在建立桌面实时订阅…");
+            } else if ("snapshot".equals(stage)) {
+                setConnecting("实时订阅已建立，正在等待桌面聊天状态快照" + liveSyncWaitSuffix(thread) + "…");
+            } else if (!historyReady(thread)) {
+                setConnecting("已连接电脑，正在同步所选聊天历史…");
+            } else {
+                setConnecting("历史记录已同步，正在等待桌面实时状态…");
+            }
         }
     }
     private void saveHistory(){
@@ -114,10 +143,8 @@ public final class SessionService extends Service {
         refreshVersion++;
         catalogSynced=false;
         catalogFetchedAt=0;
-        phase=ConnectionPhase.CONNECTING;
-        message="网络变化，正在重新连接电脑…";
+        // Link properties can change while the same desktop is still reachable.
         cancelReads();
-        broadcast();
     }};
     private android.net.ConnectivityManager.NetworkCallback networkCallback;
     @Override public void onCreate(){
@@ -147,12 +174,13 @@ public final class SessionService extends Service {
             boolean initialStart = !started;
             boolean manualSwitch = "switch-address".equals(intent.getAction());
             boolean refresh = "refresh".equals(intent.getAction());
+            boolean resumeNetwork = ACTION_RESUME_NETWORK.equals(intent.getAction());
             if(started) {
                 JSONObject saved=new SecureSession(this).load();
                 if(saved==null || !api.fingerprint.equals(saved.optString("fingerprint")))throw new Exception("切换地址需要相同电脑身份");
-                if(refresh || manualSwitch || !ConnectionProfile.matches(saved,api.address,api.fingerprint,api.token)){
+                if(refresh || manualSwitch || resumeNetwork || !ConnectionProfile.matches(saved,api.address,api.fingerprint,api.token)){
                     RemoteApi replacement=new RemoteApi(saved.getString("address"),saved.getString("fingerprint"),saved.getString("token"));
-                    api=replacement;
+                    replaceRoute(replacement);
                     synchronized (stateLock) { latest = MobileState.offline(latest); }
                     refreshVersion++;
                     catalogSynced=false;
@@ -175,6 +203,11 @@ public final class SessionService extends Service {
                 if (Build.VERSION.SDK_INT >= 34) startForeground(8, notifications.background(), ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
                 else startForeground(8, notifications.background());
                 started = true;
+                String pin = getString(R.string.live_sync_certificate);
+                if (!pin.isEmpty() && pin.equals(api.fingerprint)) {
+                    liveSync = new LiveSyncBridge(pin, () -> api);
+                    liveSync.start();
+                }
                 phase = ConnectionPhase.CONNECTING;
                 message = "正在连接电脑…";
                 connectionAnnounced = false;
@@ -257,14 +290,14 @@ public final class SessionService extends Service {
                 usageFetchedAt = 0;
                 if (api != null && !stopped) refreshUsage(api);
             }
-            if (manualSwitch || refresh) {
-                if (manualSwitch && !intent.getBooleanExtra("automatic",false)) {
+            if (manualSwitch || refresh || resumeNetwork) {
+                if (resumeNetwork || manualSwitch && !intent.getBooleanExtra("automatic",false)) {
                     recovery.reset();
                     syncFailures=0;
                 }
-                if (manualSwitch) awaitingTunnel = false;
+                if (manualSwitch || resumeNetwork) awaitingTunnel = false;
                 usageFetchedAt = 0;
-                setConnecting(manualSwitch ? "电脑验证通过，正在同步会话…" : "正在检查上次的连接…");
+                setConnecting(manualSwitch ? "电脑验证通过，正在同步会话…" : resumeNetwork ? "正在恢复网络并同步会话…" : "正在同步会话…");
             }
             if (beforeRefresh!=refreshVersion) cancelReads();
             if (initialStart) worker.execute(this::poll);
@@ -324,7 +357,7 @@ public final class SessionService extends Service {
     private boolean canRebuild(RemoteApi owner, long epoch, String mode) {
         if (!(foreground || (waitingOnNatPiercePage && "natpierce".equals(mode)))
                 || stopped || owner != api || epoch != refreshVersion || PairingCoordinator.busy()
-                || !NetworkSettings.canRestore(this, mode)) return false;
+                || owner.hasActiveUploads() || !NetworkSettings.canRestore(this, mode)) return false;
         try {
             JSONObject saved = new SecureSession(this).load();
             if (!ConnectionProfile.matches(saved,owner.address,owner.fingerprint,owner.token)) return false;
@@ -336,20 +369,24 @@ public final class SessionService extends Service {
     }
 
     private void releaseTunnel(RemoteApi owner, long epoch, String mode) {
-        if (!canRebuild(owner, epoch, mode)) return;
-        boolean nat = "natpierce".equals(mode);
-        if (nat && !NatPierceVpnService.isRestoring() && !NatPierceVpnService.verifiedAddress(owner.address)) return;
-        awaitingTunnel = true;
-        setConnecting("连接失败，正在断开旧连接…");
-        if (nat) NatPierceVpnService.disconnect(this);
-        else EasyTierVpnService.disconnect(this);
-        tunnelWaitStarted = 0;
+        owner.rebuildWhenUploadsIdle(() -> {
+            if (!canRebuild(owner, epoch, mode)) return false;
+            boolean nat = "natpierce".equals(mode);
+            if (nat && !NatPierceVpnService.isRestoring() && !NatPierceVpnService.verifiedAddress(owner.address)) return false;
+            awaitingTunnel = true;
+            setConnecting("连接失败，正在断开旧连接…");
+            if (nat) NatPierceVpnService.disconnect(this);
+            else EasyTierVpnService.disconnect(this);
+            tunnelWaitStarted = 0;
+            return true;
+        });
     }
 
     /** Only the poll worker initiates automatic VPN starts. Never overlap shutdown and startup. */
     private boolean networkReady(RemoteApi owner, long epoch) throws Exception {
         String mode = savedMode();
         if ("lan".equals(mode)) {
+            owner.uploadNetworkReady();
             awaitingTunnel = false;
             tunnelWaitStarted = 0;
             return true;
@@ -357,6 +394,7 @@ public final class SessionService extends Service {
         boolean nat = "natpierce".equals(mode);
         String name = nat ? "皎月连" : "EasyTier";
         if (!NetworkSettings.canRestore(this,mode)) {
+            owner.uploadNetworkReady();
             setConnecting(name + "已暂停，请手动连接");
             return false;
         }
@@ -378,14 +416,25 @@ public final class SessionService extends Service {
             }
             tunnelWaitStarted = 0;
             awaitingTunnel = false;
+            owner.uploadNetworkReady();
             return true;
         }
         // A saved virtual address can also be reached through an external VPN.
         JSONObject config = new SecureSession(this,mode).load();
-        if (config == null || (nat && config.optString("target").isEmpty() && !config.has("verifiedTarget"))) return true;
+        if (config == null || (nat && config.optString("target").isEmpty() && !config.has("verifiedTarget"))) {
+            owner.uploadNetworkReady();
+            return true;
+        }
         if (!(foreground || (nat && waitingOnNatPiercePage)) || PairingCoordinator.busy()) return false;
         if (recovery.exhausted()) {
+            if ("easytier".equals(mode)) {
+                setConnecting("EasyTier 多次连接未成功，30 秒后自动重试…");
+                waitForRetry(epoch, 30000);
+                if (!stopped && owner == api && epoch == refreshVersion) recovery.reset();
+                return false;
+            }
             NetworkSettings.pauseVpn(this,mode);
+            owner.uploadNetworkReady();
             setConnecting(name + "已重试 3 次，自动重连已停止");
             return false;
         }
@@ -436,7 +485,7 @@ public final class SessionService extends Service {
                     synchronized (NetworkSettings.class) {
                         if (!canRecoverLan(owner, epoch)) return false;
                         NetworkSettings.saveVerified(this, owner, candidate, "lan");
-                        api = candidate;
+                        replaceRoute(candidate);
                         refreshVersion++;
                     }
                     message = "已找回局域网电脑，正在同步…";
@@ -558,7 +607,23 @@ public final class SessionService extends Service {
                 if(MobileState.pollObsolete(epoch,refreshVersion,requestedSelection,selection,owner==api)){version="";opened="";continue;}
                 boolean transportFailed = ReconnectPolicy.transportFailed(error);
                 String mode = savedMode();
+                if (transportFailed && owner.hasActiveUploads()) {
+                    // A failed state poll must not tear down the tunnel carrying an original file.
+                    setConnecting("原图传输中，正在重试同步…");
+                    version = "";
+                    opened = "";
+                    waitForRetry(epoch, ReconnectPolicy.lanDelay(1));
+                    continue;
+                }
                 syncFailures++;
+                if (transportFailed && syncFailures == 1 && phase == ConnectionPhase.CONNECTED
+                        && latest != null && latest.optBoolean("online")) {
+                    // Retry on a fresh read channel before dropping a verified session.
+                    version = "";
+                    opened = "";
+                    waitForRetry(epoch, ReconnectPolicy.lanDelay(1));
+                    continue;
+                }
                 if (transportFailed && "lan".equals(mode)) {
                     if (syncFailures > 1 && syncFailures <= ReconnectPolicy.LIMIT && tryRememberedAddress(owner,epoch)) {
                         version="";opened="";continue;
@@ -566,8 +631,12 @@ public final class SessionService extends Service {
                 }
                 if(MobileState.pollObsolete(epoch,refreshVersion,requestedSelection,selection,owner==api)||stopped)continue;
                 try { synchronized(stateLock){latest=MobileState.offline(latest);}notifications.disconnected(); } catch (Exception ignored) {}
-                phase = ConnectionPhase.ERROR; connectionAnnounced=false; message = ConnectionFailure.describe(error);NatPierceVpnService.syncState(owner.address,false,message); broadcast();
+                connectionAnnounced = false;
+                String failure = ConnectionFailure.describe(error);
+                NatPierceVpnService.syncState(owner.address, false, failure);
                 if (syncFailures > ReconnectPolicy.LIMIT) {
+                    phase = ConnectionPhase.ERROR;
+                    message = failure;
                     if (!"lan".equals(mode)) NetworkSettings.pauseVpn(this, mode);
                     message += " · 已重试 3 次，请手动重新连接";
                     broadcast();
@@ -575,8 +644,14 @@ public final class SessionService extends Service {
                     version = ""; opened = "";
                     continue;
                 }
+                if (transportFailed) {
+                    setConnecting("正在重新连接电脑… " + syncFailures + "/" + ReconnectPolicy.LIMIT);
+                } else {
+                    phase = ConnectionPhase.ERROR;
+                    message = failure;
+                    broadcast();
+                }
                 if (transportFailed && "easytier".equals(mode) && EasyTierVpnService.isReady() && syncFailures <= 2) {
-                    setConnecting("正在等待 EasyTier 电脑响应… " + syncFailures + "/" + ReconnectPolicy.LIMIT);
                     waitForRetry(epoch, ReconnectPolicy.lanDelay(syncFailures));
                     version = "";
                     opened = "";
@@ -588,7 +663,7 @@ public final class SessionService extends Service {
                         RemoteApi fresh = new RemoteApi(owner.address,owner.fingerprint,owner.token);
                         synchronized (stateLock) {
                             if (stopped || owner != api || epoch != refreshVersion) continue;
-                            api = fresh;
+                            replaceRoute(fresh);
                             catalogSynced = false;
                             catalogFetchedAt = 0;
                             usageFetchedAt = 0;
@@ -599,7 +674,6 @@ public final class SessionService extends Service {
                 long delay = transportFailed && foreground ? 650 : 2000;
                 if (transportFailed && "lan".equals(mode)) delay = Math.max(delay, ReconnectPolicy.lanDelay(syncFailures));
                 waitForRetry(epoch, delay);
-                if (!stopped && epoch == refreshVersion && !awaitingTunnel) setConnecting("连接失败，正在重新验证电脑…");
                 version = ""; opened = "";
             } finally { synchronized(pollLock){if(pollApi==polling)pollApi=null;}if(polling!=null)polling.cancel(); }
         }
@@ -652,7 +726,15 @@ public final class SessionService extends Service {
             }
         });
     }
+    private void replaceRoute(RemoteApi next) {
+        RemoteApi previous = api;
+        api = next;
+        if (liveSync != null && !previous.address.equals(next.address)) liveSync.routeChanged();
+    }
+
     @Override public void onDestroy() {
+        if (api != null) api.uploadNetworkReady();
+        if (liveSync != null) liveSync.close();
         networkHandler.removeCallbacks(networkChanged);
         try{if(networkCallback!=null)getSystemService(android.net.ConnectivityManager.class).unregisterNetworkCallback(networkCallback);}catch(Exception ignored){}
         stopped = true;cancelPoll(); if (api != null) api.cancel(); if (notifications != null) notifications.disconnected();

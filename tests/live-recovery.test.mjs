@@ -6,6 +6,194 @@ import { turnTimeline } from '../server/turn-timeline.mjs';
 import { summarizeThread } from '../server/thread-state.mjs';
 import { findChatFile } from '../server/chat-files.mjs';
 
+test('modern desktop publishes live readiness before slow canonical history loads', async t => {
+  const client=new ModernDesktopClient({timeoutMs:1000,readinessTimeoutMs:150});
+  t.after(()=>client.close());
+  client.initialized=true;
+  const httpCalls=[],rpcCalls=[];
+  client.http=async(...args)=>{httpCalls.push(args);await new Promise(resolve=>setTimeout(resolve,25));return{};};
+  client.rpc=async(method,params,timeout)=>{
+    rpcCalls.push({method,params,timeout});
+    if(method==='thread/read'){await new Promise(resolve=>setTimeout(resolve,20));return{thread:{id:'chat',cwd:'D:/project',status:{type:'unloaded'}}};}
+    if(method==='thread/resume')return{thread:{id:'chat',cwd:'D:/project',status:{type:'loaded'}}};
+    if(method==='thread/turns/list')return new Promise(()=>{});
+    throw Error('unexpected RPC '+method);
+  };
+  let initial;
+  client.once('threadState',event=>{initial=event;});
+  await client.followThread('chat');
+  assert.equal(initial.conversationId,'chat');
+  assert.equal(initial.change.conversationState.turns.length,0);
+  assert.equal(initial.change.conversationState.canonicalWindow,undefined);
+  assert.equal(httpCalls[0][2].extraTimeoutMs,0);
+  assert.ok(httpCalls[0][2].timeoutMs<=150);
+  assert.equal(rpcCalls[0].method,'thread/read');
+  assert.equal(rpcCalls[0].timeout.extraTimeoutMs,0);
+  assert.ok(rpcCalls[0].timeout.timeoutMs<httpCalls[0][2].timeoutMs);
+  assert.equal(rpcCalls[1].method,'thread/resume');
+  assert.ok(rpcCalls[1].timeout.timeoutMs<rpcCalls[0].timeout.timeoutMs);
+  assert.equal(rpcCalls[2].method,'thread/turns/list');
+});
+
+test('modern desktop replays watched events received before the initial thread read finishes', async t => {
+  const client=new ModernDesktopClient({timeoutMs:1000,readinessTimeoutMs:1000});
+  t.after(()=>client.close());
+  client.initialized=true;
+  let releaseRead, readStarted;
+  const waitingRead=new Promise(resolve=>{readStarted=resolve;});
+  client.http=async route=>{
+    if(route==='/watch')return{};
+    if(route.startsWith('/events?'))return{
+      cursor:1,
+      events:[
+        {method:'turn/started',params:{threadId:'chat',turn:{id:'turn-1',status:'inProgress',items:[]}}},
+        {method:'item/started',params:{threadId:'chat',turnId:'turn-1',item:{id:'message-1',type:'agentMessage'}}},
+        {method:'item/agentMessage/delta',params:{threadId:'chat',turnId:'turn-1',itemId:'message-1',delta:'received during read'}},
+      ],
+    };
+    if(route==='/health')return{ready:true};
+    throw Error('unexpected HTTP route '+route);
+  };
+  client.rpc=async method=>{
+    if(method==='thread/read'){
+      readStarted();
+      return new Promise(resolve=>{releaseRead=resolve;});
+    }
+    if(method==='thread/turns/list')return new Promise(()=>{});
+    throw Error('unexpected RPC '+method);
+  };
+
+  const published=new Promise(resolve=>client.once('threadState',resolve));
+  const following=client.followThread('chat');
+  await waitingRead;
+  await client.poll();
+  releaseRead({thread:{id:'chat',status:{type:'loaded'}}});
+  await following;
+
+  const event=await published;
+  const [turn]=event.change.conversationState.turns;
+  assert.equal(turn.turnId,'turn-1');
+  assert.equal(turn.status,'inProgress');
+  assert.equal(turn.items[0].text,'received during read');
+});
+
+test('unfollow invalidates an in-flight watch before it can restore subscription state', async t => {
+  const client=new ModernDesktopClient({descriptorPath:'unused'});
+  t.after(()=>client.close());
+  client.initialized=true;
+  let releaseWatch,watchStartedResolve;
+  const watchStarted=new Promise(resolve=>{watchStartedResolve=resolve;});
+  const watchCalls=[];
+  client.http=async(route,body)=>{
+    assert.equal(route,'/watch');
+    watchCalls.push(body.following);
+    if(body.following){
+      watchStartedResolve();
+      await new Promise(resolve=>{releaseWatch=resolve;});
+    }
+    return{};
+  };
+  client.rpc=async()=>assert.fail('stale watch must not read a thread');
+
+  const following=client.followThread('chat');
+  await watchStarted;
+  client.unfollowThread('chat');
+  releaseWatch();
+  await following;
+
+  assert.deepEqual(watchCalls,[true,false,false]);
+  assert.equal(client.watching.has('chat'),false);
+  assert.equal(client.states.has('chat'),false);
+});
+
+test('a stale history refresh cannot overwrite a replacement chat state',async t=>{
+  const client=new ModernDesktopClient({descriptorPath:'unused'});
+  t.after(()=>client.close());
+  const oldState={turns:[]},newState={turns:[]};
+  client.states.set('chat',oldState);
+  let releaseOld,oldStartedResolve,calls=0;
+  const oldStarted=new Promise(resolve=>{oldStartedResolve=resolve;});
+  client.rpc=async method=>{
+    if(method==='thread/turns/list'){
+      if(++calls===1){
+        oldStartedResolve();
+        return new Promise(resolve=>{releaseOld=resolve;});
+      }
+      return{data:[{id:'new-turn',status:'completed',items:[]}]};
+    }
+    if(method==='thread/queue/list')return{data:[]};
+    throw Error('unexpected RPC '+method);
+  };
+
+  const oldRefresh=client.refresh('chat');
+  await oldStarted;
+  client.unfollowThread('chat');
+  client.states.set('chat',newState);
+  await client.refresh('chat');
+  assert.equal(newState.turns[0].turnId,'new-turn');
+
+  releaseOld({data:[{id:'old-turn',status:'completed',items:[]}]});
+  await oldRefresh;
+  assert.equal(newState.turns[0].turnId,'new-turn');
+  assert.equal(calls,2);
+});
+
+test('resume does not publish readiness when the desktop still reports an unloaded thread',async t=>{
+  const client=new ModernDesktopClient({descriptorPath:'unused'});
+  t.after(()=>client.close());
+  client.initialized=true;
+  client.http=async()=>({});
+  const calls=[];
+  client.rpc=async method=>{
+    calls.push(method);
+    return{thread:{id:'chat',status:{type:'unloaded'}}};
+  };
+  let published=false;
+  client.on('threadState',()=>{published=true;});
+
+  await assert.rejects(client.followThread('chat'),/仍未加载/);
+  assert.deepEqual(calls,['thread/read','thread/resume']);
+  assert.equal(published,false);
+  assert.equal(client.states.has('chat'),false);
+});
+
+test('a slow initial desktop read can finish before readiness retries', async t => {
+  let client;
+  const bridge=new DesktopBridge([{id:'chat'}], {
+    clientFactory:options=>{
+      client=new ModernDesktopClient(options);
+      client.connect=async()=>{client.initialized=true;};
+      client.http=async route=>{
+        assert.equal(route,'/watch');
+        return {};
+      };
+      client.rpc=async(method,params,timeout)=>{
+        if(method==='thread/read'){
+          const responseTimeMs=2800;
+          if(timeout.timeoutMs<responseTimeMs){
+            await new Promise(resolve=>setTimeout(resolve,timeout.timeoutMs));
+            throw Error('readiness timeout');
+          }
+          await new Promise(resolve=>setTimeout(resolve,responseTimeMs));
+          return{thread:{id:'chat',cwd:'D:/project',status:{type:'loaded'}}};
+        }
+        if(method==='thread/turns/list')return{data:[]};
+        if(method==='thread/queue/list')return{data:[]};
+        throw Error('unexpected RPC '+method);
+      };
+      return client;
+    },
+  });
+  t.after(()=>bridge.close());
+
+  await bridge.connect();
+
+  assert.ok(client.readinessTimeoutMs>2800);
+  assert.equal(bridge.thread('chat').ready,true);
+  assert.equal(bridge.thread('chat').liveSyncStatus,'ready');
+  assert.equal(bridge.thread('chat').liveSyncAttempts,0);
+});
+
 test('parallel commands keep the running row until the matching result arrives', () => {
   const state={turns:[]};
   for (const id of ['first','second']) {

@@ -6,7 +6,20 @@ $taskInput = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $taskCert = $null
 try {
     $taskStage = 'create-user-certificate'
-    $taskCert = New-SelfSignedCertificate -Subject 'CN=Codex LAN Remote' -DnsName 'codex-lan.local' -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 3072 -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(5)
+    $taskCertParameters = @{
+        Subject = 'CN=Codex LAN Remote'
+        CertStoreLocation = 'Cert:\CurrentUser\My'
+        KeyAlgorithm = 'RSA'
+        KeyLength = 3072
+        KeyExportPolicy = 'Exportable'
+        NotAfter = (Get-Date).AddYears(5)
+    }
+    if ($taskInput.testIpAddress) {
+        $taskCertParameters.TextExtension = @("2.5.29.17={text}DNS=codex-lan.local&IPAddress=$($taskInput.testIpAddress)")
+    } else {
+        $taskCertParameters.DnsName = 'codex-lan.local'
+    }
+    $taskCert = New-SelfSignedCertificate @taskCertParameters
     $taskPassword = ConvertTo-SecureString -String $taskInput.password -AsPlainText -Force
     $taskStage = 'export-pfx'
     Export-PfxCertificate -Cert $taskCert -FilePath $taskInput.pfx -Password $taskPassword -CryptoAlgorithmOption AES256_SHA256 | Out-Null

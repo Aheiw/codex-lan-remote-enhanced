@@ -45,18 +45,25 @@ jobs:
             -PcodexSigningKey="$GITHUB_WORKSPACE/.local/secrets/android-debug.keystore" \
             -PcodexTestAbi=arm64-v8a \
             testDebugUnitTest assembleDebug
-      - name: Verify APK package and checksum
+      - name: Verify APK identity and record source
         shell: bash
         run: |
           set -euo pipefail
           apk="$GITHUB_WORKSPACE/.local/android-build/app/outputs/apk/debug/app-debug.apk"
           test -s "$apk"
-          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk" | grep -F "package: name='dev.codexlan.remote.render'"
-          sha256sum "$apk"
+          badging="$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk")"
+          printf '%s\n' "$badging" | grep -F "package: name='dev.codexlan.remote.render' versionCode='70' versionName='0.5.0-render.38'"
+          apk_sha="$(sha256sum "$apk" | cut -d ' ' -f 1)"
+          info="$GITHUB_WORKSPACE/.local/android-build/build-info.txt"
+          printf 'source_sha=%s\npackage=dev.codexlan.remote.render\nversion_code=70\nversion_name=0.5.0-render.38\napk_sha256=%s\n' \
+            "$GITHUB_SHA" "$apk_sha" > "$info"
+          cat "$info"
       - uses: actions/upload-artifact@v4
         with:
           name: codex-lan-remote-enhanced-android-${{ github.sha }}
-          path: .local/android-build/app/outputs/apk/debug/app-debug.apk
+          path: |
+            .local/android-build/app/outputs/apk/debug/app-debug.apk
+            .local/android-build/build-info.txt
           if-no-files-found: error
           retention-days: 1
   node-tests:
@@ -70,6 +77,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Install Node dependencies
+        run: npm ci
       - name: Test source and validate PowerShell
         shell: pwsh
         run: |

@@ -4,9 +4,9 @@
 
 基于 [fabulouszcc/codex-lan-remote v0.5.0](https://github.com/fabulouszcc/codex-lan-remote) 的非官方增强版本，保留原项目出处与历史。Android 与 Windows 必须配套使用本增强版；新版桌面还需要 Codex++ 实时聊天兼容桥。
 
-**[下载安装包](https://github.com/Aheiw/codex-lan-remote-enhanced/releases/tag/v0.5.0-render.25)** · [完整安装与配置](docs/CONFIGURATION.md) · [自行编译](docs/BUILD.md) · [来源与组件声明](NOTICE.md)
+**[当前公开版 render.25](https://github.com/Aheiw/codex-lan-remote-enhanced/releases/tag/v0.5.0-render.25)** · [完整安装与配置](docs/CONFIGURATION.md) · [自行编译](docs/BUILD.md) · [版本与接手说明](docs/HANDOFF.md) · [来源与组件声明](NOTICE.md)
 
-> render.25 支持局域网、皎月连和 EasyTier 一键连接，新增聊天文件下载进度、命令实时输出和消息编辑。建议同时升级手机与电脑插件，安装步骤见[配置指南](docs/CONFIGURATION.md)。
+> render.25 是目前公开的 Android 版本。当前源码另维护桌面插件 `0.5.0-render.40` 与 Android `0.5.0-render.38` 两条独立版本线；`.38` 是 Actions 测试构建，不代表已发布版本。版本来源、构建和取包方式见[接手说明](docs/HANDOFF.md)。
 
 ## 下载什么
 
@@ -41,6 +41,9 @@
 | --- | --- |
 | 「＋」附件入口 | 输入框最左侧选择图片或任意类型文件；多选、文件信息、图片缩略图、移除、上传进度与重试 |
 | 附件发送 | 不设附件数量、单文件大小和累计上传空间的固定上限；支持只发附件、随文字发送、插话和排队，草稿按电脑与会话保存 |
+| 原图上传与恢复 | 图片按原始字节发送；显示连接、发送、回执阶段与耗时，失败可重试；连接恢复不清除待发送文件 |
+| 聊天状态 | 会话列表显示工作中的动态状态、已完成未读标记和当前模型；桌面桥展示就绪阶段与重试状态 |
+| 文件夹附件 | 可选择文件夹并保留相对路径；电脑端按授权路径接收，不覆盖来源文件 |
 | 模型接收 | PNG / JPEG / GIF / WebP 作为原生图片输入；其他文件保持原始字节存到电脑，随消息提供明确文件路径 |
 | Markdown | 标题、列表、任务列表、引用、表格、链接、粗斜体、删除线，宽表格可横向滚动 |
 | LaTeX | 行内与块级公式、矩阵、多行公式、math / latex / tex 围栏；流式半截公式保留原文，完成后渲染 |
@@ -73,4 +76,14 @@
 
 ## 开发
 
-Node 24；Android 构建使用已有 JDK、SDK 和 Gradle，不自动下载安装编译工具。构建、离线缓存复用、签名和 Windows 打包命令见 [BUILD.md](docs/BUILD.md)。GitHub Actions 检查源码测试，不会自动覆盖 Release。
+Node 24；本地 Android 构建使用已有 JDK、SDK 和 Gradle，不自动下载安装编译工具。构建、签名和 Windows 打包命令见 [BUILD.md](docs/BUILD.md)。
+
+干净检出后运行 Node 测试：
+
+```powershell
+npm ci
+$env:CODEX_LAN_TEST_KEYTOOL = Join-Path $env:JAVA_HOME 'bin\keytool.exe'
+npm test
+```
+
+推送分支、创建 PR 或在 Actions 手动运行 `Verify enhanced source`，会执行 Node 与 Android 单元测试，并在 Ubuntu 24.04 构建、核验 Android 测试 APK。到该 run 的 **Artifacts** 下载 `codex-lan-remote-enhanced-android-<commit-sha>`，内含 APK 和 `build-info.txt`（源码 SHA、包名、版本与 APK SHA-256），保留 1 天。它不会自动覆盖 Release；版本对照与待办见 [HANDOFF](docs/HANDOFF.md)。

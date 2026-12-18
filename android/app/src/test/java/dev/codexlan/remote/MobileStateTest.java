@@ -186,6 +186,20 @@ public class MobileStateTest {
         assertEquals(1,sent.project(before).getJSONArray("confirmedMessages").length());assertEquals(2,ChatRows.build(sent.project(before)).size());
         assertEquals(0,sent.project(echoThread("old","new")).getJSONArray("confirmedMessages").length());assertEquals(2,ChatRows.build(sent.project(echoThread("old","new"))).size());
     }
+    @Test public void sentImagesStayVisibleUntilDesktopEchoArrives() throws Exception {
+        SentMessages sent = new SentMessages();
+        JSONObject before = echoThread("old");
+        JSONArray files = new JSONArray().put(new JSONObject().put("name", "图.png").put("pendingSync", true));
+        sent.accepted("chat", "op", "same", SentMessages.users(before).keySet(), files);
+        JSONObject echo = ChatRows.build(sent.project(before)).get(1).data;
+        assertEquals("图.png", echo.getJSONArray("files").getJSONObject(0).getString("name"));
+        JSONObject synced = echoThread("old", "new");
+        synced.getJSONArray("turns").getJSONObject(0).getJSONArray("timeline").getJSONObject(1)
+            .put("files", new JSONArray().put(new JSONObject().put("id", "desktop")));
+        var rows = ChatRows.build(sent.project(synced));
+        assertEquals(2, rows.size());
+        assertEquals("desktop", rows.get(1).data.getJSONArray("files").getJSONObject(0).getString("id"));
+    }
     @Test public void fileWrappedUserMessagesReconcileAcknowledgedSends()throws Exception{
         SentMessages sent=new SentMessages();sent.accepted("chat","upload-op","看附件",SentMessages.users(echoThread("old")).keySet());
         JSONObject thread=echoThread("old","new");thread.getJSONArray("turns").getJSONObject(0).getJSONArray("timeline").getJSONObject(1).put("text","# Files mentioned by the user:\n\n## data.bin: /uploaded/data.bin\n\n## My request:\n看附件");
@@ -250,6 +264,27 @@ public class MobileStateTest {
         JSONObject current=state("inProgress","",true),thread=current.getJSONArray("threads").getJSONObject(0);thread.put("metadataOnly",true);
         JSONObject stored=new JSONObject(thread.toString());stored.put("ready",false).getJSONArray("turns").getJSONObject(0).put("status","completed").put("input","stored content");
         JSONObject merged=MobileState.mergeHistory(current,stored).getJSONArray("threads").getJSONObject(0);assertTrue(merged.getBoolean("ready"));assertEquals("inProgress",merged.getJSONArray("turns").getJSONObject(0).getString("status"));assertEquals("stored content",merged.getJSONArray("turns").getJSONObject(0).getString("input"));
+    }
+    @Test public void historyMergeRetainsLiveSyncDiagnosticsBeforeChatIsReady()throws Exception{
+        JSONObject live=new JSONObject().put("id","chat").put("ready",false).put("historyReady",false)
+            .put("liveSyncStatus","retrying").put("liveSyncStage","snapshot").put("liveSyncAttempts",2).put("liveSyncWaitMs",12800)
+            .put("turns",new JSONArray());
+        JSONObject history=new JSONObject().put("id","chat").put("ready",false).put("historyReady",true)
+            .put("turns",new JSONArray()).put("name","Stored chat");
+        JSONObject merged=MobileState.mergeHistory(
+            new JSONObject().put("threads",new JSONArray().put(live)),
+            history
+        ).getJSONArray("threads").getJSONObject(0);
+        assertEquals("retrying",merged.getString("liveSyncStatus"));
+        assertEquals("snapshot",merged.getString("liveSyncStage"));
+        assertEquals(2,merged.getInt("liveSyncAttempts"));
+        assertEquals(12800,merged.getLong("liveSyncWaitMs"));
+        assertEquals("Stored chat",merged.getString("name"));
+    }
+    @Test public void liveSyncWaitIsShownOnlyWhileWaitingForSnapshot()throws Exception{
+        assertEquals("，已等待 12 秒",SessionService.liveSyncWaitSuffix(new JSONObject().put("liveSyncStage","snapshot").put("liveSyncWaitMs",12800)));
+        assertEquals("",SessionService.liveSyncWaitSuffix(new JSONObject().put("liveSyncStage","follow").put("liveSyncWaitMs",12800)));
+        assertEquals("",SessionService.liveSyncWaitSuffix(new JSONObject().put("liveSyncStage","snapshot").put("liveSyncWaitMs",900)));
     }
     @Test public void fileCitationsNeverLeakDirectiveMarkupIntoMessageBubbles(){
         assertEquals("已完成。",ChatRows.displayText("已完成。\n:codex-file-citation{path=\"C:\\Temp\\报告.docx\" purpose=\"output\"}"));
@@ -361,6 +396,20 @@ public class MobileStateTest {
         ip.getJSONObject("address").put("addr",173735938L);try{profile.assigned(ip);fail("unexpected subnet");}catch(Exception expected){}
         et.put("cidr","10.90.0.2/24");try{PairingInfo.parse(payload.toString(),0);fail("ambiguous address mode");}catch(Exception expected){}
         et.remove("cidr");et.put("dhcp","true");try{PairingInfo.parse(payload.toString(),0);fail("non-boolean DHCP");}catch(Exception expected){}
+    }
+    @Test public void easyTierKcpDefaultsOnAndRetainsTheSelectedModeAfterDhcpAssignment() throws Exception {
+        String peers="tcp://example.org:11010";
+        EasyTierProfile defaults=new EasyTierProfile("fixture","","10.90.0.2/24",peers);
+        assertTrue(defaults.kcpProxy);assertTrue(defaults.toml().contains("\nenable_kcp_proxy = true\n"));
+        JSONObject ip=new JSONObject().put("address",new JSONObject().put("addr",173670402L)).put("network_length",24);
+        for(boolean enabled:new boolean[]{true,false}) {
+            EasyTierProfile requested=new EasyTierProfile("fixture","","10.90.0.1/24",peers,true,enabled);
+            assertEquals(enabled,requested.kcpProxy);assertTrue(requested.toml().contains("\nenable_kcp_proxy = "+enabled+"\n"));
+            assertTrue(requested.toml().contains("dhcp = true"));assertFalse(requested.toml().contains("\nipv4 ="));
+            EasyTierProfile assigned=requested.assigned(ip);
+            assertEquals("10.90.0.2",assigned.address);assertEquals(enabled,assigned.kcpProxy);
+            assertTrue(assigned.toml().contains("\nenable_kcp_proxy = "+enabled+"\n"));
+        }
     }
     @Test public void pairingWaitsForThePeerThenSubmitsOnce() throws Exception {
         long[] now={0};int[] calls={0,0};

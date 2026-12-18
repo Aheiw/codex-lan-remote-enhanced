@@ -1,7 +1,11 @@
-param([string]$NodePath, [string]$ReuseInstalledPlugin, [string]$Version = '0.5.0-render.25')
+param([string]$NodePath, [string]$ReuseInstalledPlugin, [string]$Version)
 $ErrorActionPreference = 'Stop'
 $taskRoot = Split-Path -Parent $PSScriptRoot
+$taskManifestPath = Join-Path $taskRoot 'plugins\codex-lan-desktop\.codex-plugin\plugin.json'
+$taskManifest = Get-Content -LiteralPath $taskManifestPath -Raw | ConvertFrom-Json
+if (-not $Version) { $Version = [string]$taskManifest.version }
 if ($Version -notmatch '^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$') { throw '无效的发布版本号' }
+$taskManifest.version = $Version
 if ($ReuseInstalledPlugin -and -not $NodePath) { $NodePath = Join-Path $ReuseInstalledPlugin 'runtime\node.exe' }
 if (-not $NodePath) { $NodePath = (Get-Command node.exe -ErrorAction Stop).Source }
 $taskVersion = (& $NodePath --version).Trim()
@@ -10,6 +14,11 @@ $taskOutput = Join-Path $taskRoot ('.local\releases\codex-lan-desktop-' + $Versi
 $taskPlugin = Join-Path $taskOutput 'plugins\codex-lan-desktop'
 New-Item -ItemType Directory -Force -Path $taskPlugin | Out-Null
 Copy-Item -LiteralPath (Join-Path $taskRoot 'plugins\codex-lan-desktop\.codex-plugin') -Destination $taskPlugin -Recurse -Force
+[IO.File]::WriteAllText(
+    (Join-Path $taskPlugin '.codex-plugin\plugin.json'),
+    (($taskManifest | ConvertTo-Json -Depth 100) + [Environment]::NewLine),
+    [Text.UTF8Encoding]::new($false)
+)
 Copy-Item -LiteralPath (Join-Path $taskRoot 'plugins\codex-lan-desktop\.mcp.json') -Destination $taskPlugin -Force
 Copy-Item -LiteralPath (Join-Path $taskRoot 'plugins\codex-lan-desktop\launch.cmd') -Destination $taskPlugin -Force
 Copy-Item -LiteralPath (Join-Path $taskRoot 'plugins\codex-lan-desktop\skills') -Destination $taskPlugin -Recurse -Force

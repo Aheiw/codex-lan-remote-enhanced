@@ -38,7 +38,18 @@ export function messageFiles(value='', content=[]) {
   const found=new Map(),add=(target,label)=>{const ref=fileReference(target,label);if(ref&&!found.has(ref.id))found.set(ref.id,ref);return ref&&found.get(ref.id);};
   for(const part of Array.isArray(content)?content:[])if(part?.type==='localImage')add(part.path);
   // Only explicit message links/attachments grant file access, never tool output.
-  for(const match of value.matchAll(/!?\[([^\]\n]*)\]\((<[^>\n]+>|[^)\n]+)\)/g))add(match[2],match[1]);
+  // Labels can contain nested brackets, for example a closed math interval.
+  const labels = [];
+  const destination = /\((<[^>\n]+>|[^)\n]+)\)/y;
+  for (const token of value.matchAll(/\\[\[\]\\]|[\[\]\n]/g)) {
+    if (token[0] === '\n') labels.length = 0;
+    if (token[0] === '[') labels.push(token.index + 1);
+    if (token[0] !== ']' || !labels.length) continue;
+    const start = labels.pop();
+    destination.lastIndex = token.index + 1;
+    const match = destination.exec(value);
+    if (match) add(match[1], value.slice(start, token.index));
+  }
   if (/# Files (?:mentioned|pasted) by the user:/.test(value)) {
     for (const match of value.matchAll(/^## ([^\r\n]+?): ([^\r\n]+)(\r?\nDirectory attachment: true)?$/gm)) {
       const [, label, target, directory] = match;

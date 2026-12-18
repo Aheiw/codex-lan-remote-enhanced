@@ -41,11 +41,11 @@ final class ComposeAttachments {
     private Bundle pendingCamera;
     private String shownScope="";
     private boolean previewPending;
-    private static final class Item {
+    static final class Item {
         String computerFileId = "";
         boolean directory;
         String computerLabel() { return directory ? "电脑文件夹" : "电脑文件"; }
-        String id,computer,chat,name,mime,serverId="",state="等待上传",error="";long size;File file;boolean working;volatile boolean removed;Bitmap thumbnail;
+        String id,computer,chat,name,mime,serverId="",state="等待上传",error="";long size;File file;boolean working;volatile boolean removed;volatile RemoteApi uploadChannel;long uploadCancellationToken;Bitmap thumbnail;
         LinearLayout cardView;ImageView iconView;TextView nameView,stateView;
     }
     ComposeAttachments(Activity activity,ChatFiles previews,java.util.function.Supplier<RemoteApi> connection,java.util.function.Supplier<String> chat,Runnable changed){
@@ -123,6 +123,23 @@ final class ComposeAttachments {
     }
     boolean hasFiles(){for(Item item:items)if(!item.removed&&current(item))return true;return false;}
     boolean ready(){for(Item item:items)if(!item.removed&&current(item)&&(item.working||item.serverId.isEmpty()))return false;return true;}
+    JSONArray sentFiles(JSONArray submitted) throws JSONException {
+        JSONArray files = new JSONArray();
+        if (submitted == null) return files;
+        for (int i = 0; i < submitted.length(); i++) {
+            String id = submitted.getString(i);
+            for (Item item : items) {
+                if (!id.equals(item.serverId) || item.removed || !current(item)) continue;
+                String kind = item.directory ? "directory" : item.mime.startsWith("image/") ? "image" : "document";
+                files.put(new JSONObject().put("uploadId", id).put("name", item.name)
+                    .put("kind", kind).put("pendingSync", true));
+                if (item.thumbnail != null) previews.rememberThumbnail(id, item.thumbnail);
+                break;
+            }
+        }
+        return files;
+    }
+
     JSONArray ids(){JSONArray result=new JSONArray();for(Item item:items)if(!item.removed&&current(item)&&!item.serverId.isEmpty())result.put(item.serverId);return result;}
     void choose(){choose(null);}
     void choose(View anchor){
@@ -357,6 +374,15 @@ final class ComposeAttachments {
         if("jpg".equals(ext))return lower.endsWith(".jpg")||lower.endsWith(".jpeg");
         return lower.endsWith("."+ext);
     }
+    static void cancelUploadChannels(Iterable<Item> items,String computer){
+        if(computer==null||computer.isEmpty())return;
+        for(Item item:items){
+            if(item==null||!computer.equals(item.computer))continue;
+            RemoteApi channel=item.uploadChannel;
+            if(channel!=null)channel.cancel();
+        }
+    }
+    void cancelUploadsForComputer(String computer){cancelUploadChannels(items,computer);}
     private void prepare(Item item,Uri uri,Runnable onDone){
         File file=new File(directory,item.id+".bin");
         try{
@@ -369,17 +395,12 @@ final class ComposeAttachments {
                 mime=mimeForExt(detectedExt);
                 if("文件".equals(name)||"图片".equals(name))name="clipboard-"+(System.currentTimeMillis()%100000)+"."+detectedExt;
                 else if(!hasMatchingExt(name,detectedExt))name=name+"."+detectedExt;
-            }else if(mime!=null&&mime.toLowerCase(Locale.ROOT).startsWith("image/")){
-                Bitmap decoded=BitmapFactory.decodeFile(file.getPath());
-                if(decoded!=null){
-                    try(OutputStream out=new FileOutputStream(file)){decoded.compress(Bitmap.CompressFormat.PNG,100,out);}finally{decoded.recycle();}
-                    size=file.length();mime="image/png";
-                    if("文件".equals(name)||"图片".equals(name))name="clipboard-"+(System.currentTimeMillis()%100000)+".png";
-                    else if(!hasMatchingExt(name,"png"))name=name+".png";
-                }
             }
-            final String selectedName=name,selectedMime=mime==null?"application/octet-stream":mime;final long selectedSize=size;Bitmap thumbnail=thumbnail(file,selectedMime);
-            activity.runOnUiThread(()->{if(closed||activity.isDestroyed()||item.removed){file.delete();return;}item.file=file;item.size=selectedSize;item.name=selectedName;item.mime=selectedMime;item.thumbnail=thumbnail;item.working=false;save();upload(item);});
+            final String selectedName=name,selectedMime=mime==null?"application/octet-stream":mime;final long selectedSize=size;
+            // Start the original-byte upload as soon as the local copy is ready. Thumbnail decoding is UI-only work.
+            activity.runOnUiThread(()->{if(closed||activity.isDestroyed()||item.removed){file.delete();return;}item.file=file;item.size=selectedSize;item.name=selectedName;item.mime=selectedMime;item.thumbnail=null;item.working=false;save();upload(item);
+                if(selectedMime.startsWith("image/")) worker.execute(()->{Bitmap preview=thumbnail(file,selectedMime);ui(()->{if(!item.removed&&item.file==file)item.thumbnail=preview;updateCard(item,false);});});
+            });
         }catch(Exception error){file.delete();ui(()->{item.working=false;item.state="读取失败";item.error=error.getMessage();updateCard(item,true);});}
         finally{
             try{activity.getContentResolver().releasePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION);}catch(Exception ignored){}
@@ -393,6 +414,7 @@ final class ComposeAttachments {
         if(!remote&&(item.file==null||!item.file.isFile())){item.error="请移除后重新选择文件";updateCard(item,true);return;}
         if(api==null||!api.fingerprint.equals(item.computer)){item.state="等待连接原电脑";updateCard(item,true);return;}
         item.working=true;item.error="";item.state=remote?"正在添加"+item.computerLabel()+"…":"上传中 0%";updateCard(item,true);RemoteApi channel=api.readChannel();channels.add(channel);
+        if(!remote){item.uploadChannel=channel;item.uploadCancellationToken=channel.cancellationToken();}
         worker.execute(()->{try{
             if(closed||item.removed)throw new InterruptedIOException();
             JSONObject result;
@@ -400,7 +422,7 @@ final class ComposeAttachments {
                 JSONObject request=new JSONObject().put("threadId",item.chat).put("id",item.computerFileId);
                 result=channel.call("POST","/v1/computer-files/attach",request,item.id,8000,180000).getJSONObject("file");
             }else{
-                result=channel.upload(item.file,item.chat,item.name,item.mime,item.id,new java.util.function.LongConsumer(){long last;public void accept(long bytes){long now=System.currentTimeMillis();if(now-last<200)return;last=now;ui(()->{item.state="上传中 "+(item.size==0?100:Math.min(99,(long)(100.0*bytes/item.size)))+"%";updateCard(item,false);});}});
+                result=channel.upload(item.file,item.chat,item.name,item.mime,item.id,item.uploadCancellationToken,new java.util.function.LongConsumer(){long last;public void accept(long bytes){long now=System.currentTimeMillis();if(now-last<200)return;last=now;ui(()->{item.state="上传中 "+(item.size==0?100:Math.min(99,(long)(100.0*bytes/item.size)))+"%";updateCard(item,false);});}});
             }
             String serverId=result.getString("id");
             ui(()->{
@@ -422,7 +444,7 @@ final class ComposeAttachments {
             item.error=error.getMessage()==null?"连接中断":error.getMessage();
             save();updateCard(item,true);
         });}
-        finally{channel.cancel();channels.remove(channel);}});
+        finally{channel.cancel();if(item.uploadChannel==channel)item.uploadChannel=null;channels.remove(channel);}});
     }
     private void discardRemote(Item item){RemoteApi api=connection.get();if(item.serverId.isEmpty()||api==null||!api.fingerprint.equals(item.computer))return;RemoteApi channel=api.readChannel();channels.add(channel);worker.execute(()->{try{channel.call("DELETE","/v1/upload?threadId="+java.net.URLEncoder.encode(item.chat,"UTF-8")+"&id="+item.serverId,null,null);}catch(Exception ignored){}finally{channel.cancel();channels.remove(channel);}});}
     void sent(String computer,String chat,JSONArray ids){Set<String> submitted=new HashSet<>();for(int i=0;i<ids.length();i++)submitted.add(ids.optString(i));for(Item item:new ArrayList<>(items))if(item.computer.equals(computer)&&item.chat.equals(chat)&&submitted.contains(item.serverId)){item.removed=true;if(item.file!=null)item.file.delete();items.remove(item);}save();refresh();}
@@ -449,6 +471,8 @@ final class ComposeAttachments {
     private void removeAttachment(Item item){
         if(item.removed)return;
         item.removed=true;
+        RemoteApi uploadChannel=item.uploadChannel;
+        if(uploadChannel!=null)uploadChannel.cancel();
         items.remove(item);
         if(!item.working&&item.file!=null)item.file.delete();
         discardRemote(item);
@@ -492,6 +516,16 @@ final class ComposeAttachments {
             });
         });
     }
+    private void uploadError(Item item) {
+        new AlertDialog.Builder(activity).setTitle("原图上传失败")
+            .setMessage(item.error)
+            .setPositiveButton("重试", (dialog, which) -> upload(item))
+            .setNegativeButton("关闭", null)
+            .setNeutralButton("复制错误详情", (dialog, which) -> {
+                ClipboardManager clipboard = activity.getSystemService(ClipboardManager.class);
+                clipboard.setPrimaryClip(ClipData.newPlainText("原图上传错误", item.error));
+            }).show();
+    }
     void refresh(){
         RemoteApi api=connection.get();shownScope=(api==null?"":api.fingerprint)+"\n"+selectedChat.get();
         for(Item item:items){item.cardView=null;item.iconView=null;item.nameView=null;item.stateView=null;}
@@ -504,8 +538,8 @@ final class ComposeAttachments {
             card.setOnClickListener(v->{
                 if(item.working||item.removed)return;
                 if(item.serverId.isEmpty()){
-                    if(!item.error.isEmpty())Toast.makeText(activity,item.error,Toast.LENGTH_LONG).show();
-                    upload(item);
+                    if(!item.error.isEmpty()&&item.file!=null)uploadError(item);
+                    else {if(!item.error.isEmpty())Toast.makeText(activity,item.error,Toast.LENGTH_LONG).show();upload(item);}
                 }else if(item.mime.startsWith("image/")){
                     previewImage(item);
                 }

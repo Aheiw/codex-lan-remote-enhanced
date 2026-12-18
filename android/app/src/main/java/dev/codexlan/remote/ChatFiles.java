@@ -14,6 +14,10 @@ import java.util.concurrent.*;
 /** Lazy native previews; file traffic has its own pool and cancellation channel. */
 final class ChatFiles {
     private final Activity activity;
+    private final android.util.LruCache<String, Bitmap> sentThumbnails = new android.util.LruCache<>(48);
+    void rememberThumbnail(String uploadId, Bitmap thumbnail) {
+        sentThumbnails.put(uploadId, thumbnail);
+    }
     private final ExecutorService worker=Executors.newFixedThreadPool(2);
     private final java.util.Set<RemoteApi> channels=ConcurrentHashMap.newKeySet();
     private static final class Transfer implements RemoteApi.DownloadProgress {
@@ -66,7 +70,7 @@ final class ChatFiles {
         panel.setBackground(kit.rounded(kit.background, 24));
         panel.setClipToOutline(true);
         LinearLayout card = kit.vertical();
-        card.setPadding(dp(22), dp(22), dp(22), dp(14));
+        card.setPadding(dp(22), dp(22), dp(22), dp(20));
         panel.addView(card);
         LinearLayout header = new LinearLayout(activity);
         header.setGravity(Gravity.CENTER_VERTICAL);
@@ -133,7 +137,9 @@ final class ChatFiles {
             LinearLayout.LayoutParams spacing = new LinearLayout.LayoutParams(0, -2, 1);
             spacing.leftMargin = dp(8);
             actions.addView(close, spacing);
-            card.addView(actions);
+            LinearLayout.LayoutParams actionRow = new LinearLayout.LayoutParams(-1, -2);
+            actionRow.topMargin = dp(12);
+            card.addView(actions, actionRow);
         }
         dialog.setContentView(panel);
         Window window = dialog.getWindow();
@@ -195,6 +201,13 @@ final class ChatFiles {
             boolean folder="directory".equals(kind);
             LinearLayout row=new LinearLayout(activity);row.setGravity(Gravity.CENTER_VERTICAL);card.addView(row);
             ImageView icon=new ImageView(activity);icon.setImageDrawable(new UiIcon(folder?"folder":picture?"image":"file",palette.accent));icon.setPadding(dp(10),dp(10),dp(10),dp(10));android.graphics.drawable.GradientDrawable tile=new android.graphics.drawable.GradientDrawable();tile.setColor(palette.dark?Color.rgb(47,53,49):Color.rgb(229,238,232));tile.setCornerRadius(dp(12));icon.setBackground(tile);row.addView(icon,new LinearLayout.LayoutParams(dp(44),dp(44)));
+            Bitmap thumb = sentThumbnails.get(file.optString("uploadId"));
+            if (thumb != null) {
+                icon.setPadding(0, 0, 0, 0);
+                icon.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                icon.setClipToOutline(true);
+                icon.setImageBitmap(thumb);
+            }
             LinearLayout labels=new LinearLayout(activity);labels.setOrientation(LinearLayout.VERTICAL);LinearLayout.LayoutParams labelSpace=new LinearLayout.LayoutParams(0,-2,1);labelSpace.leftMargin=dp(12);labelSpace.rightMargin=dp(10);row.addView(labels,labelSpace);
             String displayName=picture&&name.matches("(?i)codex-clipboard-[a-f0-9-]+\\.(?:png|jpe?g|webp)")?"图片 "+(i+1):name;
             TextView title=label(displayName,14);title.setTypeface(null,Typeface.BOLD);title.setMaxLines(2);title.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);labels.addView(title);
@@ -202,8 +215,14 @@ final class ChatFiles {
             String prompt=folder?"电脑文件夹 · 点击查看路径":extension+" · "+(picture?"点击加载图片":"点击查看文件");
             TextView hint=label(prompt,12);hint.setTextColor(palette.muted);hint.setPadding(0,dp(4),0,0);labels.addView(hint);
             ImageView arrow=new ImageView(activity);arrow.setImageDrawable(new UiIcon("next",palette.muted));row.addView(arrow,new LinearLayout.LayoutParams(dp(16),dp(16)));
+            if (file.optString("diff").isEmpty()) card.setTag("attachment:" + file.optString("id"));
             card.setContentDescription((folder?"查看文件夹路径：":picture?"加载图片：":"查看文件：")+name);
-            if(folder)card.setOnClickListener(v->showFolder(file));
+            if (file.optBoolean("pendingSync")) {
+                hint.setText("已发送 · 正在同步");
+                arrow.setVisibility(View.GONE);
+                card.setContentDescription("已发送：" + name);
+                if (thumb != null) card.setOnClickListener(v -> draftImage(name, thumb, null));
+            } else if(folder)card.setOnClickListener(v->showFolder(file));
             else card.setOnClickListener(v -> openLink(api, chat, file));
             if(!file.optString("diff").isEmpty()){TextView diff=label("查看变更",13);diff.setTextColor(palette.accent);diff.setGravity(Gravity.CENTER_VERTICAL|Gravity.END);diff.setMinHeight(dp(44));diff.setOnClickListener(v->text(name+" · 变更",file.optString("diff"),null));card.addView(diff);}
             LinearLayout.LayoutParams space=new LinearLayout.LayoutParams(-1,-2);space.topMargin=dp(8);space.bottomMargin=dp(4);parent.addView(card,space);
@@ -239,6 +258,43 @@ final class ChatFiles {
     private CompletableFuture<File> load(RemoteApi api,String chat,JSONObject ref){
         return transfer(api, chat, ref).result;
     }
+    void loadPicture(RemoteApi api, String chat, JSONObject ref, java.util.function.BiConsumer<String, String> ready) {
+        String name = ref.optString("name").toLowerCase(java.util.Locale.ROOT);
+        if (!name.matches(".+\\.(svg|png|jpe?g|gif|webp|bmp)")) return;
+        boolean svg = name.endsWith(".svg");
+        long limit = svg ? 1_000_000 : 8_388_608;
+        worker.execute(() -> {
+            RemoteApi channel = api.readChannel();
+            channels.add(channel);
+            File temp = null;
+            try {
+                temp = File.createTempFile("picture-", ".tmp", activity.getCacheDir());
+                channel.downloadTo(temp, chat, ref.optString("id"), false, (received, total) -> {
+                    if (received > limit || total > limit) throw new IllegalArgumentException("图片超过预览大小");
+                });
+                byte[] bytes;
+                if (svg) {
+                    bytes = java.nio.file.Files.readAllBytes(temp.toPath());
+                } else {
+                    Bitmap bitmap = decode(temp, 960);
+                    if (bitmap == null) return;
+                    try (ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
+                        if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, buffer)) return;
+                        bytes = buffer.toByteArray();
+                    } finally { bitmap.recycle(); }
+                }
+                String data = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP);
+                ui(() -> ready.accept(svg ? "image/svg+xml" : "image/png", data));
+            } catch (Exception ignored) {
+                // Keep the original clickable link when a thumbnail is unavailable.
+            } finally {
+                if (temp != null) temp.delete();
+                channels.remove(channel);
+                channel.cancel();
+            }
+        });
+    }
+
     private Transfer transfer(RemoteApi api, String chat, JSONObject ref) {
         String name=ref.optString("name","file").replaceAll("[^\\p{L}\\p{N}._ -]","_");if(name.length()>120)name=name.substring(name.length()-120);
         String key=api.fingerprint+":"+chat+":"+ref.optString("id");final String filename=hash(key)+"-"+name;

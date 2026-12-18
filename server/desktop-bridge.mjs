@@ -25,22 +25,41 @@ export class DesktopBridge extends EventEmitter {
     this.catalogSynced = false;
     this.clientFactory = clientFactory;
     this.generation = 0;
+    this.connectAttempts = 0;
     this.closed = false;
     this.refreshTimer = setInterval(() => {
-      if (!this.closed && this.client?.initialized) for (const entry of this.entries.values()) if (!entry.ready) void this.hydrate(entry, this.generation);
+      if (!this.closed && this.client?.initialized) for (const entry of this.entries.values()) {
+        if (!entry.ready && !entry.retryTimer && !entry.repairTimer) void this.hydrate(entry, this.generation);
+      }
     }, 10000);
     this.refreshTimer.unref();
   }
   async connect() {
     if (this.closed) return;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     const generation = ++this.generation;
     this.client?.close();
+    let readinessChanged = false;
     for (const entry of this.entries.values()) {
+      const status = this.connectAttempts ? 'retrying' : 'connecting';
+      if (entry.ready || entry.liveSyncStatus !== status || entry.liveSyncStage !== 'bridge' || entry.liveSyncAttempts !== this.connectAttempts) readinessChanged = true;
+      this.clearLiveSyncWait(entry);
       entry.ready = false;
+      entry.liveSyncStatus = status;
+      this.setLiveSyncStage(entry, 'bridge');
+      entry.liveSyncAttempts = this.connectAttempts;
+      clearTimeout(entry.retryTimer);
+      entry.retryTimer = null;
       clearTimeout(entry.proxyTimeout);
       delete entry.requestStatus;
     }
-    const client = this.clientFactory({ historyReader:this.historyReader, controlThreadIds: [...this.entries.values()].filter(entry => entry.writable).map(entry => entry.id), timeoutMs: 30000 });
+    if (readinessChanged) this.emit('changed');
+    const client = this.clientFactory({
+      historyReader: this.historyReader,
+      controlThreadIds: [...this.entries.values()].filter(entry => entry.writable).map(entry => entry.id),
+      timeoutMs: 30000,
+    });
     this.client = client;
     client.on('queuedMessages',({conversationId,messages})=>{if(generation!==this.generation)return;const entry=this.entries.get(conversationId);if(!entry)return;entry.nativeQueue=messages;entry.queueEpoch=(entry.queueEpoch||0)+1;this.emit('changed');});
     client.on('proxyStatus', ({ conversationId, status, observedAtMs }) => {
@@ -65,7 +84,17 @@ export class DesktopBridge extends EventEmitter {
       if (!entry) return;
       try {
         entry.store.apply(change);
+        if (entry.repairPending) {
+          this.emit('changed', urgent);
+          return;
+        }
         entry.ready = true;
+        entry.liveSyncAttempts = 0;
+        entry.liveSyncStatus = 'ready';
+        this.clearLiveSyncWait(entry);
+        this.setLiveSyncStage(entry, '');
+        clearTimeout(entry.retryTimer);
+        entry.retryTimer = null;
         this.emit('changed', urgent);
         const latest = getTurns(entry.store.state).at(-1);
         const status = latest?.status || '';
@@ -80,7 +109,13 @@ export class DesktopBridge extends EventEmitter {
     });
     client.on('disconnected', () => {
       if (generation !== this.generation || this.closed) return;
-      for (const entry of this.entries.values()) entry.ready = false;
+      for (const entry of this.entries.values()) {
+        entry.ready = false;
+        entry.liveSyncStatus = 'disconnected';
+        this.clearLiveSyncWait(entry);
+        clearTimeout(entry.retryTimer);
+        entry.retryTimer = null;
+      }
       this.emit('changed'); this.scheduleReconnect();
     });
     client.on('protocolMismatch', ({ conversationId } = {}) => {
@@ -90,8 +125,24 @@ export class DesktopBridge extends EventEmitter {
     });
     try {
       await client.connect();
+      if (generation !== this.generation || this.closed) return;
+      this.connectAttempts = 0;
+      for (const entry of this.entries.values()) {
+        if (!entry.ready) entry.liveSyncAttempts = 0;
+      }
       await Promise.allSettled([...this.entries.values()].map(entry => this.hydrate(entry, generation)));
-    } catch { this.scheduleReconnect(); }
+    } catch {
+      if (generation !== this.generation || this.closed) return;
+      this.connectAttempts++;
+      for (const entry of this.entries.values()) {
+        if (entry.ready) continue;
+        entry.liveSyncStatus = 'retrying';
+        this.setLiveSyncStage(entry, 'bridge');
+        entry.liveSyncAttempts = this.connectAttempts;
+      }
+      this.emit('changed');
+      this.scheduleReconnect();
+    }
   }
   async refreshCatalog({ force = false } = {}) {
     if (!this.historyReader || (!force && this.catalogAt && Date.now() - this.catalogAt <= 15000)) return;
@@ -112,7 +163,9 @@ export class DesktopBridge extends EventEmitter {
           }
           this.client?.unfollowThread?.(id);
           clearTimeout(entry.repairTimer);
+          clearTimeout(entry.retryTimer);
           clearTimeout(entry.proxyTimeout);
+          this.stopLiveSyncWaitTimer(entry);
           this.entries.delete(id);
           changed = true;
         } else {
@@ -213,7 +266,9 @@ export class DesktopBridge extends EventEmitter {
     if (entry) {
       this.client?.unfollowThread?.(threadId);
       clearTimeout(entry.repairTimer);
+      clearTimeout(entry.retryTimer);
       clearTimeout(entry.proxyTimeout);
+      this.stopLiveSyncWaitTimer(entry);
       this.entries.delete(threadId);
     }
     this.catalogRows = this.catalogRows.filter(row => row.id !== threadId);
@@ -303,7 +358,7 @@ export class DesktopBridge extends EventEmitter {
     if (this.entries.size >= 24) {
       const idle=[...this.entries.values()].find(entry=>!activeTurn(entry.store.state)&&!entry.loadingGeneration);
       if(!idle)throw Error('多个聊天正在加载，请稍后再切换');
-      this.client?.unfollowThread?.(idle.id);this.entries.delete(idle.id);clearTimeout(idle.repairTimer);clearTimeout(idle.proxyTimeout);
+      this.client?.unfollowThread?.(idle.id);this.entries.delete(idle.id);clearTimeout(idle.repairTimer);clearTimeout(idle.retryTimer);clearTimeout(idle.proxyTimeout);this.stopLiveSyncWaitTimer(idle);
     }
     const entry = { ...row, writable: this.allowSelectedChats, history: [], store: new ThreadState(), ready: false, consumed: new Set() };
     this.entries.set(id, entry);
@@ -313,40 +368,119 @@ export class DesktopBridge extends EventEmitter {
   }
   async hydrate(entry, generation, { forceHistory = false } = {}) {
     if (this.closed || entry.loadingGeneration === generation) return;
+    clearTimeout(entry.retryTimer);
+    entry.retryTimer = null;
     entry.loadingGeneration = generation;
     entry.repairPending = false;
+    if (!entry.ready) {
+      const wasSyncStatus = entry.liveSyncStatus;
+      const stageChanged = this.setLiveSyncStage(entry, 'owner');
+      entry.liveSyncStatus = 'connecting';
+      if (wasSyncStatus !== entry.liveSyncStatus || stageChanged) this.emit('changed');
+    }
     const persisted = async () => {
       if (!this.historyReader || (entry.historyReady && !forceHistory)) return;
-      try {
-        const history = await this.historyReader.turns(entry.id);
-        if (generation !== this.generation) return;
-        entry.history = history; entry.historyReady = true; this.emit('changed');
-      } catch { entry.historyError = true; }
+      if (entry.persistedLoad && entry.persistedLoadGeneration === generation) return entry.persistedLoad;
+      let persistedLoad;
+      persistedLoad = (async () => {
+        try {
+          const history = await this.historyReader.turns(entry.id);
+          if (generation !== this.generation) return;
+          entry.history = history; entry.historyReady = true; this.emit('changed');
+        } catch { entry.historyError = true; }
+        finally {
+          if (entry.persistedLoad === persistedLoad) {
+            entry.persistedLoad = null;
+            entry.persistedLoadGeneration = null;
+          }
+        }
+      })();
+      entry.persistedLoad = persistedLoad;
+      entry.persistedLoadGeneration = generation;
+      return persistedLoad;
     };
     const live = async () => {
+      let stage = 'owner';
+      const client = this.client;
       try {
-        const client = this.client;
         const owner = await client.discoverOwner(entry.id);
-        if (generation !== this.generation) return;
+        if (this.closed || generation !== this.generation || this.client !== client || this.entries.get(entry.id) !== entry) return;
         entry.owner = owner;
         if(entry.resubscribe){client.unfollowThread?.(entry.id);entry.resubscribe=false;}
+        stage = 'follow';
+        if (!entry.ready && this.setLiveSyncStage(entry, stage)) {
+          this.emit('changed');
+        }
         await client.followThread(entry.id, owner);
-        if(entry.nativeQueue===undefined&&this.historyReader?.queuedMessages){const epoch=entry.queueEpoch||0;const queue=await this.historyReader.queuedMessages(entry.id);if(generation===this.generation&&(entry.queueEpoch||0)===epoch)entry.nativeQueue=queue;}
-        const [history]=await Promise.allSettled([
-          client.loadHistory(entry.id, owner),
-          client.readModelSettings ? client.readModelSettings(entry.id,owner).then(value=>{if(generation===this.generation)entry.modelSettings=value;}) : Promise.resolve(),
-        ]);
-        if (generation === this.generation) { if(history.status==='fulfilled')entry.historyReady = true; this.emit('changed'); }
-      } catch { /* Stored history remains viewable without a live desktop owner. */ }
+        if (this.closed || generation !== this.generation || this.client !== client || this.entries.get(entry.id) !== entry) return;
+        stage = 'snapshot';
+        if (!entry.ready && this.setLiveSyncStage(entry, stage)) {
+          this.emit('changed');
+        }
+        if ((entry.liveExtrasGeneration !== generation || forceHistory)
+          && (!entry.liveExtrasLoad || entry.liveExtrasLoadGeneration !== generation)) {
+          entry.liveExtrasGeneration = generation;
+          entry.liveExtrasLoadGeneration = generation;
+          const queueEpoch = entry.queueEpoch || 0;
+          const extras = [
+            client.loadHistory(entry.id, owner),
+            client.readModelSettings ? client.readModelSettings(entry.id,owner) : Promise.resolve(undefined),
+            entry.nativeQueue===undefined&&this.historyReader?.queuedMessages
+              ? this.historyReader.queuedMessages(entry.id).then(queue=>({queue,queueEpoch}))
+              : Promise.resolve(undefined),
+          ];
+          let extrasLoad;
+          extrasLoad = Promise.allSettled(extras).then(([history,settings,queue]) => {
+              if (generation !== this.generation) return;
+              if (history.status === 'fulfilled') entry.historyReady = true;
+              if (settings.status === 'fulfilled' && settings.value !== undefined) entry.modelSettings = settings.value;
+              if (queue.status === 'fulfilled' && queue.value && (entry.queueEpoch || 0) === queue.value.queueEpoch) entry.nativeQueue = queue.value.queue;
+              this.emit('changed');
+            }).finally(() => {
+              if (entry.liveExtrasLoad === extrasLoad) {
+                entry.liveExtrasLoad = null;
+                entry.liveExtrasLoadGeneration = null;
+              }
+            });
+          entry.liveExtrasLoad = extrasLoad;
+        }
+      } catch {
+        if (!this.closed && generation === this.generation && this.client === client
+          && this.entries.get(entry.id) === entry && client?.initialized && !entry.ready) {
+          entry.liveSyncStatus = 'retrying';
+          this.setLiveSyncStage(entry, stage);
+          this.emit('changed');
+        }
+      }
     };
-    try { await Promise.allSettled([persisted(), live(), this.refreshTurnMetrics(entry, { force: true })]); }
+    void persisted();
+    void this.refreshTurnMetrics(entry, { force: true });
+    try { await live(); }
     finally {
       if(entry.loadingGeneration===generation)entry.loadingGeneration=null;
-      if(entry.repairPending&&!this.closed&&generation===this.generation){entry.repairTimer=setTimeout(()=>void this.hydrate(entry,generation),250);entry.repairTimer.unref();}
+      if(entry.repairPending&&!this.closed&&generation===this.generation&&this.entries.get(entry.id)===entry){entry.repairTimer=setTimeout(()=>{entry.repairTimer=null;void this.hydrate(entry,generation);},250);entry.repairTimer.unref();}
+      else if(!entry.ready&&!this.closed&&generation===this.generation&&this.entries.get(entry.id)===entry&&this.client?.initialized)this.scheduleHydrationRetry(entry,generation);
     }
   }
+  scheduleHydrationRetry(entry,generation) {
+    if (entry.retryTimer || entry.ready || this.closed || generation !== this.generation || !this.client?.initialized) return;
+    const attempts = entry.liveSyncAttempts || 0;
+    const delay = Math.min(8000, 500 * (2 ** Math.min(attempts, 4)));
+    entry.liveSyncAttempts = attempts + 1;
+    entry.liveSyncStatus = 'retrying';
+    this.emit('changed');
+    entry.retryTimer = setTimeout(() => {
+      entry.retryTimer = null;
+      if (!this.closed && generation === this.generation && this.entries.get(entry.id) === entry && !entry.ready) {
+        void this.hydrate(entry, generation);
+      }
+    }, delay);
+    entry.retryTimer.unref();
+  }
   repairEntry(entry,generation){
-    entry.ready=false;entry.resubscribe=true;entry.repairPending=true;this.emit('changed');
+    clearTimeout(entry.retryTimer);
+    entry.retryTimer=null;
+    entry.ready=false;entry.liveSyncStatus='connecting';this.setLiveSyncStage(entry,'snapshot');entry.resubscribe=true;entry.repairPending=true;this.emit('changed');
     if(entry.loadingGeneration!==generation)void this.hydrate(entry,generation);
   }
   scheduleReconnect() {
@@ -360,6 +494,34 @@ export class DesktopBridge extends EventEmitter {
     const entry = this.entries.get(threadId);
     return entry ? this.snapshotEntry(entry) : undefined;
   }
+  setLiveSyncStage(entry, stage) {
+    const changed = entry.liveSyncStage !== stage;
+    entry.liveSyncStage = stage;
+    if (stage === 'snapshot' && !entry.ready) this.startLiveSyncWait(entry);
+    else this.stopLiveSyncWaitTimer(entry);
+    return changed;
+  }
+  startLiveSyncWait(entry) {
+    if (!Number.isFinite(entry.liveSyncWaitStartedAt)) entry.liveSyncWaitStartedAt = performance.now();
+    if (entry.liveSyncWaitTimer || this.closed || entry.liveSyncStatus === 'disconnected') return;
+    const elapsed = Math.max(0, performance.now() - entry.liveSyncWaitStartedAt);
+    const delay = Math.max(1, (Math.floor(elapsed / 5000) + 1) * 5000 - elapsed);
+    entry.liveSyncWaitTimer = setTimeout(() => {
+      entry.liveSyncWaitTimer = null;
+      if (this.closed || this.entries.get(entry.id) !== entry || entry.ready || entry.liveSyncStage !== 'snapshot' || entry.liveSyncStatus === 'disconnected') return;
+      this.emit('changed');
+      this.startLiveSyncWait(entry);
+    }, delay);
+    entry.liveSyncWaitTimer.unref();
+  }
+  stopLiveSyncWaitTimer(entry) {
+    clearTimeout(entry.liveSyncWaitTimer);
+    entry.liveSyncWaitTimer = null;
+  }
+  clearLiveSyncWait(entry) {
+    this.stopLiveSyncWaitTimer(entry);
+    delete entry.liveSyncWaitStartedAt;
+  }
   snapshotEntry(entry) {
     const state = entry.store.state;
     const queueSupported = !!this.client?.refreshQueue || !!this.historyReader?.queuedMessages;
@@ -368,6 +530,10 @@ export class DesktopBridge extends EventEmitter {
     const revision = entry.store.revision;
     const historyLength = entry.history ? entry.history.length : 0;
     const consumedEpoch = entry.consumedEpoch || 0;
+    const liveSyncWaitMs = !entry.ready && entry.liveSyncStage === 'snapshot' && Number.isFinite(entry.liveSyncWaitStartedAt)
+      ? Math.floor(Math.max(0, performance.now() - entry.liveSyncWaitStartedAt))
+      : undefined;
+    const liveSyncWaitBucket = liveSyncWaitMs === undefined ? -1 : Math.floor(liveSyncWaitMs / 5000);
     const cached = entry._snapshotCache;
     if (cached
       && cached.revision === revision
@@ -380,6 +546,10 @@ export class DesktopBridge extends EventEmitter {
       && cached.queueEpoch === (entry.queueEpoch || 0)
       && cached.nativeQueue === entry.nativeQueue
       && cached.modelSettings === entry.modelSettings
+      && cached.liveSyncStatus === entry.liveSyncStatus
+      && cached.liveSyncStage === entry.liveSyncStage
+      && cached.liveSyncAttempts === (entry.liveSyncAttempts || 0)
+      && cached.liveSyncWaitBucket === liveSyncWaitBucket
       && cached.value.requestStatus === (entry.ready ? entry.requestStatus : undefined)
       && cached.consumedEpoch === consumedEpoch
       && cached.metricsEpoch === (entry.metricsEpoch || 0)
@@ -436,6 +606,10 @@ export class DesktopBridge extends EventEmitter {
       activity: entry.ready ? summary.activity : undefined,
       writable: !!entry.writable,
       historyReady: !!entry.historyReady,
+      liveSyncStatus: entry.liveSyncStatus || (entry.ready ? 'ready' : 'connecting'),
+      liveSyncStage: entry.liveSyncStage || '',
+      liveSyncAttempts: entry.liveSyncAttempts || 0,
+      ...(liveSyncWaitMs !== undefined ? { liveSyncWaitMs } : {}),
       // Only the live owner can identify the current turn; cached history may
       // still contain an inProgress status captured before a disconnection.
       // Use an empty string on the wire: Android JSONObject.optString coerces
@@ -495,6 +669,10 @@ export class DesktopBridge extends EventEmitter {
       queueEpoch: entry.queueEpoch || 0,
       nativeQueue: entry.nativeQueue,
       modelSettings: entry.modelSettings,
+      liveSyncStatus: entry.liveSyncStatus,
+      liveSyncStage: entry.liveSyncStage,
+      liveSyncAttempts: entry.liveSyncAttempts || 0,
+      liveSyncWaitBucket,
       consumedEpoch,
       metricsEpoch: entry.metricsEpoch || 0,
       queueSupported,
@@ -682,7 +860,9 @@ export class DesktopBridge extends EventEmitter {
     clearInterval(this.refreshTimer);
     for(const entry of this.entries.values()) {
       clearTimeout(entry.repairTimer);
+      clearTimeout(entry.retryTimer);
       clearTimeout(entry.proxyTimeout);
+      this.stopLiveSyncWaitTimer(entry);
     }
     this.client?.close();
     this.historyReader?.close();

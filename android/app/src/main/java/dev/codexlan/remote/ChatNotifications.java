@@ -62,8 +62,18 @@ final class ChatNotifications {
         for (String tag : approvalTags) { manager.cancel(tag, 1); posted.remove(tag); } approvalTags.clear();
     }
     void update(JSONObject previous, JSONObject current) throws Exception {
+        JSONArray alerts = MobileState.alerts(previous, current);
+        String selected = current == null ? "" : current.optString("selectedThreadId");
+        for (int i = 0; i < alerts.length(); i++) {
+            JSONObject alert = alerts.getJSONObject(i);
+            if ("result".equals(alert.optString("kind"))) {
+                ConversationUnread.markUnread(
+                    context, computer, alert.optString("threadId"), alert.optString("turnId"), selected
+                );
+            }
+        }
         if (!manager.areNotificationsEnabled()) { disconnected(); return; }
-        JSONArray alerts = MobileState.alerts(previous, current); Set<String> active = new HashSet<>();
+        Set<String> active = new HashSet<>();
         for (int i = 0; i < alerts.length(); i++) {
             JSONObject alert = alerts.getJSONObject(i); String thread = alert.getString("threadId");
             if (alert.getString("kind").equals("result")) {

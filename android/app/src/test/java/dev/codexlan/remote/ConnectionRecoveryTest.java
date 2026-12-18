@@ -76,6 +76,10 @@ public class ConnectionRecoveryTest {
         assertFalse(NetworkSettings.shouldRestoreVpn("natpierce","natpierce"));
         assertFalse(NetworkSettings.shouldRestoreVpn("easytier","easytier"));
         assertTrue(NetworkSettings.shouldRestoreVpn("easytier","natpierce"));
+        assertTrue(NetworkSettings.shouldOfferEasyTierReconnect("easytier",false,true));
+        assertFalse(NetworkSettings.shouldOfferEasyTierReconnect("easytier",true,true));
+        assertFalse(NetworkSettings.shouldOfferEasyTierReconnect("easytier",false,false));
+        assertFalse(NetworkSettings.shouldOfferEasyTierReconnect("natpierce",false,true));
         NetworkSettings.verifiedProfile(saved,"natpierce","lan",lan);
         assertEquals("lan",NetworkSettings.restoredMode(saved,"natpierce",""));
         assertEquals(vpn,saved.getJSONObject("addresses").getString("natpierce"));
@@ -183,6 +187,19 @@ public class ConnectionRecoveryTest {
             assertFalse(ConnectionFailure.describe(error).contains("secret"));assertFalse(ConnectionFailure.describe(error).contains("private"));
         }
         assertTrue(ConnectionFailure.describe(new Exception("outer",new javax.net.ssl.SSLException("inner"))).contains("证书"));
+    }
+    @Test public void uploadDiagnosticsKeepOnlySafeTargetAndTransferFacts() throws Exception {
+        RemoteApi.UploadTrace trace = new RemoteApi.UploadTrace("https://192.168.101.1:9443", 2048);
+        trace.next(RemoteApi.UploadTrace.Stage.CONNECT);
+        trace.sent = 1024;
+        trace.status = 403;
+        String summary = trace.summary();
+        assertTrue(summary.contains("192.168.101.1:9443"));
+        assertTrue(summary.contains("1024 / 2048 字节"));
+        assertTrue(summary.contains("HTTP 403"));
+        assertFalse(summary.contains("threadId"));
+        assertFalse(summary.contains("token"));
+        assertFalse(summary.contains("/v1/"));
     }
     @Test public void structuredConnectionPhasesAndVpnReadinessDoNotDependOnDisplayCopy() throws Exception {
         JSONObject online = new JSONObject().put("online", true);

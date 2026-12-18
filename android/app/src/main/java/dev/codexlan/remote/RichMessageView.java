@@ -24,6 +24,25 @@ import org.json.JSONObject;
 
 /** Offline, sandboxed message renderer. Markdown never supplies executable code. */
 final class RichMessageView extends WebView {
+    @Override public android.view.ActionMode startActionMode(android.view.ActionMode.Callback callback, int type) {
+        android.view.ActionMode mode = super.startActionMode(callback, type);
+        if (mode != null && getContext() instanceof MainActivity activity) {
+            android.view.MenuItem quote = mode.getMenu().add(0, 0, 0, "引用");
+            quote.setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_ALWAYS);
+            quote.setOnMenuItemClickListener(item -> {
+                evaluateJavascript("window.getSelection().toString()", value -> {
+                    mode.finish();
+                    try {
+                        Object selected = new org.json.JSONTokener(value).nextValue();
+                        if (selected instanceof String text) activity.quoteSelection(text);
+                    } catch (org.json.JSONException ignored) {}
+                });
+                return true;
+            });
+            mode.invalidate();
+        }
+        return mode;
+    }
     private static final String ORIGIN="https://appassets.androidplatform.net";
     private static final String PREFIX="/assets/renderer/";
     private static final int MAX_HEIGHT_CACHE=256;
@@ -32,6 +51,11 @@ final class RichMessageView extends WebView {
     private String chatId="";
     private org.json.JSONArray linkFiles;
     private boolean loaded,disposed,dark,streaming;
+    private boolean fullscreenVisual;
+    private final RichRenderQueue renderQueue = new RichRenderQueue();
+    private final Runnable renderFrame = () -> {
+        if (renderQueue.onFrame()) renderLatest();
+    };
     private static boolean heightsLoaded;
     private static android.content.SharedPreferences heightPrefs;
     private static final java.util.Map<String,Integer> heights=new java.util.LinkedHashMap<String,Integer>(MAX_HEIGHT_CACHE,.75f,true){
@@ -120,18 +144,90 @@ final class RichMessageView extends WebView {
     private static WebResourceResponse blocked(){return new WebResourceResponse("text/plain","UTF-8",403,"Blocked",Collections.emptyMap(),new ByteArrayInputStream(new byte[0]));}
     private int dp(int value){return Math.round(value*getResources().getDisplayMetrics().density);}
     void bindFiles(String chatId, org.json.JSONArray files) {
+        boolean changed = !this.chatId.equals(chatId) || !String.valueOf(linkFiles).equals(String.valueOf(files));
         this.chatId = chatId;
         linkFiles = files;
+        if (changed && loaded) {
+            revision++;
+            apply();
+        } else if (!changed) {
+            post(this::hideShownCards);
+        }
     }
     void onMessageTap(Runnable action) { messageTap = action; }
     String markdown() { return source; }
     void copyBody() {
-        if (!disposed && loaded) evaluateJavascript("window.CodexRich.copyBody()", null);
+        if (disposed || !loaded) return;
+        if (renderQueue.flush()) {
+            removeCallbacks(renderFrame);
+            renderLatest();
+        }
+        evaluateJavascript("window.CodexRich.copyBody()", null);
     }
     void setMarkdown(String markdown){setMarkdown(markdown,false);}
-    void setMarkdown(String markdown,boolean streaming){if(disposed||source.equals(markdown)&&revision>0&&this.streaming==streaming)return;source=markdown;this.streaming=streaming;revision++;if(loaded)apply();}
-    private void apply(){if(disposed)return;String quoted=JSONObject.quote(source).replace("\u2028","\\u2028").replace("\u2029","\\u2029");evaluateJavascript("window.CodexRich&&window.CodexRich.update("+quoted+","+dark+","+revision+","+(!fitContent)+","+streaming+")",null);}
+    void setMarkdown(String markdown,boolean streaming){
+        if(disposed||source.equals(markdown)&&revision>0&&this.streaming==streaming)return;
+        source=markdown;
+        this.streaming=streaming;
+        revision++;
+        requestRender();
+    }
+    private void requestRender(){
+        if(disposed)return;
+        RichRenderQueue.Action action=renderQueue.request(loaded,streaming);
+        if(action==RichRenderQueue.Action.RENDER_NOW){
+            removeCallbacks(renderFrame);
+            renderLatest();
+        }else if(action==RichRenderQueue.Action.POST_FRAME){
+            if(isAttachedToWindow())postOnAnimation(renderFrame);
+            else renderQueue.detach();
+        }
+    }
+    private void apply(){
+        if(disposed)return;
+        RichRenderQueue.Action action=renderQueue.request(loaded,false);
+        if(action==RichRenderQueue.Action.RENDER_NOW){
+            removeCallbacks(renderFrame);
+            renderLatest();
+        }
+    }
+    private void renderLatest(){
+        if(disposed||!loaded)return;
+        shownPictures.clear();
+        String quoted=JSONObject.quote(source).replace("\u2028","\\u2028").replace("\u2029","\\u2029");
+        evaluateJavascript("window.CodexRich&&window.CodexRich.update("+quoted+","+dark+","+revision+","+(!fitContent)+","+streaming+","+fullscreenVisual+")",null);
+    }
+    private final Set<String> shownPictures = new java.util.HashSet<>();
+    private void hideShownCards() {
+        if (disposed || !(getParent() instanceof ViewGroup parent)) return;
+        for (String id : shownPictures) {
+            android.view.View card = parent.findViewWithTag("attachment:" + id);
+            if (card != null) card.setVisibility(GONE);
+        }
+    }
+
     private final class NativeCallbacks {
+        @JavascriptInterface public void loadPicture(String path, int forRevision) {
+            post(() -> {
+                if (disposed || forRevision != revision || !(getContext() instanceof MainActivity host)) return;
+                JSONObject file = ChatRows.linkedFile(linkFiles, path);
+                if (file == null) return;
+                host.loadPicture(chatId, file, (mime, data) -> {
+                    if (disposed || forRevision != revision) return;
+                    evaluateJavascript("window.CodexRich.showPicture(" + JSONObject.quote(path) + "," + forRevision
+                        + ",'" + mime + "','" + data + "')", null);
+                });
+            });
+        }
+        @JavascriptInterface public void pictureReady(String path, int forRevision) {
+            post(() -> {
+                if (disposed || forRevision != revision) return;
+                JSONObject file = ChatRows.linkedFile(linkFiles, path);
+                if (file == null) return;
+                shownPictures.add(file.optString("id"));
+                hideShownCards();
+            });
+        }
         @JavascriptInterface public void messageTapped(int forRevision) {
             post(() -> {
                 if (!disposed && isAttachedToWindow() && revision == forRevision && messageTap != null) messageTap.run();
@@ -169,6 +265,7 @@ final class RichMessageView extends WebView {
             bar.setPadding(ui.dp(8),ui.dp(6),ui.dp(12),ui.dp(6));
             body.addView(bar);
             RichMessageView web=new RichMessageView(host,"```"+kind+"\n"+source+"\n```",false);
+            web.fullscreenVisual = true;
             body.addView(web,new android.widget.LinearLayout.LayoutParams(-1,0,1));
             dialog.setContentView(body);
             dialog.setOnDismissListener(d->web.dispose());
@@ -183,8 +280,17 @@ final class RichMessageView extends WebView {
         @JavascriptInterface public void saveResource(String name,String base64){if(disposed||base64==null||base64.length()>16000000||!("diagram.svg".equals(name)||"diagram.png".equals(name)))return;post(()->{if(!disposed&&getContext() instanceof MainActivity)((MainActivity)getContext()).saveVisual(name,base64);});}
         @JavascriptInterface public void openRemoteImage(String url){if(url==null||url.length()>4096)return;post(()->{if(!disposed&&getContext() instanceof MainActivity)((MainActivity)getContext()).openRemoteImage(url);});}
     }
-    @Override protected void onAttachedToWindow(){super.onAttachedToWindow();if(!disposed)onResume();}
-    @Override protected void onDetachedFromWindow(){if(!disposed)onPause();super.onDetachedFromWindow();}
-    void dispose(){if(disposed)return;disposed=true;active.remove(this);stopLoading();removeJavascriptInterface("CodexNative");if(getParent() instanceof ViewGroup)((ViewGroup)getParent()).removeView(this);destroy();}
+    @Override protected void onAttachedToWindow(){
+        super.onAttachedToWindow();
+        if(!disposed){
+            onResume();
+            if(renderQueue.hasPending())requestRender();
+        }
+    }
+    @Override protected void onDetachedFromWindow(){
+        if(!disposed){onPause();removeCallbacks(renderFrame);renderQueue.detach();}
+        super.onDetachedFromWindow();
+    }
+    void dispose(){if(disposed)return;disposed=true;removeCallbacks(renderFrame);renderQueue.dispose();active.remove(this);stopLoading();removeJavascriptInterface("CodexNative");if(getParent() instanceof ViewGroup)((ViewGroup)getParent()).removeView(this);destroy();}
     static void release(Context context){for(RichMessageView view:new ArrayList<>(active))if(view.getContext()==context)view.dispose();}
 }

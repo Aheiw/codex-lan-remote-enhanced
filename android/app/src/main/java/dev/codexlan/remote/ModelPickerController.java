@@ -44,6 +44,8 @@ final class ModelPickerController {
         }
     }
 
+    private enum PopupKind { EFFORT, PICKER, UNAVAILABLE }
+
     private final Activity activity;
     private final UiKit ui;
     private final ExecutorService worker;
@@ -54,6 +56,11 @@ final class ModelPickerController {
     private final Map<String, ModelLoad> modelLoading = new HashMap<>();
     private String modelOpenWanted = "";
     private PopupWindow modelPopup;
+    private PopupKind popupKind;
+    private String popupThreadId = "";
+    private RemoteApi popupClient;
+    private int popupEpoch;
+    private JSONObject popupSettings;
 
     ModelPickerController(Activity activity, UiKit ui, ExecutorService worker, Host host) {
         this.activity = activity;
@@ -71,6 +78,11 @@ final class ModelPickerController {
             modelPopup.dismiss();
             modelPopup = null;
         }
+        popupKind = null;
+        popupThreadId = "";
+        popupClient = null;
+        popupEpoch = 0;
+        popupSettings = null;
     }
 
     void onStop() {
@@ -85,10 +97,12 @@ final class ModelPickerController {
         try {
             JSONObject prior = cached.optJSONObject("current");
             String fallbackTier = prior == null ? "default" : prior.optString("serviceTier", "default");
-            cached.put("current", new JSONObject()
-                .put("model", payload.optString("model"))
-                .put("effort", payload.optString("effort"))
-                .put("serviceTier", payload.optString("serviceTier", fallbackTier)));
+            JSONObject current = prior == null ? new JSONObject() : new JSONObject(prior.toString());
+            if (payload.has("model")) current.put("model", payload.optString("model"));
+            if (payload.has("effort")) current.put("effort", payload.optString("effort"));
+            current.put("serviceTier", payload.optString("serviceTier", fallbackTier));
+            cached.put("current", current);
+            refreshOpenPopup(cached, threadId, client, host.generation());
         } catch (Exception ignored) {}
     }
 
@@ -101,6 +115,7 @@ final class ModelPickerController {
         JSONObject thread = host.currentThread();
         JSONObject state = host.currentState();
         TextView modelChoice = host.anchor();
+        syncOpenPopup(client, thread, host.generation());
         if (client == null || thread == null || state == null || !state.optBoolean("online") || !thread.optBoolean("ready")) {
             if (open) ui.toast("连接电脑并等待聊天就绪后选择模型");
             return;
@@ -112,13 +127,13 @@ final class ModelPickerController {
         JSONObject cached = modelCache.get(key);
         if (cached != null && !thread.optString("model").isEmpty()) {
             try {
-                cached.put("current", new JSONObject()
-                    .put("model", thread.optString("model"))
-                    .put("effort", thread.optString("reasoningEffort"))
-                    .put("serviceTier", thread.optString("serviceTier", "default")));
+                cached.put("current", ModelPresentation.currentSettings(cached.optJSONObject("current"), thread));
             } catch (Exception ignored) {}
         }
-        if (open && cached != null) {
+        if (!open && cached != null) refreshOpenPopup(cached, threadId, client, epoch);
+        boolean cachedModelMatches = cached != null
+            && ModelPresentation.currentModel(cached.optJSONArray("models"), cached.optJSONObject("current")) != null;
+        if (open && cachedModelMatches) {
             modelOpenWanted = "";
             if (modelChoice != null) modelChoice.setAlpha(1);
             showModelMenu(cached.optJSONArray("models"), cached.optJSONObject("current"), threadId, client, epoch);
@@ -160,6 +175,13 @@ final class ModelPickerController {
                         modelCache.remove(oldest);
                         modelCacheAt.remove(oldest);
                     }
+                    JSONObject activeThread = host.currentThread();
+                    if (threadId.equals(host.selectedThreadId()) && activeThread != null
+                            && threadId.equals(activeThread.optString("id"))) {
+                        try {
+                            result.put("current", ModelPresentation.currentSettings(result.optJSONObject("current"), activeThread));
+                        } catch (Exception ignored) {}
+                    }
                     modelCache.put(key, result);
                     modelCacheAt.put(key, SystemClock.uptimeMillis());
                     if (key.equals(modelOpenWanted)) {
@@ -183,6 +205,45 @@ final class ModelPickerController {
                 });
             }
         });
+    }
+
+    private void refreshOpenPopup(JSONObject cached, String threadId, RemoteApi client, int epoch) {
+        if (modelPopup == null || !modelPopup.isShowing()) return;
+        if (!threadId.equals(popupThreadId) || popupClient != client || popupEpoch != epoch) {
+            dismiss();
+            return;
+        }
+        JSONObject current = cached.optJSONObject("current");
+        if (ModelPresentation.sameSettings(popupSettings, current)) return;
+        switch (popupKind == null ? PopupKind.UNAVAILABLE : popupKind) {
+            case EFFORT:
+            case UNAVAILABLE:
+                showModelMenu(cached.optJSONArray("models"), current, threadId, client, epoch);
+                break;
+            case PICKER:
+                showModelPicker(cached.optJSONArray("models"), current, threadId, client, epoch);
+                break;
+        }
+    }
+
+    private void syncOpenPopup(RemoteApi client, JSONObject thread, int epoch) {
+        if (modelPopup == null || !modelPopup.isShowing()) return;
+        if (client == null || thread == null || !thread.optBoolean("ready")
+                || client != popupClient || epoch != popupEpoch
+                || !popupThreadId.equals(thread.optString("id"))
+                || !popupThreadId.equals(host.selectedThreadId())) {
+            dismiss();
+            return;
+        }
+        JSONObject cached = modelCache.get(cacheKey(client, popupThreadId));
+        if (cached == null || thread.optString("model").trim().isEmpty()) {
+            dismiss();
+            return;
+        }
+        try {
+            cached.put("current", ModelPresentation.currentSettings(cached.optJSONObject("current"), thread));
+        } catch (Exception ignored) {}
+        refreshOpenPopup(cached, popupThreadId, client, epoch);
     }
 
     private boolean contextValid(String threadId, RemoteApi client, int epoch) {
@@ -218,12 +279,10 @@ final class ModelPickerController {
         TextView anchor = host.anchor();
         if (anchor == null || models == null || models.length() == 0) return;
 
-        JSONObject selected = models.optJSONObject(0);
-        for (int i = 0; i < models.length(); i++) {
-            JSONObject candidate = models.optJSONObject(i);
-            if (supplied != null && candidate.optString("model").equals(supplied.optString("model"))) {
-                selected = candidate;
-            }
+        JSONObject selected = ModelPresentation.currentModel(models, supplied);
+        if (selected == null) {
+            showUnavailableModel(models, supplied, threadId, client, epoch);
+            return;
         }
         final JSONObject model = selected;
         final JSONObject current = supplied == null ? new JSONObject() : supplied;
@@ -392,6 +451,45 @@ final class ModelPickerController {
             showModelPicker(models, current, threadId, client, epoch);
         });
         modelPopup = AnchoredMenu.show(activity, anchor, panel, ui.dp(320), false);
+        rememberPopup(PopupKind.EFFORT, threadId, client, epoch, current);
+    }
+
+    private void showUnavailableModel(JSONArray models, JSONObject current, String threadId, RemoteApi client, int epoch) {
+        TextView anchor = host.anchor();
+        if (anchor == null) return;
+        String currentName = ModelPresentation.compactName(current == null ? "" : current.optString("model"));
+        if (currentName.isEmpty()) currentName = "未知模型";
+
+        dismiss();
+        LinearLayout panel = ui.vertical();
+        panel.setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12));
+        panel.setBackground(ui.cardSurface(42, 42, 42, 22));
+
+        TextView name = ui.text(currentName, 15, ui.foreground);
+        name.setSingleLine(true);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        name.setTextIsSelectable(false);
+        panel.addView(name, new LinearLayout.LayoutParams(-1, ui.dp(30)));
+
+        TextView status = ui.text("当前模型不在电脑可用列表中", 12, ui.muted);
+        status.setTextIsSelectable(false);
+        panel.addView(status, new LinearLayout.LayoutParams(-1, ui.dp(24)));
+
+        TextView choose = ui.text("选择可用模型  ›", 14, ui.accent);
+        choose.setGravity(Gravity.CENTER_VERTICAL);
+        choose.setTextIsSelectable(false);
+        choose.setContentDescription("选择电脑提供的模型");
+        panel.addView(choose, new LinearLayout.LayoutParams(-1, ui.dp(34)));
+        choose.setOnClickListener(v -> {
+            if (!contextValid(threadId, client, epoch)) {
+                ui.toast("聊天或连接已变化，请重新打开模型设置");
+                return;
+            }
+            dismiss();
+            showModelPicker(models, current == null ? new JSONObject() : current, threadId, client, epoch);
+        });
+        modelPopup = AnchoredMenu.show(activity, anchor, panel, ui.dp(320), false);
+        rememberPopup(PopupKind.UNAVAILABLE, threadId, client, epoch, current);
     }
 
     private void showModelPicker(JSONArray models, JSONObject current, String threadId, RemoteApi client, int epoch) {
@@ -448,5 +546,14 @@ final class ModelPickerController {
         panel.addView(options, new LinearLayout.LayoutParams(-1, Math.min(ui.dp(models.length() * 40), maxListHeight)));
         menu[0] = AnchoredMenu.show(activity, anchor, panel, ui.dp(320), false);
         modelPopup = menu[0];
+        rememberPopup(PopupKind.PICKER, threadId, client, epoch, current);
+    }
+
+    private void rememberPopup(PopupKind kind, String threadId, RemoteApi client, int epoch, JSONObject settings) {
+        popupKind = kind;
+        popupThreadId = threadId;
+        popupClient = client;
+        popupEpoch = epoch;
+        popupSettings = settings == null ? new JSONObject() : ModelPresentation.currentSettings(settings, null);
     }
 }

@@ -9,7 +9,7 @@ $env:CODEX_LAN_TEST_KEYTOOL = Join-Path $env:JAVA_HOME 'bin\keytool.exe'
 npm test
 ```
 
-测试无需真实登录账号，也不会向模型发送消息。Windows GitHub Actions 只运行这些测试和脚本语法检查，不自动替换 Release、下载旧版 APK 或使用发行签名。
+测试无需真实登录账号，也不会向模型发送消息。GitHub Actions 的 `Verify enhanced source` 会运行 Node 与 Android 单元测试，并上传经过包名/版本/SHA 核验的 debug 测试 APK；它不会自动替换 Release 或使用发行签名。
 
 ## Android
 
@@ -24,6 +24,8 @@ npm test
 
 构建脚本运行单元测试和 `assembleDebug`，输出到 `.local/releases/`。Android 原生 EasyTier 库有固定哈希，`prepare-easytier.ps1` 优先使用 `.local/native/easytier/arm64-v8a/` 的已有文件，缺失时才获取固定版本；它不会下载编译工具。Maven 应用依赖仅在缓存缺失且未选择离线时下载。
 
+只运行单元测试可加 `-TestOnly`；该模式不访问签名密钥、不构建 APK，默认使用 768 MB 堆、Serial GC 和单 worker。资源紧张时可配合 `-GradleMaxHeap 512m` 调低测试进程堆；正式构建默认值仍为 2048 MB。
+
 可选参数：
 
 | 参数 | 用途 |
@@ -31,6 +33,7 @@ npm test
 | `-GradleUserHome` | 使用已有 Gradle 缓存目录 |
 | `-BuildRoot` | 指定可写构建目录，包括临时文件和测试输出 |
 | `-SigningKey` | 自己持续使用的本地调试签名，脚本使用默认 Android debug alias/password |
+| `-ApplicationIdSuffix` | 隔离测试安装的应用 ID 后缀；默认 `.render`，非默认值会在 APK 文件名标记 `emutest` |
 | `-MavenRepository` | 复用已有 Maven 格式本地仓库 |
 | `-Offline` | 禁止 Gradle 网络解析；要求 Maven 依赖已完整缓存 |
 | `-NatPierceApk` | 提供已下载的、匹配固定 SHA256 的官方 v1.06 APK，构建包含皎月连组件的完整版；不提供则构建首次从官网下载的轻量版 |
@@ -54,7 +57,7 @@ npm ci
 .\scripts\build-desktop-plugin.ps1 -ReuseInstalledPlugin 'C:\Path\To\Installed\codex-lan-desktop'
 ```
 
-脚本按 `dependency-hashes.json` 校验被复用的二进制，仅复制明确的源码、脚本、扩展及许可证，不复制电脑配置、证书、日志和上传文件。输出 `.local/releases/codex-lan-desktop-0.5.0-render.3.zip`。
+脚本按 `dependency-hashes.json` 校验被复用的二进制，仅复制明确的源码、脚本、扩展及许可证，不复制电脑配置、证书、日志和上传文件。输出 `.local/releases/codex-lan-desktop-<插件清单版本>.zip`。未指定 `-Version` 时使用插件清单版本；显式指定时，包内清单会同步为该版本。
 
 `Packet.dll` 不包含在插件 ZIP；安装器按上游流程从官方固定版本压缩包取得并验证。不需要内置 EasyTier 时仍保留上游安装流程，首次安装可能访问该下载。
 

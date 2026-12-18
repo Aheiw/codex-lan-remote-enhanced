@@ -21,7 +21,7 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
   const status = async () => ({ kind: 'codex-lan-manager', version: desktopVersion, config: await store.public(), addresses: addresses(), gateway: runtime.status(), easytier: easytier.status(), recovery: { ...recovery }, events });
   const startConfigured = async () => {
     const saved = await store.load(); if (!saved) throw Error('请先保存连接配置');
-    const config = { ...validateConfig(saved), secretCipher: saved.secretCipher };
+    const config = { ...validateConfig(saved, { allowOfflineLan: saved.mode === 'bundled' }), secretCipher: saved.secretCipher };
     if (config.mode === 'bundled') {
       const wasRunning = !!easytier.child;
       await easytier.start(config);
@@ -62,6 +62,20 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
     }
   });
   const restore = () => { cancelRestore(); return restoreAttempt(restoreGeneration); };
+  // Recover only the managed adapter. Keep LAN and NatPierce clients connected.
+  const needsAdapter = () => !closed && !easytier.child &&
+    runtime.active?.config?.mode === 'bundled' && runtime.active.config.autoStart;
+  const adapterTimer = setInterval(() => {
+    if (!needsAdapter()) return;
+    void enqueue(async () => {
+      if (!needsAdapter()) return;
+      const saved = await store.load();
+      if (!saved?.autoStart || saved.mode !== 'bundled') return;
+      await easytier.start(runtime.active.config);
+      record('已重新启动内置 EasyTier');
+    }).catch(() => record('内置 EasyTier 恢复失败，稍后重试'));
+  }, 15000);
+  adapterTimer.unref();
   const server = http.createServer(async (request, response) => {
     const reply = (code, body, type = 'application/json; charset=utf-8') => {
       response.writeHead(code, { 'content-type': type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer',
@@ -72,7 +86,7 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
       const origin = `http://127.0.0.1:${server.address().port}`;
       if (request.headers.host !== new URL(origin).host || (request.headers.origin && request.headers.origin !== origin)) throw fail(403, '仅允许本机设置页面');
       const url = new URL(request.url, origin);
-      if (request.method === 'GET' && ['/', '/app.js', '/style.css', '/qrcode.js'].includes(url.pathname)) {
+      if (request.method === 'GET' && ['/', '/app.js', '/chat-status.js', '/style.css', '/qrcode.js'].includes(url.pathname)) {
         const name = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
         reply(200, await readFile(join(assets, name), 'utf8'), name.endsWith('.html') ? 'text/html; charset=utf-8' : name.endsWith('.js') ? 'text/javascript; charset=utf-8' : 'text/css; charset=utf-8'); return;
       }
@@ -90,7 +104,7 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
         if (url.pathname === '/api/stop') { cancelRestore(); await runtime.stop(); await easytier.stop(); record('手机连接服务已停止'); return status(); }
         if (url.pathname === '/api/pairing') {
           if (input.apply === true) {
-            const draft = validateConfig(input.config);
+            const draft = validateConfig(input.config, { allowOfflineLan: input.config?.mode === 'bundled' });
             if (draft.mode !== input.mode) throw Error('配对方式与准备启用的连接方式不一致');
             // Reject invalid mobile network settings before writing config or changing a live connection.
             await pairingInfo({ address:`https://${draft.host}:${draft.port}`, fingerprint:'0'.repeat(64), code:'preflight', expiresAt:new Date(Date.now()+600000).toISOString() }, draft, input);
@@ -103,7 +117,10 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
           const active = runtime.active.config;
           const saved = await store.load();
           if (!saved) throw Error('请先保存连接配置');
-          if (JSON.stringify(active) !== JSON.stringify({ ...validateConfig(saved), secretCipher: saved.secretCipher })) throw Error('已保存配置尚未应用，请先应用并启动');
+          if (JSON.stringify(active) !== JSON.stringify({
+            ...validateConfig(saved, { allowOfflineLan: saved.mode === 'bundled' }),
+            secretCipher: saved.secretCipher,
+          })) throw Error('已保存配置尚未应用，请先应用并启动');
           // Validate credentials and mobile address before rotating a working pairing code.
           const info = await pairingInfo(runtime.pairing(false), active, input);
           return { ...info, ...runtime.pairing(input.rotate === true) };
@@ -124,5 +141,5 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
   server.maxConnections = 20; server.requestTimeout = 30000; server.headersTimeout = 10000;
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
   const url = `http://127.0.0.1:${server.address().port}/#${token}`;
-  return { server, token, url, status, start, restore, async close() { closed = true; cancelRestore(); await mutation.catch(() => {}); await runtime.stop(); await easytier.stop(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } };
+  return { server, token, url, status, start, restore, async close() { closed = true; clearInterval(adapterTimer); cancelRestore(); await mutation.catch(() => {}); await runtime.stop(); await easytier.stop(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } };
 }
