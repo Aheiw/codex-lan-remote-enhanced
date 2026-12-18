@@ -15,6 +15,7 @@ import javax.crypto.spec.GCMParameterSpec;
 final class SecureSession {
     private static final String ALIAS = "codex_lan_session_v1";
     private final SharedPreferences preferences;
+    private final EncryptedValueSnapshot snapshot = new EncryptedValueSnapshot();
     SecureSession(Context context) { this(context, "connection"); }
     SecureSession(Context context, String name) { preferences = context.getSharedPreferences(name, Context.MODE_PRIVATE); }
     private static synchronized SecretKey key() throws Exception {
@@ -42,12 +43,26 @@ final class SecureSession {
         String ciphertext = Base64.encodeToString(cipher.doFinal(value.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)), Base64.NO_WRAP);
         String iv = Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP);
         if (!preferences.edit().putString("ciphertext", ciphertext).putString("iv", iv).commit()) throw new Exception("无法保存连接信息");
+        snapshot.remember(ciphertext, iv);
     }
     JSONObject load() throws Exception {
-        if (!preferences.contains("ciphertext")) return null;
+        String ciphertext = preferences.getString("ciphertext", null);
+        String iv = preferences.getString("iv", null);
+        if (ciphertext == null) {
+            snapshot.remember(null, iv);
+            return null;
+        }
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, Base64.decode(preferences.getString("iv", ""), Base64.NO_WRAP)));
-        return new JSONObject(new String(cipher.doFinal(Base64.decode(preferences.getString("ciphertext", ""), Base64.NO_WRAP)), java.nio.charset.StandardCharsets.UTF_8));
+        cipher.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, Base64.decode(iv == null ? "" : iv, Base64.NO_WRAP)));
+        JSONObject value = new JSONObject(new String(cipher.doFinal(Base64.decode(ciphertext, Base64.NO_WRAP)), java.nio.charset.StandardCharsets.UTF_8));
+        snapshot.remember(ciphertext, iv);
+        return value;
     }
-    void clear() { preferences.edit().clear().apply(); }
+    boolean hasUnchangedSnapshot() {
+        return snapshot.matches(preferences.getString("ciphertext", null), preferences.getString("iv", null));
+    }
+    void clear() {
+        preferences.edit().clear().apply();
+        snapshot.remember(null, null);
+    }
 }

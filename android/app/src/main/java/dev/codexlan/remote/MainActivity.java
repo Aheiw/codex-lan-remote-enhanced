@@ -3079,6 +3079,7 @@ public final class MainActivity extends Activity {
 
     private void reloadNetworkConnection() {
         try {
+            if (storage.hasUnchangedSnapshot()) return;
             JSONObject saved = storage.load();
             if (saved == null) return;
             if (api == null || (api.fingerprint.equals(saved.optString("fingerprint")) && !ConnectionProfile.matches(saved, api.address, api.fingerprint, api.token))) {
