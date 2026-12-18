@@ -239,6 +239,14 @@ test('HTTP upload queue returns 429 only when full, then drains every accepted u
   );
   assert.equal(overflow.status, 429);
   assert.match(overflow.data.error, /队列已满/);
+  assert.equal(overflow.data.reason, 'UPLOAD_CAPACITY');
+  assert.equal(overflow.data.activeUploads.length, 2);
+  assert.ok(overflow.data.activeUploads.every(active =>
+    Number.isSafeInteger(active.ageMs) && active.ageMs >= 0 &&
+    Number.isSafeInteger(active.idleMs) && active.idleMs >= 0 &&
+    active.receivedBytes === 16 &&
+    Object.keys(active).sort().join(',') === 'ageMs,idleMs,receivedBytes'));
+  assert.doesNotMatch(JSON.stringify(overflow.data.activeUploads), /active-upload-operation|allowed-chat|token|path/i);
 
   for (const upload of active) upload.request.end(Buffer.alloc(16, 7));
   const activeResults = await Promise.all(active.map(upload => upload.response));
