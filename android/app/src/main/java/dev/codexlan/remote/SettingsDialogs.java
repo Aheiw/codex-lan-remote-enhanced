@@ -3,6 +3,8 @@ package dev.codexlan.remote;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.Dialog;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
@@ -324,46 +326,40 @@ final class SettingsDialogs {
     }
 
     private void notificationSettings() {
+        NotificationManager manager = activity.getSystemService(NotificationManager.class);
+        boolean appEnabled = manager != null && manager.areNotificationsEnabled();
+        NotificationPresentation.ChannelSpec[] channels =
+            NotificationPresentation.channels(ChatNotifications.resultChannel(activity));
+        int created = 0;
+        int visible = 0;
+        String[] items = new String[channels.length + 2];
+        items[0] = "应用通知权限 · " + NotificationPresentation.appStatus(appEnabled);
+        for (int i = 0; i < channels.length; i++) {
+            NotificationChannel channel = manager == null ? null : manager.getNotificationChannel(channels[i].id);
+            if (channel != null) {
+                created++;
+                if (channel.getImportance() != NotificationManager.IMPORTANCE_NONE) visible++;
+            }
+            items[i + 1] = channels[i].title + " · "
+                + NotificationPresentation.channelStatus(appEnabled, channel);
+        }
+        items[items.length - 1] = "后台运行与省电 · 打开系统设置";
         new AlertDialog.Builder(activity)
             .setTitle("通知与后台同步")
-            .setItems(
-                new String[]{
-                    "隐藏后台同步运行提示",
-                    "隐藏 EasyTier 运行提示",
-                    "任务完成：横幅/锁屏提醒",
-                    "需要审批：横幅/锁屏提醒",
-                    "全部通知类别与权限",
-                    "HyperOS 后台/省电设置"
-                },
-                (dialog, which) -> {
-                    if (which < 2) {
-                        String channel = which == 0 ? "chat_connection" : "easytier";
-                        new AlertDialog.Builder(activity)
-                            .setTitle("隐藏运行提示")
-                            .setMessage("在下一页关闭此通知类别即可隐藏常驻提示。请保留应用总通知权限，以及“连接成功”“需要审批”“任务完成或失败”类别。Android 系统自己的 VPN/活动应用标识仍由系统管理。")
-                            .setPositiveButton("打开此类别", (details, button) -> openNotificationChannel(channel))
-                            .setNegativeButton("返回", null)
-                            .show();
-                    } else if (which == 2 || which == 3) {
-                        String channel = which == 2 ? ChatNotifications.resultChannel(activity) : "chat_approval";
-                        new AlertDialog.Builder(activity)
-                            .setTitle("开启横幅与锁屏提醒")
-                            .setMessage("请在下一页启用通知、悬浮通知/横幅、锁屏通知，并选择提醒而非静默。若类别页面没有这些选项，请到应用通知设置开启“Codex LAN”的悬浮通知和锁屏通知；勿扰模式也可能抑制提示。锁屏息屏时不会显示亮屏顶部横幅，是否亮屏由系统通知设置决定。")
-                            .setPositiveButton("打开此类别", (details, button) -> openNotificationChannel(channel))
-                            .setNeutralButton("应用通知设置", (details, button) -> openAppNotificationSettings())
-                            .setNegativeButton("返回", null)
-                            .show();
-                    } else if (which == 4) {
-                        openAppNotificationSettings();
-                    } else {
-                        try {
-                            activity.startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
-                        } catch (ActivityNotFoundException ignored) {
-                            ui.toast("请在系统设置 → 省电策略中设为“无限制”");
-                        }
+            .setMessage(NotificationPresentation.summary(appEnabled, created, visible, channels.length))
+            .setItems(items, (dialog, which) -> {
+                if (which == 0) {
+                    openAppNotificationSettings();
+                } else if (which <= channels.length) {
+                    openNotificationChannel(channels[which - 1].id);
+                } else {
+                    try {
+                        activity.startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                    } catch (ActivityNotFoundException ignored) {
+                        ui.toast("请在系统设置 → 省电策略中设为“无限制”");
                     }
                 }
-            )
+            })
             .setNegativeButton("返回", null)
             .show();
     }

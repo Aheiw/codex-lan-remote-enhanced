@@ -1,6 +1,6 @@
 # 版本与接手说明
 
-权威公开仓库：[Aheiw/codex-lan-remote-enhanced](https://github.com/Aheiw/codex-lan-remote-enhanced)。记录时 `main` 为 `f4c3b40568021cda63b8990d955aa05e266929f1`；`fix/anr-main-thread` 的上一个云端验证基线为 `f7d1d016a13e9ae4f8c0496be0989b921ce59dc2`。该基线不在 `main`，其 APK 是功能分支测试包，不是主线发布版；分支最新 SHA 和 CI 状态以 GitHub 为准。
+权威公开仓库：[Aheiw/codex-lan-remote-enhanced](https://github.com/Aheiw/codex-lan-remote-enhanced)。记录时 `main` 为 `f4c3b40568021cda63b8990d955aa05e266929f1`；`fix/anr-main-thread` 当前推进到 `90f6093`，其 Android APK 仍是功能分支测试包，不是主线发布版；分支最新 SHA 和 CI 状态以 GitHub 为准。
 
 ## 版本对账
 
@@ -20,6 +20,8 @@
 - `b44e728` 将新建会话后的 Service 状态合并、历史快照保存移出主线程。
 - `bfdd86b` 在创建 API 成功回调后用新会话占位状态立即刷新界面，避免旧快照暂时覆盖新聊天。
 - `f7d1d01` 持久恢复脱敏的最近事件和 ANR 上下文；按系统退出时间过滤事件；限制渲染阶段采样，避免日志导出 I/O 阻塞事件记录；同步等待计时按聊天和刷新周期隔离，并在切换/断线后重置。
+- `ffb5eb6` 只对会话抽屉清除透明全屏 Dialog 的默认 dim，保留应用自己的右侧 scrim，避免两层遮罩叠加成纯黑；尚无设备视觉回归。
+- `90f6093` 将通知设置改为显示应用权限、已创建类别及其“提醒/静默/关闭/尚未创建”状态，并为后台同步、连接成功、审批、任务结果、EasyTier、皎月连提供直达系统类别设置；本地定向测试通过，设备设置页尚未验收。
 
 `f7d1d016a13e9ae4f8c0496be0989b921ce59dc2` 的 GitHub Actions [50338216726](https://github.com/Aheiw/codex-lan-remote-enhanced/actions/runs/50338216726) 已成功：Node **201/201**；Android `testDebugUnitTest`、`assembleDebug`、APK 身份检查与上传均成功。Artifact `codex-lan-remote-enhanced-android-f7d1d016a13e9ae4f8c0496be0989b921ce59dc2`（16,806,611 bytes，artifact ID `17244644753`，截至 `2026-12-19T16:28:51Z` 可下载）。包名 `dev.codexlan.remote.render`，versionCode `70`，versionName `0.5.0-render.38`，APK SHA-256 `1baa17e6af60984a4ae6a7b90c84c3a7736f1d4ed6c6edce8d948f5f76e817df`。这是 CI debug 测试包，不是发行签名。
 
@@ -37,11 +39,11 @@
 
 **ANR 仍未证实已修复。** 现有日志没有 `SYSTEM_ANR_TRACE` 或系统 ANR 栈；旧测试中出现过 HTTP 502，不能据此断言 ANR 根因。`MAIN_THREAD_STALL` 是应用 watchdog 样本，不等同 Android ANR。创建聊天需要 `currentState.online=true`；配对后再确认只创建一次、自动选中、返回前台不重复，并导出诊断日志。只有出现系统 ANR trace 才算 ANR 证据。
 
-消息重复/思考动态呈现已有源码和 Node 测试，但还没有本轮设备回归；侧栏黑屏及连接/通知设置也尚无专项验收，不能写成已修复。
+消息重复/思考动态呈现已有源码和 Node 测试，但还没有本轮设备回归；侧栏黑屏已有代码修复，通知设置已有状态展示代码与 JVM 单测，侧栏亮度和通知系统页仍未做设备专项验收，不能写成设备问题已修复。
 
 ## 接手步骤
 
 1. 新改动先做快速定向测试，相关批次验证通过后再提交推送；Android 构建与全量 CI 以公开 Actions 为准。
 2. 重新配对 `emulator-5554` 上的测试 app，并回归新建聊天、自动选中、切后台返回；验证侧栏及流式思考/正文表现。
 3. 复现无响应时导出诊断日志并抓 Android `lastanr`/系统 ANR trace；桌面侧记录 `initialize`、`thread/start`、`thread/name/set` 阶段耗时。不要把 502、跳帧或构建通过写成 ANR 根因。
-4. 完成设置/连接/通知的专项验收前，不进入仓库或 UI 美化阶段。
+4. 在 `emulator-5554` 上验收侧栏遮罩亮度、通知类别状态和连接方式入口；完成设置/连接/通知的专项验收前，不进入仓库或 UI 美化阶段。
