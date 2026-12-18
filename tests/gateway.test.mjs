@@ -167,6 +167,29 @@ async function waitForUploadState(store, predicate) {
   assert.fail(`upload state did not settle: active=${store.activeUploads}, inflight=${store.inflight.size}, waiting=${store.uploadWaiters.length}`);
 }
 
+async function waitForCapacitySnapshot(f, token, payload) {
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    const response = await f.request(
+      'POST',
+      '/v1/upload?threadId=allowed-chat&name=overflow.bin',
+      payload,
+      {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/octet-stream',
+        'idempotency-key': 'overflow-upload-operation-01',
+      },
+    );
+    assert.equal(response.status, 429);
+    if (response.data.activeUploads?.length === 2 &&
+        response.data.activeUploads.every(active => active.receivedBytes === 16)) {
+      return response;
+    }
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.fail('upload capacity snapshot did not observe both 16-byte active streams');
+}
+
 test('negotiated compression and sparse snapshots retain order, repairs and session authorization',async t=>{
   const f=await fixture(t),token=await f.pair(),headers={authorization:`Bearer ${token}`,'accept-encoding':'gzip'};
   let rows=[{id:'one',input:'a'.repeat(10000)},{id:'two',input:'b'.repeat(10000)}];
@@ -227,17 +250,7 @@ test('HTTP upload queue returns 429 only when full, then drains every accepted u
     },
   ));
   await waitForUploadState(store, () => store.uploadWaiters.length === 8);
-  const overflow = await f.request(
-    'POST',
-    '/v1/upload?threadId=allowed-chat&name=overflow.bin',
-    payload,
-    {
-      authorization: `Bearer ${token}`,
-      'content-type': 'application/octet-stream',
-      'idempotency-key': 'overflow-upload-operation-01',
-    },
-  );
-  assert.equal(overflow.status, 429);
+  const overflow = await waitForCapacitySnapshot(f, token, payload);
   assert.match(overflow.data.error, /队列已满/);
   assert.equal(overflow.data.reason, 'UPLOAD_CAPACITY');
   assert.equal(overflow.data.activeUploads.length, 2);
