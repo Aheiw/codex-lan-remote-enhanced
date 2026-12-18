@@ -2762,9 +2762,14 @@ public final class MainActivity extends Activity {
             drawer.setCanceledOnTouchOutside(true);
             drawer.show();
             if (drawer.getWindow() != null) {
-                drawer.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
-                drawer.getWindow().setLayout(-1, -1);
-                drawer.getWindow().setGravity(Gravity.START);
+                Window drawerWindow = drawer.getWindow();
+                drawerWindow.setBackgroundDrawableResource(android.R.color.transparent);
+                // The right side already has an explicit scrim. Disable the
+                // Dialog's default dim layer so the content is not doubled to black.
+                drawerWindow.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+                drawerWindow.setDimAmount(0f);
+                drawerWindow.setLayout(-1, -1);
+                drawerWindow.setGravity(Gravity.START);
             }
         } catch (Exception error) {
             ui.toast("聊天列表读取失败");
