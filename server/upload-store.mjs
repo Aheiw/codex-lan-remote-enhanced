@@ -5,12 +5,14 @@ import { registerUploadedFile, unregisterUploadedFile } from './chat-files.mjs';
 import { verifyComputerFolder } from './computer-files.mjs';
 
 const fail=(status,message)=>Object.assign(Error(message),{status});
+const MAX_ACTIVE_UPLOADS=2;
+const MAX_WAITING_UPLOADS=8;
 export function safeFilename(value){
   const name=String(value||'文件').normalize('NFC').replace(/[<>:"/\\|?*%\x00-\x1f\x7f]/g,'_').replace(/[. ]+$/g,'').slice(0,80);
   return !name||/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(name)||/^(?:metadata\.json|content\.partial)$/i.test(name)?'file_'+name:name;
 }
 export class UploadStore {
-  constructor(root){this.root=path.resolve(root);this.records=new Map();this.inflight=new Set();this.used=0;this.ready=this.load();}
+  constructor(root){this.root=path.resolve(root);this.records=new Map();this.inflight=new Set();this.activeUploads=0;this.uploadWaiters=[];this.used=0;this.ready=this.load();}
   async load(){
     await mkdir(this.root,{recursive:true,mode:0o700});
     for(const entry of await readdir(this.root,{withFileTypes:true})){
@@ -29,17 +31,57 @@ export class UploadStore {
     }
   }
   public(value){return{id:value.id,name:value.name,size:value.size,mime:value.mime,kind:value.kind};}
-  #begin(session,threadId,key){
+  #uploadLease(){
+    let released=false;
+    return()=>{if(released)return;released=true;this.#releaseUploadSlot();};
+  }
+  #releaseUploadSlot(){
+    const waiting=this.uploadWaiters.length;
+    for(let i=0;i<waiting;i++){
+      const waiter=this.uploadWaiters.shift();
+      if(waiter.signal?.aborted){waiter.signal.removeEventListener('abort',waiter.onAbort);waiter.reject(fail(499,'上传连接已中断'));continue;}
+      if(!waiter.ready()){this.uploadWaiters.push(waiter);continue;}
+      waiter.signal?.removeEventListener('abort',waiter.onAbort);
+      waiter.resolve(this.#uploadLease());
+      return;
+    }
+    this.activeUploads=Math.max(0,this.activeUploads-1);
+  }
+  #acquireUploadSlot(signal,ready=()=>true){
+    if(signal?.aborted)throw fail(499,'上传连接已中断');
+    if(this.activeUploads<MAX_ACTIVE_UPLOADS&&ready()){
+      this.activeUploads++;
+      return Promise.resolve(this.#uploadLease());
+    }
+    if(this.uploadWaiters.length>=MAX_WAITING_UPLOADS)throw fail(429,'电脑上传队列已满，请稍后重试');
+    return new Promise((resolve,reject)=>{
+      const waiter={resolve,reject,signal,ready,onAbort:null};
+      waiter.onAbort=()=>{
+        const index=this.uploadWaiters.indexOf(waiter);
+        if(index<0)return;
+        this.uploadWaiters.splice(index,1);
+        signal.removeEventListener('abort',waiter.onAbort);
+        reject(fail(499,'上传连接已中断'));
+      };
+      signal?.addEventListener('abort',waiter.onAbort,{once:true});
+      if(signal?.aborted){waiter.onAbort();return;}
+      this.uploadWaiters.push(waiter);
+    });
+  }
+  async #begin(session,threadId,key,signal){
     if(!/^[a-zA-Z0-9-]{16,80}$/.test(key||''))throw fail(400,'缺少有效上传编号');
     const id=createHash('sha256').update(JSON.stringify([session,threadId,key])).digest('hex');
-    if(this.inflight.has(id)||this.inflight.size>=2)throw fail(429,'已有文件正在上传，请稍后重试');
+    const releaseSlot=await this.#acquireUploadSlot(signal,()=>!this.inflight.has(id));
+    if(this.inflight.has(id)){releaseSlot();return this.#begin(session,threadId,key,signal);}
     this.inflight.add(id);
-    return id;
+    let released=false;
+    return{id,release:()=>{if(released)return;released=true;this.inflight.delete(id);releaseSlot();}};
   }
   // Only metadata belongs to the store. A directory never enters the download registry.
   async referenceDirectory({session,threadId,key,name,target,identity,authorized=()=>true}) {
     await this.ready;
-    const id = this.#begin(session,threadId,key);
+    const operation = await this.#begin(session,threadId,key);
+    const {id}=operation;
     const directory = path.join(this.root,id);
     try {
       if (!authorized()) throw fail(401,'设备授权已撤销');
@@ -60,13 +102,22 @@ export class UploadStore {
     } finally {
       try {
         if (!this.records.has(id)) await rm(directory,{recursive:true,force:true});
-      } finally { this.inflight.delete(id); }
+      } finally { operation.release(); }
     }
   }
   async receive(stream,{session,threadId,name,mime,key,authorized=()=>true}){
     await this.ready;
     name=safeFilename(name);mime=String(mime||'application/octet-stream').slice(0,160);
-    const id=this.#begin(session,threadId,key);
+    const aborted=new AbortController();
+    const onAborted=()=>aborted.abort();
+    const onClose=()=>{if(stream.aborted||('complete' in stream&&!stream.complete))aborted.abort();};
+    stream.once?.('aborted',onAborted);
+    stream.once?.('close',onClose);
+    if(stream.aborted)onAborted();
+    let operation;
+    try{operation=await this.#begin(session,threadId,key,aborted.signal);}
+    catch(error){stream.removeListener?.('aborted',onAborted);stream.removeListener?.('close',onClose);throw error;}
+    const {id}=operation;
     const prior=this.records.get(id),directory=path.join(this.root,id);
     let handle,completed=false;
     try{
@@ -84,7 +135,10 @@ export class UploadStore {
       await rename(path.join(directory,'content.partial'),value.path);await writeFile(path.join(directory,'metadata.json'),JSON.stringify(value),{mode:0o600});
       this.records.set(id,value);this.used+=size;registerUploadedFile(value);completed=true;return this.public(value);
     }catch(error){if(error.code==='ENOSPC'||error.code==='EDQUOT')throw fail(507,'电脑磁盘空间不足，请释放空间后重试');throw error;}
-    finally{try{if(handle)await handle.close();if(!prior&&!completed)await rm(directory,{recursive:true,force:true});}finally{this.inflight.delete(id);}}
+    finally{
+      try{if(handle)await handle.close();if(!prior&&!completed)await rm(directory,{recursive:true,force:true});}
+      finally{operation.release();stream.removeListener?.('aborted',onAborted);stream.removeListener?.('close',onClose);}
+    }
   }
   async resolve(ids,session,threadId){
     await this.ready;if(!Array.isArray(ids)||!ids.length||new Set(ids).size!==ids.length)throw fail(400,'附件列表无效或包含重复附件');

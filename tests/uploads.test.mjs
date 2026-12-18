@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,rm,readFile,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {Readable} from 'node:stream';
+import {PassThrough,Readable} from 'node:stream';
 import {UploadStore,safeFilename} from '../server/upload-store.mjs';
 import {attachmentInput,attachmentText} from '../server/attachment-input.mjs';
 import {fileReference,readChatFile,messageFiles} from '../server/chat-files.mjs';
@@ -33,6 +33,63 @@ test('unsubmitted removal, revocation, and filename normalization',async t=>{
  await store.discard(file.id,'device-a','chat-a');await assert.rejects(store.resolve([file.id],'device-a','chat-a'),/不属于/);
  for(const name of ['metadata.json','content.partial','CON','nul.txt'])assert.notEqual(safeFilename(name),name);
  assert.equal(safeFilename('a\nb%20.txt'),'a_b_20.txt');
+});
+
+test('concurrent uploads queue within the bound and aborted waiters release cleanly',async t=>{
+ const {store}=await fixture(t);
+ const gate=()=>{let release;const promise=new Promise(resolve=>release=resolve);return{promise,release};};
+ const firstGate=gate(),secondGate=gate();
+ const paused=wait=>Readable.from((async function*(){yield content;await wait.promise;})());
+ const first=store.receive(paused(firstGate),options);
+ const second=store.receive(paused(secondGate),{...options,key:'parallel-upload-operation-01'});
+ const waitFor=async predicate=>{for(let i=0;i<100;i++){if(predicate())return;await new Promise(resolve=>setTimeout(resolve,1));}throw Error('upload state did not settle');};
+ await waitFor(()=>store.inflight.size===2);
+ const abandoned=new Readable({read(){}});abandoned.aborted=false;abandoned.complete=false;
+ const canceled=store.receive(abandoned,{...options,key:'abandoned-upload-operation-01'});
+ await waitFor(()=>store.uploadWaiters.length===1);
+ abandoned.aborted=true;abandoned.emit('aborted');
+ await assert.rejects(canceled,error=>error.status===499);
+ assert.equal(store.uploadWaiters.length,0);
+ const third=store.receive(Readable.from([content]),{...options,key:'queued-upload-operation-001'});
+ await waitFor(()=>store.uploadWaiters.length===1);
+ firstGate.release();
+ const uploaded=await third;
+ assert.equal(uploaded.size,content.length);
+ secondGate.release();
+ await Promise.all([first,second]);
+ assert.equal(store.activeUploads,0);
+ assert.equal(store.inflight.size,0);
+});
+
+test('a concurrent retry with the same upload key waits and reuses the stored receipt',async t=>{
+ const {store}=await fixture(t);
+ let release;const gate=new Promise(resolve=>release=resolve);
+ const original=store.receive(Readable.from((async function*(){yield content;await gate;})()),options);
+ for(let i=0;i<100&&store.inflight.size===0;i++)await new Promise(resolve=>setTimeout(resolve,1));
+ const retry=store.receive(Readable.from([content]),options);
+ for(let i=0;i<100&&store.uploadWaiters.length===0;i++)await new Promise(resolve=>setTimeout(resolve,1));
+ assert.equal(store.uploadWaiters.length,1);
+ release();
+ const [first,second]=await Promise.all([original,retry]);
+ assert.deepEqual(second,first);
+ assert.equal(store.activeUploads,0);
+});
+
+test('an interrupted active upload releases its slot and allows the same key to retry',async t=>{
+ const {store}=await fixture(t);
+ const stream=new PassThrough();
+ stream.on('error',()=>{});
+ const uploading=store.receive(stream,options);
+ for(let i=0;i<100&&stream.listenerCount('readable')===0;i++)await new Promise(resolve=>setTimeout(resolve,1));
+ assert.ok(stream.listenerCount('readable')>0);
+ stream.write(content);
+ await new Promise(resolve=>setImmediate(resolve));
+ stream.destroy(new Error('client disconnected'));
+ await assert.rejects(uploading,/client disconnected/);
+ assert.equal(store.activeUploads,0);
+ assert.equal(store.inflight.size,0);
+ const retry=await store.receive(Readable.from([content]),options);
+ assert.equal(retry.size,content.length);
 });
 
 test('uploads exceed the former size, count, and total quota and restore every attachment',async t=>{
