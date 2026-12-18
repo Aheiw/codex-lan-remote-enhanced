@@ -127,7 +127,7 @@ export class ModernDesktopClient extends EventEmitter {
     this.pendingEventOverflows=new Set();
     this.maxPendingEventsPerThread=512;
     this.descriptorPath=descriptorPath||path.join(process.env.LOCALAPPDATA,'CodexLAN','secrets','live-bridge.local.json');
-    this.initialized=false;this.closed=false;this.cursor=0;this.clientId=randomUUID();
+    this.initialized=false;this.closed=false;this.cursor=0;this.lastEventSequence=0;this.clientId=randomUUID();
   }
   async connect(){
     this.endpoint=JSON.parse(await readFile(this.descriptorPath,'utf8'));
@@ -362,6 +362,15 @@ export class ModernDesktopClient extends EventEmitter {
       const batch=await this.http('/events?after='+this.cursor);this.cursor=batch.cursor;
       const transitions = new Set();
       for(const event of batch.events||[]){
+        // The bridge assigns a monotonic sequence to every native event. A
+        // repeated page (or a duplicated row in a recovered batch) must not
+        // append the same text delta twice. A new client starts at zero, so a
+        // restarted bridge gets a fresh sequence space with no stale state.
+        const sequence=Number(event?.sequence);
+        if(Number.isSafeInteger(sequence)&&sequence>0){
+          if(sequence<=this.lastEventSequence)continue;
+          this.lastEventSequence=sequence;
+        }
         const id=event.params?.threadId,state=this.states.get(id);
         if(!state){
           if(id&&(this.initializing.has(id)||this.watching.has(id)))this.bufferPendingEvent(id,event);

@@ -102,6 +102,40 @@ test('modern desktop replays watched events received before the initial thread r
   assert.equal(turn.items[0].text,'received during read');
 });
 
+test('replayed bridge sequence does not duplicate a streamed summary delta', async t => {
+  const client = new ModernDesktopClient();
+  t.after(() => client.close());
+  client.initialized = true;
+  client.states.set('chat', {
+    turns: [{ turnId: 'turn', status: 'inProgress', items: [{ id: 'reasoning', type: 'reasoning', summary: [] }] }],
+  });
+  let eventReads = 0;
+  client.http = async route => {
+    if (route.startsWith('/events?')) {
+      eventReads += 1;
+      if (eventReads === 1) {
+        const params = {
+          threadId: 'chat', turnId: 'turn', itemId: 'reasoning', summaryIndex: 0, delta: '思考中',
+        };
+        return {
+          cursor: 2,
+          events: [
+            { sequence: 1, method: 'item/reasoning/summaryTextDelta', params },
+            { sequence: 1, method: 'item/reasoning/summaryTextDelta', params: { ...params } },
+            { sequence: 2, method: 'item/reasoning/summaryTextDelta', params: { ...params } },
+          ],
+        };
+      }
+      return { cursor: 2, events: [] };
+    }
+    if (route === '/health') return { ready: true };
+    if (route === '/usage-metrics') return {};
+    throw Error('unexpected HTTP route ' + route);
+  };
+  await client.poll();
+  assert.deepEqual(client.states.get('chat').turns[0].items[0].summary, ['思考中思考中']);
+});
+
 test('unfollow invalidates an in-flight watch before it can restore subscription state', async t => {
   const client=new ModernDesktopClient({descriptorPath:'unused'});
   t.after(()=>client.close());
