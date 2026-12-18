@@ -925,14 +925,19 @@ final class ConnectionController {
             RadioGroup modes = new RadioGroup(activity);
             RadioButton lan = new RadioButton(activity);
             RadioButton et = new RadioButton(activity);
+            RadioButton nat = new RadioButton(activity);
             lan.setId(View.generateViewId());
             et.setId(View.generateViewId());
+            nat.setId(View.generateViewId());
             lan.setText("局域网直连 · 同一 Wi-Fi");
             et.setText("EasyTier · 异地组网");
+            nat.setText("皎月连 · 异地组网");
             lan.setTextColor(ui.foreground);
             et.setTextColor(ui.foreground);
+            nat.setTextColor(ui.foreground);
             modes.addView(lan);
             modes.addView(et);
+            modes.addView(nat);
             form.addView(modes);
 
             TextView hint = ui.text("", 13, ui.muted);
@@ -980,17 +985,30 @@ final class ConnectionController {
 
             modes.setOnCheckedChangeListener((group, id) -> {
                 boolean direct = id == lan.getId();
-                String key = direct ? "lan" : "easytier";
-                address.setText(profiles.optString(key, hints.optString(direct ? "lan" : "primary", direct ? "" : original.address)));
-                etSettings.setVisibility(direct ? View.GONE : View.VISIBLE);
+                boolean easyTier = id == et.getId();
+                boolean natPierce = id == nat.getId();
+                String key = direct ? "lan" : easyTier ? "easytier" : "natpierce";
+                address.setText(profiles.optString(key, hints.optString(
+                    direct ? "lan" : "primary", direct ? "" : original.address
+                )));
+                address.setVisibility(natPierce ? View.GONE : View.VISIBLE);
+                discover.setVisibility(natPierce ? View.GONE : View.VISIBLE);
+                etSettings.setVisibility(easyTier ? View.VISIBLE : View.GONE);
+                natSettings.setVisibility(natPierce ? View.VISIBLE : View.GONE);
                 hint.setText(direct
                     ? "填写电脑的局域网 IPv4。电脑插件需绑定此地址，或开启额外局域网直连。"
-                    : "先连接 EasyTier，再填写电脑虚拟 IP。切换地址仍会校验同一电脑证书及授权。");
+                    : easyTier
+                        ? "先连接 EasyTier，再填写电脑虚拟 IP。切换地址仍会校验同一电脑证书及授权。"
+                        : "皎月连会在独立页面完成登录、虚拟网络授权和电脑选择。");
                 if (connectionMenu[0] != null) {
                     form.post(() -> AnchoredMenu.resize(activity, anchor, connectionCard[0], connectionMenu[0]));
                 }
             });
-            modes.check("easytier".equals(NetworkSettings.preferences(activity).getString("networkMode", "")) ? et.getId() : lan.getId());
+            String savedMode = NetworkSettings.preferences(activity).getString("networkMode", "");
+            modes.check(
+                "natpierce".equals(savedMode) ? nat.getId()
+                    : "easytier".equals(savedMode) ? et.getId() : lan.getId()
+            );
 
             TextView feedback = ui.text("验证成功后才会保存，不需要重新配对同一台电脑。", 12, ui.muted);
             form.addView(feedback);
@@ -1014,7 +1032,14 @@ final class ConnectionController {
             });
 
             verify.setOnClickListener(v -> {
-                final String mode = modes.getCheckedRadioButtonId() == lan.getId() ? "lan" : "easytier";
+                final int selected = modes.getCheckedRadioButtonId();
+                final String mode = selected == lan.getId() ? "lan"
+                    : selected == et.getId() ? "easytier" : "natpierce";
+                if ("natpierce".equals(mode)) {
+                    dialog.dismiss();
+                    host.onOpenNatPierce();
+                    return;
+                }
                 final RemoteApi candidate;
                 try {
                     candidate = new RemoteApi(MobileState.connectionAddress(address.getText().toString()), original.fingerprint, original.token);
