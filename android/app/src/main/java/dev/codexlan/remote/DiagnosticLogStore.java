@@ -55,6 +55,8 @@ final class DiagnosticLogStore {
     private final int maxBytes;
     private final int segmentBytes;
     private final ArrayDeque<String> recentEvents = new ArrayDeque<>();
+    private final Object memoryLock = new Object();
+    private final Object ioLock = new Object();
 
     DiagnosticLogStore(File file) {
         this(file, MAX_LOG_BYTES);
@@ -68,48 +70,53 @@ final class DiagnosticLogStore {
         this.segmentBytes = maxBytes / 2;
     }
 
-    synchronized void appendEvent(String event) throws IOException {
+    void appendEvent(String event) throws IOException {
         appendRecord(noteEvent(event));
     }
 
-    synchronized void appendActivityEvent(String phase, String activityName) throws IOException {
+    void appendActivityEvent(String phase, String activityName) throws IOException {
         appendRecord(noteActivityEvent(phase, activityName));
     }
 
-    synchronized String noteEvent(String event) {
+    String noteEvent(String event) {
         if (!EVENTS.contains(event)) return null;
-        return remember("EVENT " + event);
+        return remember("EVENT " + event, true);
     }
 
-    synchronized String noteActivityEvent(String phase, String activityName) {
+    String noteActivityEvent(String phase, String activityName) {
         if (!ACTIVITIES.contains(activityName)) activityName = "OtherActivity";
         if (!Arrays.asList("created", "started", "resumed", "paused", "stopped", "destroyed").contains(phase)) return null;
-        return remember("EVENT activity." + phase + "." + activityName);
+        return remember("EVENT activity." + phase + "." + activityName, true);
     }
 
-    synchronized String noteState(String domain, String state) {
+    String noteState(String domain, String state) {
         if (!validState(domain, state)) return null;
-        return remember("STATE " + domain + "=" + state);
+        return remember("STATE " + domain + "=" + state, true);
     }
 
-    synchronized String notePhase(String phase, long durationMillis) {
+    String notePhase(String phase, long durationMillis) {
         if (!PHASES.contains(phase)) return null;
-        return remember("PHASE " + phase + " duration_ms=" + Math.max(0, durationMillis));
+        return remember("PHASE " + phase + " duration_ms=" + Math.max(0, durationMillis), !phase.startsWith("render."));
     }
 
-    synchronized List<String> recentEvents() {
-        return new ArrayList<>(recentEvents);
+    List<String> recentEvents() {
+        synchronized (memoryLock) {
+            return new ArrayList<>(recentEvents);
+        }
     }
 
-    synchronized void appendRecord(String record) throws IOException {
-        if (record != null) appendLine(record);
+    void appendRecord(String record) throws IOException {
+        if (record == null) return;
+        synchronized (ioLock) {
+            appendLine(record);
+        }
     }
 
-    synchronized void appendCrash(Throwable error) throws IOException {
+    void appendCrash(Throwable error) throws IOException {
         appendCrash(error, recentEvents());
     }
 
-    synchronized void appendCrash(Throwable error, List<String> recent) throws IOException {
+    void appendCrash(Throwable error, List<String> recent) throws IOException {
         StringBuilder entry = new StringBuilder("UNCAUGHT_EXCEPTION\n");
         Throwable cause = error;
         int causeDepth = 0;
@@ -131,11 +138,11 @@ final class DiagnosticLogStore {
         appendWithRecent(entry.toString(), recent);
     }
 
-    synchronized void appendMainThreadStall(long durationMillis, StackTraceElement[] frames) throws IOException {
+    void appendMainThreadStall(long durationMillis, StackTraceElement[] frames) throws IOException {
         appendMainThreadStall(durationMillis, frames, recentEvents());
     }
 
-    synchronized void appendMainThreadStall(
+    void appendMainThreadStall(
         long durationMillis,
         StackTraceElement[] frames,
         List<String> recent
@@ -155,7 +162,7 @@ final class DiagnosticLogStore {
         appendWithRecent(entry.toString(), recent);
     }
 
-    synchronized boolean appendSystemAnrTrace(InputStream trace, long timestampMillis) throws IOException {
+    boolean appendSystemAnrTrace(InputStream trace, long timestampMillis) throws IOException {
         if (trace == null) return false;
         StringBuilder entry = new StringBuilder("SYSTEM_ANR_TRACE\n")
             .append("exit_timestamp_ms=").append(Math.max(0, timestampMillis)).append('\n');
@@ -182,28 +189,133 @@ final class DiagnosticLogStore {
             }
         }
         if (frames == 0) return false;
-        appendWithRecent(entry.toString(), recentEvents());
+        appendWithRecent(entry.toString(), recentEventsAtOrBefore(timestampMillis));
         return true;
     }
 
-    synchronized void writeTo(OutputStream output) throws IOException {
-        copyTo(previousFile, output);
-        copyTo(file, output);
+    private List<String> recentEventsAtOrBefore(long timestampMillis) {
+        if (timestampMillis <= 0) return new ArrayList<>();
+        List<String> recent = recentEvents();
+        List<String> beforeExit = new ArrayList<>(recent.size());
+        for (String line : recent) {
+            int separator = line.indexOf(' ');
+            if (separator <= 0) continue;
+            try {
+                // ApplicationExitInfo timestamps have millisecond precision.
+                if (Instant.parse(line.substring(0, separator)).toEpochMilli() <= timestampMillis) {
+                    beforeExit.add(line);
+                }
+            } catch (Exception invalidTimestamp) {
+                // Invalid in-memory records cannot provide trustworthy ANR context.
+            }
+        }
+        return beforeExit;
     }
 
-    synchronized byte[] readAll() throws IOException {
-        try (ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+    void writeTo(OutputStream output) throws IOException {
+        synchronized (ioLock) {
             copyTo(previousFile, output);
             copyTo(file, output);
-            return output.toByteArray();
         }
     }
 
-    private String remember(String body) {
+    byte[] readAll() throws IOException {
+        synchronized (ioLock) {
+            try (ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+                copyTo(previousFile, output);
+                copyTo(file, output);
+                return output.toByteArray();
+            }
+        }
+    }
+
+    void restoreRecentEvents() throws IOException {
+        ArrayDeque<String> recovered = new ArrayDeque<>();
+        synchronized (ioLock) {
+            readRecentEvents(previousFile, recovered);
+            readRecentEvents(file, recovered);
+        }
+        synchronized (memoryLock) {
+            ArrayDeque<String> pending = new ArrayDeque<>(recentEvents);
+            recentEvents.clear();
+            for (String line : recovered) rememberLine(line);
+            for (String line : pending) rememberLine(line);
+        }
+    }
+
+    private String remember(String body, boolean includeInRecent) {
         String line = Instant.now().toString() + " " + body + "\n";
+        if (includeInRecent) {
+            synchronized (memoryLock) {
+                rememberLine(line);
+            }
+        }
+        return line;
+    }
+
+    private void rememberLine(String line) {
         recentEvents.addLast(line);
         while (recentEvents.size() > MAX_RECENT_EVENTS) recentEvents.removeFirst();
-        return line;
+    }
+
+    private static void readRecentEvents(File source, ArrayDeque<String> recovered) throws IOException {
+        if (!source.isFile()) return;
+        try (BufferedReader reader = new BufferedReader(
+            new InputStreamReader(new FileInputStream(source), StandardCharsets.UTF_8)
+        )) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.length() > 512) continue;
+                String safe = recoverableRecord(line);
+                if (safe == null) continue;
+                recovered.addLast(safe);
+                while (recovered.size() > MAX_RECENT_EVENTS) recovered.removeFirst();
+            }
+        }
+    }
+
+    private static String recoverableRecord(String line) {
+        int separator = line.indexOf(' ');
+        if (separator <= 0) return null;
+        String timestamp = line.substring(0, separator);
+        try {
+            Instant.parse(timestamp);
+        } catch (Exception invalidTimestamp) {
+            return null;
+        }
+        String body = line.substring(separator + 1);
+        if (!isSafeContextRecord(body)) return null;
+        return timestamp + " " + body + "\n";
+    }
+
+    private static boolean isSafeContextRecord(String body) {
+        if (body.startsWith("EVENT ")) {
+            String event = body.substring("EVENT ".length());
+            if (EVENTS.contains(event)) return true;
+            if (!event.startsWith("activity.")) return false;
+            String[] parts = event.substring("activity.".length()).split("\\.", 2);
+            return parts.length == 2
+                && Arrays.asList("created", "started", "resumed", "paused", "stopped", "destroyed").contains(parts[0])
+                && ACTIVITIES.contains(parts[1]);
+        }
+        if (body.startsWith("STATE ")) {
+            String state = body.substring("STATE ".length());
+            int separator = state.indexOf('=');
+            return separator > 0 && state.indexOf('=', separator + 1) < 0
+                && validState(state.substring(0, separator), state.substring(separator + 1));
+        }
+        if (!body.startsWith("PHASE ")) return false;
+        String phaseAndDuration = body.substring("PHASE ".length());
+        int separator = phaseAndDuration.indexOf(" duration_ms=");
+        if (separator <= 0) return false;
+        String phase = phaseAndDuration.substring(0, separator);
+        if (!PHASES.contains(phase) || phase.startsWith("render.")) return false;
+        String duration = phaseAndDuration.substring(separator + " duration_ms=".length());
+        if (duration.isEmpty()) return false;
+        for (int i = 0; i < duration.length(); i++) {
+            if (!Character.isDigit(duration.charAt(i))) return false;
+        }
+        return true;
     }
 
     private static boolean validState(String domain, String state) {
@@ -249,14 +361,14 @@ final class DiagnosticLogStore {
                 entry.append(recentHeader);
                 for (int i = first; i < recent.size(); i++) entry.append(recent.get(i));
             }
-            appendLine(prefix + entry);
+            synchronized (ioLock) {
+                appendLine(prefix + entry);
+            }
             return;
         }
-        appendLine(prefix + entry);
-    }
-
-    private void append(String body) throws IOException {
-        appendLine(Instant.now().toString() + " " + body);
+        synchronized (ioLock) {
+            appendLine(prefix + entry);
+        }
     }
 
     private void appendLine(String line) throws IOException {

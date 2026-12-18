@@ -34,6 +34,7 @@ final class Diagnostics {
     });
     private static final Object STATE_LOCK = new Object();
     private static final Map<String, String> LAST_STATES = new HashMap<>();
+    private static final DiagnosticPhaseSampler PHASE_SAMPLER = new DiagnosticPhaseSampler();
     private static final AtomicLong writeFailures = new AtomicLong();
     private static volatile DiagnosticLogStore store;
     private static boolean installed;
@@ -44,6 +45,8 @@ final class Diagnostics {
         if (installed) return;
         installed = true;
         store = new DiagnosticLogStore(new java.io.File(application.getFilesDir(), "diagnostics/codex-lan.log"));
+        DiagnosticLogStore startupStore = store;
+        enqueue(() -> startupStore.restoreRecentEvents());
         recordEvent("diagnostics.started");
 
         application.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
@@ -103,7 +106,9 @@ final class Diagnostics {
 
     static void recordPhase(String phase, long durationMillis) {
         DiagnosticLogStore current = store;
-        if (current != null) enqueueRecord(current.notePhase(phase, durationMillis));
+        if (current != null && PHASE_SAMPLER.shouldRecord(phase, android.os.SystemClock.elapsedRealtime())) {
+            enqueueRecord(current.notePhase(phase, durationMillis));
+        }
     }
 
     static void export(Context context, Uri destination, ExportCallback callback) {

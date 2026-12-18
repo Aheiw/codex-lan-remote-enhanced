@@ -47,7 +47,7 @@ public final class SessionService extends Service {
     private volatile String recoveredSelectionFrom = "";
     private volatile long refreshVersion;
     private volatile RemoteApi api;
-    private long selectedSyncPendingSince;
+    private final SyncWaitTracker syncWait = new SyncWaitTracker();
     private LiveSyncBridge liveSync;
     private HistoryCache cache;
     private final ExecutorService cacheWorker=Executors.newSingleThreadExecutor();
@@ -80,24 +80,23 @@ public final class SessionService extends Service {
     }
     private synchronized void updatePhaseForState(JSONObject state) {
         if (state == null || !state.optBoolean("online")) {
+            syncWait.reset();
             Diagnostics.recordState("sync", "offline");
             return;
         }
         JSONObject thread = selectedThread(state);
         if (thread == null) {
-            selectedSyncPendingSince = selectedSyncPendingSince == 0 ? SystemClock.elapsedRealtime() : selectedSyncPendingSince;
+            syncWait.waiting(selection, refreshVersion, SystemClock.elapsedRealtime());
             Diagnostics.recordState("sync", catalogSynced ? "waiting_chat" : "waiting_catalog");
             setConnecting(catalogSynced ? "已连接电脑，正在等待所选聊天…" : "已连接电脑，正在同步会话列表…");
         } else if (thread.optBoolean("ready")) {
             Diagnostics.recordState("sync", "ready");
-            if (selectedSyncPendingSince != 0) {
-                Diagnostics.recordPhase("sync.await_desktop_ready", SystemClock.elapsedRealtime() - selectedSyncPendingSince);
-                selectedSyncPendingSince = 0;
-            }
+            long waitMillis = syncWait.ready(selection, refreshVersion, SystemClock.elapsedRealtime());
+            if (waitMillis >= 0) Diagnostics.recordPhase("sync.await_desktop_ready", waitMillis);
             phase = ConnectionPhase.CONNECTED;
             syncConnectedMessage();
         } else {
-            selectedSyncPendingSince = selectedSyncPendingSince == 0 ? SystemClock.elapsedRealtime() : selectedSyncPendingSince;
+            syncWait.waiting(selection, refreshVersion, SystemClock.elapsedRealtime());
             String status = thread.optString("liveSyncStatus");
             String stage = thread.optString("liveSyncStage");
             if ("retrying".equals(status)) {
@@ -172,6 +171,7 @@ public final class SessionService extends Service {
     private final android.os.Handler networkHandler=new android.os.Handler(android.os.Looper.getMainLooper());
     private final Runnable networkChanged=()->{if(started&&!stopped){
         refreshVersion++;
+        syncWait.reset();
         catalogSynced=false;
         catalogFetchedAt=0;
         // Link properties can change while the same desktop is still reachable.
@@ -213,6 +213,7 @@ public final class SessionService extends Service {
                     RemoteApi replacement=new RemoteApi(saved.getString("address"),saved.getString("fingerprint"),saved.getString("token"));
                     replaceRoute(replacement);
                     synchronized (stateLock) { latest = MobileState.offline(latest); }
+                    syncWait.reset();
                     refreshVersion++;
                     catalogSynced=false;
                     catalogFetchedAt=0;
@@ -251,6 +252,7 @@ public final class SessionService extends Service {
                 String createdName = intent.getStringExtra("name");
                 String baseId = intent.getStringExtra("baseThreadId");
                 if (!initialStart) {
+                    syncWait.reset();
                     refreshVersion++;
                     cancelReads();
                 }
@@ -278,7 +280,7 @@ public final class SessionService extends Service {
                 return START_NOT_STICKY;
             }
             if (intent.hasExtra("threadId") && !intent.getStringExtra("threadId").equals(selection)) {
-                selection = intent.getStringExtra("threadId");recoveredSelectionFrom=""; refreshVersion++; usageFetchedAt = 0;
+                selection = intent.getStringExtra("threadId");recoveredSelectionFrom=""; refreshVersion++; syncWait.reset(); usageFetchedAt = 0;
                 setConnecting("正在同步所选聊天…");
                 synchronized(stateLock){if(latest!=null)latest.put("selectedThreadId",selection);}
             }
@@ -293,6 +295,7 @@ public final class SessionService extends Service {
                             selection = latest.optString("selectedThreadId");
                             recoveredSelectionFrom = "";
                             refreshVersion++;
+                            syncWait.reset();
                         }
                     }
                 }
@@ -592,6 +595,7 @@ public final class SessionService extends Service {
             RemoteApi polling=null;
             try {
                 if (!networkReady(owner,epoch)) {
+                    syncWait.reset();
                     if (latest != null && latest.optBoolean("online")) {
                         synchronized (stateLock) { latest = MobileState.offline(latest); }
                         Diagnostics.recordState("sync", "offline");
@@ -684,7 +688,7 @@ public final class SessionService extends Service {
                     }
                 }
                 if(MobileState.pollObsolete(epoch,refreshVersion,requestedSelection,selection,owner==api)||stopped)continue;
-                try { synchronized(stateLock){latest=MobileState.offline(latest);}notifications.disconnected(); } catch (Exception ignored) {}
+                try { synchronized(stateLock){latest=MobileState.offline(latest);}syncWait.reset();notifications.disconnected(); } catch (Exception ignored) {}
                 connectionAnnounced = false;
                 String failure = ConnectionFailure.describe(error);
                 NatPierceVpnService.syncState(owner.address, false, failure);

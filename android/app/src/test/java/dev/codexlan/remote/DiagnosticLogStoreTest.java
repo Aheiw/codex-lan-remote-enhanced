@@ -3,7 +3,11 @@ package dev.codexlan.remote;
 import java.io.ByteArrayOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Test;
 import static org.junit.Assert.*;
 
@@ -90,7 +94,7 @@ public class DiagnosticLogStoreTest {
         log.delete();
         DiagnosticLogStore store = new DiagnosticLogStore(log, 2048);
         for (int i = 0; i < DiagnosticLogStore.MAX_RECENT_EVENTS + 11; i++) {
-            store.appendRecord(store.notePhase("render.build_rows", i));
+            store.appendRecord(store.notePhase("sync.state_poll", i));
         }
 
         java.util.List<String> recent = store.recentEvents();
@@ -131,5 +135,169 @@ public class DiagnosticLogStoreTest {
         assertFalse(contents.contains("Other.java:9"));
         log.delete();
         new File(log.getPath() + ".previous").delete();
+    }
+
+    @Test public void restoredContextSurvivesRotationAndIsAttachedToPreviousProcessAnr() throws Exception {
+        File log = File.createTempFile("codex-diagnostics", ".log");
+        log.delete();
+        DiagnosticLogStore firstProcess = new DiagnosticLogStore(log, 4096);
+        firstProcess.appendEvent("diagnostics.started");
+        firstProcess.appendRecord(firstProcess.noteState("sync", "waiting_catalog"));
+        for (int i = 0; i < 30; i++) {
+            firstProcess.appendRecord(firstProcess.notePhase("sync.state_poll", i));
+        }
+        firstProcess.appendRecord(firstProcess.noteState("sync", "waiting_chat"));
+        for (int i = 0; i < 20; i++) {
+            firstProcess.appendRecord(firstProcess.notePhase("sync.state_poll", i + 30));
+        }
+        firstProcess.appendRecord(firstProcess.noteState("sync", "ready"));
+
+        DiagnosticLogStore restartedProcess = new DiagnosticLogStore(log, 4096);
+        restartedProcess.restoreRecentEvents();
+        java.util.List<String> recovered = restartedProcess.recentEvents();
+        assertTrue(recovered.stream().anyMatch(line -> line.contains("STATE sync=waiting_chat")));
+        assertTrue(recovered.stream().anyMatch(line -> line.contains("STATE sync=ready")));
+        assertTrue(recovered.size() <= DiagnosticLogStore.MAX_RECENT_EVENTS);
+        File previousFile = new File(log.getPath() + ".previous");
+        assertTrue(previousFile.isFile());
+        String previous = new String(
+            java.nio.file.Files.readAllBytes(previousFile.toPath()),
+            StandardCharsets.UTF_8
+        );
+        String current = new String(java.nio.file.Files.readAllBytes(log.toPath()), StandardCharsets.UTF_8);
+        String previousOnlyRecord = java.util.Arrays.stream(previous.split("\\R"))
+            .filter(line -> line.contains("PHASE sync.state_poll duration_ms="))
+            .filter(line -> !current.contains(line))
+            .findFirst()
+            .orElse(null);
+        assertNotNull(previousOnlyRecord);
+        assertTrue(recovered.stream().anyMatch(line -> line.trim().equals(previousOnlyRecord)));
+
+        String trace = "\"main\" prio=5 tid=1 Runnable\n"
+            + "   at dev.codexlan.remote.MainActivity.render(MainActivity.java:18)\n"
+            + "\"worker\" prio=5 tid=2 Waiting\n"
+            + "   at sample.Other.wait(Other.java:9)\n";
+        assertTrue(restartedProcess.appendSystemAnrTrace(
+            new ByteArrayInputStream(trace.getBytes(StandardCharsets.UTF_8)),
+            System.currentTimeMillis() + 10_000
+        ));
+        String contents = new String(restartedProcess.readAll(), StandardCharsets.UTF_8);
+        String anr = contents.substring(contents.lastIndexOf("SYSTEM_ANR_TRACE"));
+        assertTrue(anr.contains("RECENT_EVENTS"));
+        assertTrue(anr.contains("STATE sync=waiting_chat"));
+        assertTrue(anr.contains("STATE sync=ready"));
+        assertFalse(anr.contains("Other.java:9"));
+        log.delete();
+        previousFile.delete();
+    }
+
+    @Test public void systemAnrContextExcludesEventsAfterExitTimestamp() throws Exception {
+        File log = File.createTempFile("codex-diagnostics", ".log");
+        log.delete();
+        DiagnosticLogStore store = new DiagnosticLogStore(log);
+        store.appendRecord(store.noteState("sync", "waiting_chat"));
+        long exitTimestampMillis = System.currentTimeMillis();
+        while (System.currentTimeMillis() <= exitTimestampMillis) Thread.sleep(1);
+        store.appendRecord(store.noteState("sync", "ready"));
+
+        String trace = "\"main\" prio=5 tid=1 Runnable\n"
+            + "   at dev.codexlan.remote.MainActivity.render(MainActivity.java:18)\n";
+        assertTrue(store.appendSystemAnrTrace(
+            new ByteArrayInputStream(trace.getBytes(StandardCharsets.UTF_8)),
+            exitTimestampMillis
+        ));
+
+        String contents = new String(store.readAll(), StandardCharsets.UTF_8);
+        String anr = contents.substring(contents.lastIndexOf("SYSTEM_ANR_TRACE"));
+        assertTrue(anr.contains("STATE sync=waiting_chat"));
+        assertFalse(anr.contains("STATE sync=ready"));
+        log.delete();
+        new File(log.getPath() + ".previous").delete();
+    }
+
+    @Test public void renderTimingFloodDoesNotEvictImportantRecentContext() throws Exception {
+        File log = File.createTempFile("codex-diagnostics", ".log");
+        log.delete();
+        DiagnosticLogStore store = new DiagnosticLogStore(log, 4096);
+        store.appendRecord(store.noteState("sync", "waiting_catalog"));
+        store.appendRecord(store.noteActivityEvent("resumed", "MainActivity"));
+        for (int i = 0; i < 100; i++) {
+            store.appendRecord(store.notePhase("render.apply_rows", i));
+        }
+
+        java.util.List<String> recent = store.recentEvents();
+        assertTrue(recent.stream().anyMatch(line -> line.contains("STATE sync=waiting_catalog")));
+        assertTrue(recent.stream().anyMatch(line -> line.contains("activity.resumed.MainActivity")));
+        assertFalse(recent.stream().anyMatch(line -> line.contains("render.apply_rows")));
+        log.delete();
+        new File(log.getPath() + ".previous").delete();
+    }
+
+    @Test public void inMemoryEventRecordingDoesNotWaitForSlowExportOutput() throws Exception {
+        File log = File.createTempFile("codex-diagnostics", ".log");
+        log.delete();
+        DiagnosticLogStore store = new DiagnosticLogStore(log);
+        store.appendEvent("diagnostics.started");
+
+        CountDownLatch outputBlocked = new CountDownLatch(1);
+        CountDownLatch releaseOutput = new CountDownLatch(1);
+        CountDownLatch noteFinished = new CountDownLatch(1);
+        AtomicReference<Throwable> writerFailure = new AtomicReference<>();
+        AtomicReference<Throwable> noteFailure = new AtomicReference<>();
+        Thread exporter = new Thread(() -> {
+            try {
+                store.writeTo(new OutputStream() {
+                    private void blockOnce() throws java.io.IOException {
+                        if (outputBlocked.getCount() == 0) return;
+                        outputBlocked.countDown();
+                        try {
+                            if (!releaseOutput.await(2, TimeUnit.SECONDS)) {
+                                throw new java.io.IOException("test output timed out");
+                            }
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new java.io.IOException(interrupted);
+                        }
+                    }
+
+                    @Override public void write(int value) throws java.io.IOException {
+                        blockOnce();
+                    }
+
+                    @Override public void write(byte[] bytes, int offset, int length) throws java.io.IOException {
+                        blockOnce();
+                    }
+                });
+            } catch (Throwable failure) {
+                writerFailure.set(failure);
+            }
+        }, "diagnostic-export-test");
+        Thread recorder = new Thread(() -> {
+            try {
+                assertNotNull(store.noteEvent("main_thread.recovered"));
+                assertTrue(store.recentEvents().stream().anyMatch(line -> line.contains("main_thread.recovered")));
+            } catch (Throwable failure) {
+                noteFailure.set(failure);
+            } finally {
+                noteFinished.countDown();
+            }
+        }, "diagnostic-note-test");
+        boolean noteFinishedWhileOutputBlocked;
+        try {
+            exporter.start();
+            assertTrue(outputBlocked.await(2, TimeUnit.SECONDS));
+            recorder.start();
+            noteFinishedWhileOutputBlocked = noteFinished.await(300, TimeUnit.MILLISECONDS);
+        } finally {
+            releaseOutput.countDown();
+            exporter.join(2000);
+            recorder.join(2000);
+        }
+        assertTrue(noteFinishedWhileOutputBlocked);
+        assertFalse(exporter.isAlive());
+        assertFalse(recorder.isAlive());
+        assertNull(writerFailure.get());
+        assertNull(noteFailure.get());
+        log.delete();
     }
 }
