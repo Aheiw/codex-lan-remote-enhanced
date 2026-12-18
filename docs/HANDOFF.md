@@ -25,7 +25,11 @@
 
 该基线本地只跑了定向 JUnit，没有构建 APK：`DiagnosticLogStoreTest` 10/10、`DiagnosticPhaseSamplerTest` 1/1、`SyncWaitTrackerTest` 3/3、`MobileStateTest` 103/103，共 **117/117**，零失败。
 
-后续已验证批次新增两项回归保护：日志导出改为锁内读取有界快照、锁外写入 SAF 输出流，慢导出期间仍可落盘 watchdog 事件；旧 chat/epoch 的迟到 ready 不再清空新等待。定向 JUnit **118/118**（日志 10、阶段采样 1、同步等待 4、MobileState 103）和相关 Node 同步/流式测试 **44/44** 通过；未本地构建 APK。此批次是否已云端验证，以对应 SHA 的 GitHub Actions 为准。
+后续已验证批次新增两项回归保护：日志导出改为锁内读取有界快照、锁外写入 SAF 输出流，慢导出期间仍可落盘 watchdog 事件；旧 chat/epoch 的迟到 ready 不再清空新等待。该批次提交 `3407eedcac882b1b22a1b9d0e2b3ba86f3547ec0` 已推送到 `fix/anr-main-thread`；GitHub Actions run [50348087222](https://github.com/Aheiw/codex-lan-remote-enhanced/actions/runs/50348087222) 的 Android 与 Node jobs 均成功，产出包名 `dev.codexlan.remote.render` 的测试 APK。定向 JUnit **118/118**（日志 10、阶段采样 1、同步等待 4、MobileState 103）和相关 Node 同步/流式测试 **44/44** 通过；未本地构建 APK。
+
+摘要修订呈现修复已在 `4ec10e2b75e65d7396548e1f42c591c00ab402b6`：同一思考摘要被非前缀改写/缩短时，只保留新旧已渲染文本共同且已显示的码点前缀，再渐进揭示其余内容；结束态仍立即显示完整摘要，折叠期间也更新揭示进度。新增修订、缩短、追加及 emoji 代理对回归。GitHub Actions run [50351043381](https://github.com/Aheiw/codex-lan-remote-enhanced/actions/runs/50351043381) 的 Android 与 Node jobs 均成功；APK 包名 `dev.codexlan.remote.render`、版本 `0.5.0-render.38` / versionCode `70`，SHA-256 `87de7160e7aa8235512c3a092a82a620dccd8c0b7fb8d997f00edee17535c455`；artifact `17250988571`（16,806,803 bytes，保留 1 天）。
+
+紧随其后的同步状态修复统一要求 `ready` 与 `historyReady` 均确认后，才显示缓存的暂停/失败终态或发送完成通知；实时运行、审批和提问状态仍可照常显示。兼容没有 `historyReady` 字段的旧数据。该批次的定向 `MobileStateTest` **104/104**、相关 Node 历史/消息状态/流式测试 **21/21** 通过。尚无该同步批次的设备 UI 回归；ANR 仍未证实已修复，不能用 CI 或单测代替。
 
 云端 APK 已核验 SHA 并安装到专用 `CodexLanRemote_API35` (`emulator-5554`)；为安装不同签名的 CI APK，只卸载了该设备上的旧测试包，测试应用数据已重置。`HanJmHub_API35` (`emulator-5556`) 未操作。安装成功不等于 UI 回归：当前尚未重新配对桌面网关，也未完成新建聊天/后台返回验证。
 

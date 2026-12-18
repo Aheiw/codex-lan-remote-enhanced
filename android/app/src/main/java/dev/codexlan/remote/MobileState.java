@@ -198,6 +198,10 @@ final class MobileState {
         JSONObject last = turns == null || turns.length() == 0 ? null : turns.optJSONObject(turns.length() - 1);
         return last != null && "inProgress".equals(last.optString("status")) ? last.optString("id") : "";
     }
+    static boolean terminalStatusReady(JSONObject thread) {
+        if (thread == null || !thread.optBoolean("ready")) return false;
+        return thread.has("historyReady") ? thread.optBoolean("historyReady") : thread.optJSONArray("turns") != null;
+    }
     static String unavailableReason(JSONObject state, JSONObject thread, boolean sending) {
         if (sending) return "正在提交，请稍候…";
         if (state == null || !state.optBoolean("online")) return "连接中断，正在等待电脑连接";
@@ -299,7 +303,7 @@ final class MobileState {
         }
     }
     static String turnStopSummary(JSONObject thread) {
-        if (thread == null || !activeTurnId(thread).isEmpty()) return "";
+        if (!terminalStatusReady(thread) || !activeTurnId(thread).isEmpty()) return "";
         if ("systemError".equals(thread.optString("runtimeStatus"))) return "电脑端运行异常";
         JSONArray turns = thread.optJSONArray("turns");
         JSONObject last = turns == null || turns.length() == 0 ? null : turns.optJSONObject(turns.length() - 1);
@@ -325,7 +329,7 @@ final class MobileState {
         if (threads == null) return result;
         for (int i = 0; i < threads.length(); i++) {
             JSONObject thread = threads.getJSONObject(i); String threadId = thread.getString("id");
-            if (!thread.optBoolean("ready")) continue;
+            if (!terminalStatusReady(thread)) continue;
             JSONArray turns = thread.optJSONArray("turns");
             if (turns != null) for (int j = 0; j < turns.length(); j++) {
                 JSONObject turn = turns.getJSONObject(j); String id = turn.getString("id"), status = turn.optString("status");

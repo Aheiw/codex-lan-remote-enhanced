@@ -929,6 +929,9 @@ public class MobileStateTest {
         JSONObject currFailed = new JSONObject().put("online", true).put("threads", new JSONArray().put(failedThread));
         assertEquals(1, MobileState.alerts(prev, currFailed).length());
         assertEquals("network", MobileState.alerts(prev, currFailed).getJSONObject(0).getString("failureReason"));
+        JSONObject currPartiallySynced = new JSONObject().put("online", true).put("threads",
+            new JSONArray().put(MobileState.copyFields(failedThread).put("historyReady", false)));
+        assertEquals(0, MobileState.alerts(prev, currPartiallySynced).length());
     }
     @Test public void terminalStatusFromUnsyncedChatRemainsPendingUntilReady() throws Exception {
         JSONObject thread = new JSONObject()
@@ -947,9 +950,18 @@ public class MobileStateTest {
         assertFalse(rows.get(0).data.getBoolean("error"));
         assertEquals("任务状态待确认", rows.get(0).data.getString("title"));
         assertTrue(rows.get(0).data.getString("detail").contains("正在同步"));
+        assertEquals("", MobileState.turnStopSummary(thread));
+
+        thread.put("ready", true).put("historyReady", false);
+        rows = ChatRows.build(thread);
+        assertEquals(1, rows.size());
+        assertFalse(rows.get(0).data.getBoolean("error"));
+        assertEquals("任务状态待确认", rows.get(0).data.getString("title"));
+        assertFalse(MobileState.terminalStatusReady(thread));
+        assertEquals("", MobileState.turnStopSummary(thread));
 
         thread.remove("runtimeStatus");
-        thread.put("ready", true);
+        thread.put("historyReady", true);
         rows = ChatRows.build(thread);
         assertEquals(1, rows.size());
         assertFalse(rows.get(0).data.getBoolean("error"));

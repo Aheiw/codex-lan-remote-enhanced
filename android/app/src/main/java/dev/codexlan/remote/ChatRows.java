@@ -164,7 +164,7 @@ final class ChatRows {
     static List<Row> build(JSONObject thread) throws Exception {
         List<Row> rows=new ArrayList<>();
         String chat=thread.optString("id");
-        boolean threadReady=thread.optBoolean("ready");
+        boolean terminalStatusReady=MobileState.terminalStatusReady(thread);
         boolean terminalStatusPending=false;
         String activeId = MobileState.activeTurnId(thread);
         JSONObject activity = thread.optJSONObject("activity");
@@ -256,7 +256,7 @@ final class ChatRows {
             }
             String status=turn.optString("status"), failure=turn.optString("failureReason");
             if("failed".equals(status)||!failure.isEmpty()||"interrupted".equals(status)||"cancelled".equals(status)){
-                if(!threadReady)terminalStatusPending=true;
+                if(!terminalStatusReady)terminalStatusPending=true;
                 else{
                     boolean isError="failed".equals(status)||!failure.isEmpty();
                     String reason=failure.isEmpty()?"failed":failure;
@@ -274,7 +274,7 @@ final class ChatRows {
             }
         }
         if(MobileState.activeTurnId(thread).isEmpty()&&"systemError".equals(thread.optString("runtimeStatus"))){
-            if(!threadReady)terminalStatusPending=true;
+            if(!terminalStatusReady)terminalStatusPending=true;
             else{
                 int last=rows.size()-1;
                 if(last>=0&&"turn_usage".equals(rows.get(last).type))last--;

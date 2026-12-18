@@ -1453,6 +1453,7 @@ public final class MainActivity extends Activity {
         JSONArray questions = thread.optJSONArray("questions");
         if (questions != null && questions.length() > 0) return "waiting_reply";
         if (!MobileState.activeTurnId(thread).isEmpty()) return "running";
+        if (!MobileState.terminalStatusReady(thread)) return "unconfirmed";
         if ("systemError".equals(thread.optString("runtimeStatus"))) return "failed";
         JSONArray turns = thread.optJSONArray("turns");
         JSONObject last = turns == null || turns.length() == 0 ? null : turns.optJSONObject(turns.length() - 1);
