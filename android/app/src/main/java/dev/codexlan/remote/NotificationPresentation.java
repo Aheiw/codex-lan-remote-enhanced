@@ -42,7 +42,7 @@ final class NotificationPresentation {
 
     static String summary(boolean appEnabled, int created, int visible, int total) {
         if (!appEnabled) return "应用通知权限已关闭；下方类别即使开启也不会显示。";
-        return "应用通知已开启 · " + visible + "/" + created + " 个已创建类别可提醒，共 " + total + " 类";
+        return "应用通知已开启 · " + visible + "/" + created + " 个已创建类别未关闭，共 " + total + " 类";
     }
 
     static String channelStatus(boolean appEnabled, NotificationChannel channel) {

@@ -22,7 +22,7 @@
 - `f7d1d01` 持久恢复脱敏的最近事件和 ANR 上下文；按系统退出时间过滤事件；限制渲染阶段采样，避免日志导出 I/O 阻塞事件记录；同步等待计时按聊天和刷新周期隔离，并在切换/断线后重置。
 - `ffb5eb6` 只对会话抽屉清除透明全屏 Dialog 的默认 dim，保留应用自己的右侧 scrim，避免两层遮罩叠加成纯黑；尚无设备视觉回归。
 - `8f2eb25` 修正通知对话框的 Android `AlertDialog` 组合问题：总状态与类别列表现在同时可见；每个类别均可直达系统设置。该批本地定向测试和 `emulator-5554` 设置页烟测通过，未做聊天真机回归。
-- `606c110` 将已配对后的连接切换弹层改为局域网、EasyTier、皎月连三个互斥模式；皎月连选择时隐藏局域网地址与扫描控件，直接进入独立登录/授权页。`ConnectionRecoveryTest` **19/19**、`NotificationPresentationTest` **3/3**、`MobileStateTest` **108/108** 通过；设备上已确认连接引导的局域网、皎月连、扫码卡片分开展示，已配对后的切换弹层尚未实测。
+- `606c110` 将已配对后的连接切换弹层改为局域网、EasyTier、皎月连三个互斥模式；皎月连选择时隐藏局域网地址与扫描控件，直接进入独立登录/授权页。后续 `ConnectionModeSelection` 抽出并覆盖三条模式的恢复、选中、专属控件映射；`ConnectionModeSelectionTest` **4/4**、`ConnectionRecoveryTest` **19/19**、`NotificationPresentationTest` **3/3**、`MobileStateTest` **108/108** 本地通过。`CodexLanRemote_API35` (`emulator-5554`) 已实测首次连接页的局域网直连、EasyTier 模式及专属配置页、皎月连独立登录卡片和扫码配对入口；未保存/登录/配对。已配对后的线路切换弹层尚未设备验证。
 
 `8f2eb2539a259f92439077594d9a2e8e05cc1bdc` 的云端 Actions [50373784968](https://github.com/Aheiw/codex-lan-remote-enhanced/actions/runs/50373784968) 已成功：Node 与 Android/APK 校验均通过，artifact `17261641520`（16,808,660 bytes）对应包名 `dev.codexlan.remote.render`、版本 `0.5.0-render.38` / versionCode `70`，APK SHA-256 `a795020b157b5821def1b635e1ce621130eba7d2a9015bf44a2e952f303936b5`。该包已安装到专用 `emulator-5554` 并启动；通知类别列表和应用通知设置入口已现场确认，`emulator-5556` 未操作。
 

@@ -984,14 +984,15 @@ final class ConnectionController {
             natSettings.setOnClickListener(v -> host.onOpenNatPierce());
 
             modes.setOnCheckedChangeListener((group, id) -> {
-                boolean direct = id == lan.getId();
-                boolean easyTier = id == et.getId();
-                boolean natPierce = id == nat.getId();
-                String key = direct ? "lan" : easyTier ? "easytier" : "natpierce";
+                String mode = ConnectionModeSelection.selectedMode(id, lan.getId(), et.getId(), nat.getId());
+                boolean direct = "lan".equals(mode);
+                boolean easyTier = ConnectionModeSelection.usesEasyTierSettings(mode);
+                boolean natPierce = ConnectionModeSelection.usesNatPierceSettings(mode);
+                String key = mode;
                 address.setText(profiles.optString(key, hints.optString(
                     direct ? "lan" : "primary", direct ? "" : original.address
                 )));
-                address.setVisibility(natPierce ? View.GONE : View.VISIBLE);
+                address.setVisibility(ConnectionModeSelection.needsAddress(mode) ? View.VISIBLE : View.GONE);
                 discover.setVisibility(natPierce ? View.GONE : View.VISIBLE);
                 etSettings.setVisibility(easyTier ? View.VISIBLE : View.GONE);
                 natSettings.setVisibility(natPierce ? View.VISIBLE : View.GONE);
@@ -1005,10 +1006,9 @@ final class ConnectionController {
                 }
             });
             String savedMode = NetworkSettings.preferences(activity).getString("networkMode", "");
-            modes.check(
-                "natpierce".equals(savedMode) ? nat.getId()
-                    : "easytier".equals(savedMode) ? et.getId() : lan.getId()
-            );
+            savedMode = ConnectionModeSelection.savedMode(savedMode);
+            modes.check(ConnectionModeSelection.NATPIERCE.equals(savedMode) ? nat.getId()
+                : ConnectionModeSelection.EASYTIER.equals(savedMode) ? et.getId() : lan.getId());
 
             TextView feedback = ui.text("验证成功后才会保存，不需要重新配对同一台电脑。", 12, ui.muted);
             form.addView(feedback);
@@ -1032,10 +1032,10 @@ final class ConnectionController {
             });
 
             verify.setOnClickListener(v -> {
-                final int selected = modes.getCheckedRadioButtonId();
-                final String mode = selected == lan.getId() ? "lan"
-                    : selected == et.getId() ? "easytier" : "natpierce";
-                if ("natpierce".equals(mode)) {
+                final String mode = ConnectionModeSelection.selectedMode(
+                    modes.getCheckedRadioButtonId(), lan.getId(), et.getId(), nat.getId()
+                );
+                if (ConnectionModeSelection.usesNatPierceSettings(mode)) {
                     dialog.dismiss();
                     host.onOpenNatPierce();
                     return;

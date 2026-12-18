@@ -33,7 +33,7 @@ public class NotificationPresentationTest {
             NotificationPresentation.summary(false, 3, 2, 6)
         );
         assertEquals(
-            "应用通知已开启 · 4/5 个已创建类别可提醒，共 6 类",
+            "应用通知已开启 · 4/5 个已创建类别未关闭，共 6 类",
             NotificationPresentation.summary(true, 5, 4, 6)
         );
     }
