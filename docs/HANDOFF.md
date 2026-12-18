@@ -1,6 +1,6 @@
 # 版本与接手说明
 
-权威公开仓库：[Aheiw/codex-lan-remote-enhanced](https://github.com/Aheiw/codex-lan-remote-enhanced)，目标主分支 `main`。本次功能分支为 `feature/render40-reconcile`，基于公开 `main` 的 `4de011f7a0b086e163a7ba2774348dee55d70201`；推送后的精确源码 SHA 以该分支和 Actions `build-info.txt` 为准。
+权威公开仓库：[Aheiw/codex-lan-remote-enhanced](https://github.com/Aheiw/codex-lan-remote-enhanced)，唯一发布基线为 `main`。功能分支 `feature/render40-reconcile` 基于 `main` 的 `4de011f7a0b086e163a7ba2774348dee55d70201`；截至 2026-12-18，本轮功能提交为 `77bed9144817829f6a3ccfa4888c79d4be967293`，PR #4 指向自有 `main`，仍未合并。后续如有文档提交，以远端分支最新 SHA 和其 Actions 为准。
 
 ## 版本对账
 
@@ -16,10 +16,12 @@
 
 桌面端增加实时桥就绪阶段/重试诊断、过期操作防护、网络恢复、按版本切换后台和逐会话状态。Android 增加同步/工作/未读/模型显示、原图上传诊断与重试、文件夹附件、连接恢复和富文本节流。图片仍按原字节传输；主线已验证的有界上传队列与同 key 重试保持未改。
 
-本地 Windows + JDK 17 环境 `npm test` 已通过 **199/199**。云端 Android 单测/APK 必须以待合并分支的精确 SHA 核验；不得把旧 `.25` run 当作本轮验证。尚未声称完成真实手机上传或新 APK 安装烟测。
+本地 Windows + JDK 17 环境 `npm test` 已通过 **199/199**。功能 SHA `77bed9144817829f6a3ccfa4888c79d4be967293` 的 push run [50249821030](https://github.com/Aheiw/codex-lan-remote-enhanced/actions/runs/50249821030) 与 PR run [50249881633](https://github.com/Aheiw/codex-lan-remote-enhanced/actions/runs/50249881633) 的 Node 和 Android jobs 均成功。push run 的 `build-info.txt` 核对 package `dev.codexlan.remote.render`、versionCode `70`、versionName `0.5.0-render.38`，APK SHA-256 为 `a28a74a2af072c172b9c857081bd669dadbbf4ea3eeb3ac67ea8eb22ecd0f005`。其 artifact `codex-lan-remote-enhanced-android-77bed9144817829f6a3ccfa4888c79d4be967293`（ID `17206475467`，16,790,641 bytes）有效至 `2026-12-19 07:39:33 UTC`。这不是旧 `.25` run。
+
+没有在真实手机上验证聊天就绪或原图上传，也没有声称完成新 APK 安装烟测；这些仍是待办。
 
 ## 接手步骤
 
-1. 审阅并合并 `feature/render40-reconcile` 到 `main`；以目标 SHA 的 `Verify enhanced source` Actions 为准。
-2. 在该 Actions run 的 **Artifacts** 下载 `codex-lan-remote-enhanced-android-<commit-sha>`，包内有 `app-debug.apk` 与 `build-info.txt`，保留 1 天。APK 为 debug 签名测试包，不是发行签名。
-3. 如需安装验证，只用独立测试设备/AVD；签名不同时不要自动卸载现有应用，以免丢失其数据。剩余事项是真实手机上的聊天就绪和原图上传回归。
+1. PR #4 仍开在自有仓库；审阅后再决定合并。若分支有后续提交，确认该最新 SHA 的 `Verify enhanced source` 全绿。
+2. 在 Actions **Artifacts** 下载 `codex-lan-remote-enhanced-android-<commit-sha>`；包内有 `app-debug.apk` 与 `build-info.txt`，保留 1 天。APK 为 debug 签名测试包，不是发行签名。
+3. 安装/真机回归只用独立测试设备/AVD；签名不同时不要卸载现有应用。验证桌面聊天就绪和原图上传闭环后，才能宣称端到端通过。
