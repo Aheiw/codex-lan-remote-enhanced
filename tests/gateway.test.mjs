@@ -127,6 +127,46 @@ async function fixture(t, options = {}) {
   return { bridge, saved, gateway, request, pair };
 }
 
+function openUploadStream(f, key, size) {
+  const request = https.request({
+    hostname: '127.0.0.1',
+    port: f.gateway.server.address().port,
+    path: '/v1/upload?threadId=allowed-chat&name=stream.bin',
+    method: 'POST',
+    checkServerIdentity: () => undefined,
+    ca: certificate.toString(),
+    headers: {
+      authorization: `Bearer ${key.token}`,
+      'content-type': 'application/octet-stream',
+      'content-length': size,
+      'idempotency-key': key.id,
+    },
+  });
+  const response = new Promise((resolve, reject) => {
+    request.on('response', incoming => {
+      const chunks = [];
+      incoming.on('data', chunk => chunks.push(chunk));
+      incoming.on('end', () => resolve({
+        status: incoming.statusCode,
+        data: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+      }));
+      incoming.on('error', reject);
+    });
+    request.on('error', reject);
+  });
+  request.flushHeaders();
+  return { request, response };
+}
+
+async function waitForUploadState(store, predicate) {
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.fail(`upload state did not settle: active=${store.activeUploads}, inflight=${store.inflight.size}, waiting=${store.uploadWaiters.length}`);
+}
+
 test('negotiated compression and sparse snapshots retain order, repairs and session authorization',async t=>{
   const f=await fixture(t),token=await f.pair(),headers={authorization:`Bearer ${token}`,'accept-encoding':'gzip'};
   let rows=[{id:'one',input:'a'.repeat(10000)},{id:'two',input:'b'.repeat(10000)}];
@@ -159,6 +199,89 @@ test('uploads require session and chat authorization and resolve server-owned pa
   const ref=fileReference(received.attachments[0].path);f.bridge.snapshot=()=>[{id:'allowed-chat',turns:[{timeline:[{files:[ref]}]}]}];
   const downloaded=await f.request('GET','/v1/file?threadId=allowed-chat&id='+ref.id,undefined,{authorization:'Bearer '+token});assert.equal(downloaded.status,200);assert.deepEqual(downloaded.data,payload);
   assert.equal((await f.request('DELETE',route+'&id='+uploaded.data.file.id,undefined,{authorization:'Bearer '+token})).data.removed,false);
+});
+
+test('HTTP upload queue returns 429 only when full, then drains every accepted upload', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'gateway-upload-queue-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new UploadStore(root);
+  await store.ready;
+  const f = await fixture(t, { uploadStore: store });
+  const token = await f.pair();
+  const active = [1, 2].map(index => openUploadStream(f, {
+    token,
+    id: `active-upload-operation-${String(index).padStart(3, '0')}`,
+  }, 32));
+  for (const upload of active) upload.request.write(Buffer.alloc(16, 7));
+  await waitForUploadState(store, () => store.activeUploads === 2);
+
+  const payload = Buffer.from('queued upload');
+  const queued = Array.from({ length: 8 }, (_, index) => f.request(
+    'POST',
+    '/v1/upload?threadId=allowed-chat&name=queued.bin',
+    payload,
+    {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/octet-stream',
+      'idempotency-key': `queued-upload-operation-${String(index).padStart(3, '0')}`,
+    },
+  ));
+  await waitForUploadState(store, () => store.uploadWaiters.length === 8);
+  const overflow = await f.request(
+    'POST',
+    '/v1/upload?threadId=allowed-chat&name=overflow.bin',
+    payload,
+    {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/octet-stream',
+      'idempotency-key': 'overflow-upload-operation-01',
+    },
+  );
+  assert.equal(overflow.status, 429);
+  assert.match(overflow.data.error, /队列已满/);
+
+  for (const upload of active) upload.request.end(Buffer.alloc(16, 7));
+  const activeResults = await Promise.all(active.map(upload => upload.response));
+  const queuedResults = await Promise.all(queued);
+  assert.ok(activeResults.every(result => result.status === 200));
+  assert.ok(queuedResults.every(result => result.status === 200));
+  await waitForUploadState(store, () => store.activeUploads === 0 && store.inflight.size === 0 && store.uploadWaiters.length === 0);
+  assert.equal(store.records.size, 10);
+});
+
+test('HTTP upload disconnect removes a queued waiter and an interrupted key can retry', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'gateway-upload-retry-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new UploadStore(root);
+  await store.ready;
+  const f = await fixture(t, { uploadStore: store });
+  const token = await f.pair();
+  const first = openUploadStream(f, { token, id: 'retry-blocker-operation-001' }, 32);
+  const second = openUploadStream(f, { token, id: 'retry-blocker-operation-002' }, 32);
+  first.request.write(Buffer.alloc(16, 3));
+  second.request.write(Buffer.alloc(16, 4));
+  await waitForUploadState(store, () => store.activeUploads === 2);
+
+  const abandoned = openUploadStream(f, { token, id: 'disconnect-upload-operation-01' }, 32);
+  const abandonedResponse = abandoned.response.catch(() => undefined);
+  abandoned.request.write(Buffer.alloc(8, 9));
+  await waitForUploadState(store, () => store.uploadWaiters.length === 1);
+  abandoned.request.destroy();
+  await abandonedResponse;
+  await waitForUploadState(store, () => store.uploadWaiters.length === 0);
+
+  const retry = openUploadStream(f, { token, id: 'disconnect-upload-operation-01' }, 32);
+  retry.request.end(Buffer.alloc(32, 9));
+  await waitForUploadState(store, () => store.uploadWaiters.length === 1);
+
+  first.request.end(Buffer.alloc(16, 3));
+  second.request.end(Buffer.alloc(16, 4));
+  const [retryResult, ...blockers] = await Promise.all([retry.response, first.response, second.response]);
+  assert.equal(retryResult.status, 200);
+  assert.equal(retryResult.data.file.size, 32);
+  assert.ok(blockers.every(result => result.status === 200));
+  await waitForUploadState(store, () => store.activeUploads === 0 && store.inflight.size === 0 && store.uploadWaiters.length === 0);
+  assert.equal(store.records.size, 3);
 });
 
 test('computer files use scoped selection, immutable drafts and the existing attachment command', async t => {
