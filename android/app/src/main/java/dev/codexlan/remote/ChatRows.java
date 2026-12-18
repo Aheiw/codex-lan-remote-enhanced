@@ -132,6 +132,33 @@ final class ChatRows {
             this.key=key; this.type=type; this.data=data; signature=type+":"+data.toString();
         }
     }
+    static Row awaitingThread(JSONObject state, String selectedId) throws Exception {
+        String selected = selectedId == null ? "" : selectedId;
+        JSONObject catalogEntry = null;
+        JSONArray catalog = state == null ? null : state.optJSONArray("catalog");
+        for (int i = 0; catalog != null && i < catalog.length(); i++) {
+            JSONObject entry = catalog.optJSONObject(i);
+            if (entry != null && selected.equals(entry.optString("id"))) {
+                catalogEntry = entry;
+                break;
+            }
+        }
+        boolean unavailable = !selected.isEmpty() && catalogEntry == null && state != null
+            && state.optBoolean("catalogAuthoritative");
+        boolean online = state != null && state.optBoolean("online");
+        String title = selected.isEmpty() ? "暂无已选会话"
+            : unavailable ? "会话暂不可用"
+            : !online ? "等待连接电脑"
+            : catalogEntry == null ? "正在确认会话状态" : "正在同步聊天历史";
+        String detail = selected.isEmpty() ? ""
+            : unavailable ? "电脑返回的会话列表中已没有此会话。"
+            : !online ? "连接恢复后将继续同步此会话。"
+            : "正在等待电脑返回所选会话的聊天记录。";
+        return new Row(selected + ":transcript-state", "transcriptState", new JSONObject()
+            .put("name", catalogEntry == null ? "Codex" : catalogEntry.optString("name", "Codex"))
+            .put("title", title).put("detail", detail)
+            .put("loading", !selected.isEmpty() && !unavailable && online));
+    }
     static String latestTurnId(JSONObject thread) {
         JSONArray turns = thread == null ? null : thread.optJSONArray("turns");
         JSONObject last = turns == null ? null : turns.optJSONObject(turns.length() - 1);
@@ -177,6 +204,7 @@ final class ChatRows {
         else for(int i=0;i<turns.length();i++) {
             JSONObject turn=turns.getJSONObject(i);
             String prefix=chat+":"+turn.optString("id","turn-"+i)+":";
+            boolean firstSummary = true;
             JSONArray timeline=MobileState.timeline(turn);
             int lastMessage=-1;
             boolean active = !activeId.isEmpty() && activeId.equals(turn.optString("id"));
@@ -195,7 +223,8 @@ final class ChatRows {
                 JSONObject item=timeline.getJSONObject(j);String type=item.optString("type");
                 if ("reasoningSummary".equals(type)) {
                     if (item.optString("text").trim().isEmpty()) continue;
-                    String key = prefix + "summaries:" + item.optString("id", "item-" + j);
+                    String key = prefix + (firstSummary ? "summary-initial" : "summaries:" + item.optString("id", "item-" + j));
+                    firstSummary = false;
                     JSONArray parts = new JSONArray().put(item.getString("text"));
                     while (j + 1 < timeline.length() && "reasoningSummary".equals(timeline.getJSONObject(j + 1).optString("type"))) {
                         String text = timeline.getJSONObject(++j).optString("text");
@@ -299,9 +328,12 @@ final class ChatRows {
             }
             // Older gateways sometimes send a live summary before the timeline arrives.
             if (thinking && !hasTimelineSummary && activity != null && !activity.optString("summary").trim().isEmpty()) {
-                status.put("summary", activity.optString("summary"));
+                status.put("parts", new JSONArray().put(activity.optString("summary"))).put("live", true);
+                rows.removeIf(row -> row.type.equals("welcome"));
+                rows.add(new Row(chat + ":" + activeId + ":summary-initial", "summaries", status));
+            } else {
+                rows.add(new Row(chat + ":activity", "activity", status));
             }
-            rows.add(new Row(chat + ":activity", "activity", status));
         }
         JSONArray approvals=thread.optJSONArray("approvals");
         JSONArray questions=thread.optJSONArray("questions");

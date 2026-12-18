@@ -1418,14 +1418,21 @@ public final class MainActivity extends Activity {
             status.setText(connectionStatusText(state, null));
             setButtons(false);
             updateUsageStrip();
-            if (!selectedThreadId.isEmpty() && selectedThreadId.equals(displayedChat) && chatAdapter.getCount() > 0) {
-                return;
-            }
+            ChatRows.Row pending = ChatRows.awaitingThread(state, selectedThreadId);
+            selectChat.setText(pending.data.optString("name", "Codex"));
+            ((PowerLabel) modelChoice).showModel("", "", false);
             renderRevision++;
             renderHandler.removeCallbacks(prepareRows);
+            renderHandler.removeCallbacks(flushRows);
             deferredRows = null;
-            chatAdapter.clearRichCache();
-            chatAdapter.replace(Collections.emptyList());
+            listScrolling = false;
+            List<ChatRows.Row> placeholder = Collections.singletonList(pending);
+            if (!chatAdapter.matches(placeholder)) {
+                chatAdapter.clearRichCache();
+                scroll.contentWillChange();
+                chatAdapter.replace(placeholder);
+                scroll.showPosition(0, 0);
+            }
             jumpRail.entries(Collections.emptyList());
             jumpRail.cancel();
             railChat = "";
@@ -2353,13 +2360,21 @@ public final class MainActivity extends Activity {
                 ActivityStatusView liveStatus = new ActivityStatusView(ui);
                 liveStatus.showActivity(row.data.optString("label", "正在思考…"));
                 activity.addView(liveStatus);
-                String summary = row.data.optString("summary");
-                if (!summary.isEmpty()) {
-                    TextView summaryText = ui.text("", 13, ui.muted);
-                    summaryText.setText(DocumentStyle.render(summary, ui.accent, ui.muted));
-                    activity.addView(summaryText);
-                }
                 wrapper.addView(activity);
+            } else if ("transcriptState".equals(row.type)) {
+                LinearLayout state = ui.vertical();
+                state.setPadding(ui.dp(8), ui.dp(40), ui.dp(8), ui.dp(24));
+                ActivityStatusView title = new ActivityStatusView(ui);
+                if (row.data.optBoolean("loading")) title.showActivity(row.data.optString("title"));
+                else title.setStatusText(row.data.optString("title"));
+                state.addView(title);
+                String detail = row.data.optString("detail");
+                if (!detail.isEmpty()) {
+                    TextView text = ui.text(detail, 13, ui.muted);
+                    text.setPadding(0, ui.dp(8), 0, 0);
+                    state.addView(text);
+                }
+                wrapper.addView(state);
             } else if ("question".equals(row.type)) {
                 wrapper.addView(approvalAndQuestionUi.questionCard(row, currentThread.optString("id")));
             } else if ("approval".equals(row.type)) {

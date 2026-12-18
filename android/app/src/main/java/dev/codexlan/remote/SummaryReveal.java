@@ -1,6 +1,8 @@
 package dev.codexlan.remote;
 
 final class SummaryReveal {
+    private static final long MAX_TICK_MILLIS = 80;
+
     private SummaryReveal() {}
 
     static int retainVisible(CharSequence previous, CharSequence next, int visible) {
@@ -21,7 +23,9 @@ final class SummaryReveal {
     static int advance(CharSequence text, int visible, long elapsedMillis, int charactersPerSecond) {
         int total = text == null ? 0 : text.length();
         if (visible >= total) return total;
-        long step = Math.max(1, Math.max(1, elapsedMillis) * Math.max(1, charactersPerSecond) / 1000);
+        // A suspended main looper must not drain the whole summary in its first tick.
+        long elapsed = Math.min(MAX_TICK_MILLIS, Math.max(1, elapsedMillis));
+        long step = Math.max(1, elapsed * Math.max(1, charactersPerSecond) / 1000);
         return boundary(text, (int) Math.min(total, visible + step));
     }
 

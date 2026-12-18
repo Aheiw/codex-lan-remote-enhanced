@@ -591,9 +591,74 @@ public class MobileStateTest {
     }
     @Test public void liveThinkingAppearsAtBottomAndStaleOfflineHistoryDoesNotAnimate() throws Exception {
         JSONObject thread=new JSONObject().put("id","chat").put("ready",true).put("activeTurnId","t").put("turns",new JSONArray()).put("activity",new JSONObject().put("label","正在思考…").put("summary","Visible summary"));
-        java.util.List<ChatRows.Row> rows=ChatRows.build(thread);assertEquals("activity",rows.get(rows.size()-1).type);assertEquals("Visible summary",rows.get(rows.size()-1).data.getString("summary"));
-        thread.put("ready",false);for(ChatRows.Row row:ChatRows.build(thread))assertNotEquals("activity",row.type);
-        thread.put("ready",true).put("activeTurnId","");for(ChatRows.Row row:ChatRows.build(thread))assertNotEquals("activity",row.type);
+        java.util.List<ChatRows.Row> rows=ChatRows.build(thread);
+        assertEquals(1, rows.size());
+        assertEquals("summaries", rows.get(0).type);
+        assertTrue(rows.get(0).data.getBoolean("live"));
+        assertEquals("Visible summary", rows.get(0).data.getJSONArray("parts").getString(0));
+        thread.put("ready",false);
+        for(ChatRows.Row row:ChatRows.build(thread))assertFalse(row.data.optBoolean("live"));
+        thread.put("ready",true).put("activeTurnId","");
+        for(ChatRows.Row row:ChatRows.build(thread))assertFalse(row.data.optBoolean("live"));
+    }
+    @Test public void earlyActivitySummaryKeepsItsIdentityWhenTheTimelineArrives() throws Exception {
+        JSONObject activity = new JSONObject().put("label", "正在思考…").put("summary", "First thoughts")
+            .put("model", "test-model").put("startedAtMs", 1000);
+        JSONObject turn = new JSONObject().put("id", "turn").put("status", "inProgress").put("timeline", new JSONArray());
+        JSONObject thread = new JSONObject().put("id", "chat").put("ready", true).put("activeTurnId", "turn")
+            .put("turns", new JSONArray().put(turn)).put("activity", activity);
+        ChatRows.Row early = ChatRows.build(thread).get(0);
+        assertEquals("summaries", early.type);
+        assertTrue(early.data.getBoolean("live"));
+        assertEquals("First thoughts", early.data.getJSONArray("parts").getString(0));
+
+        JSONArray timeline = turn.getJSONArray("timeline");
+        timeline.put(new JSONObject().put("id", "summary").put("type", "reasoningSummary").put("text", "First thoughts revised"));
+        java.util.List<ChatRows.Row> arrived = ChatRows.build(thread);
+        assertEquals(1, arrived.size());
+        assertEquals(early.key, arrived.get(0).key);
+        assertEquals(early.type, arrived.get(0).type);
+        assertEquals("test-model", arrived.get(0).data.getString("model"));
+        assertEquals(1000, arrived.get(0).data.getLong("startedAtMs"));
+        assertEquals("First thoughts".length(), SummaryReveal.retainVisible(
+            early.data.getJSONArray("parts").getString(0), arrived.get(0).data.getJSONArray("parts").getString(0), 100));
+
+        timeline.put(new JSONObject().put("id", "tool").put("type", "tool"));
+        timeline.put(new JSONObject().put("id", "next").put("type", "reasoningSummary").put("text", "Next thoughts"));
+        arrived = ChatRows.build(thread);
+        assertEquals(3, arrived.size());
+        assertEquals(early.key, arrived.get(0).key);
+        assertNotEquals(early.key, arrived.get(2).key);
+        thread.put("activeTurnId", "");
+        turn.put("status", "completed");
+        assertEquals(early.key, ChatRows.build(thread).get(0).key);
+        assertFalse(ChatRows.build(thread).get(0).data.getBoolean("live"));
+    }
+    @Test public void catalogOnlySelectionHasAnExplicitTranscriptStateWithoutFakingAReadyThread() throws Exception {
+        JSONObject state = new JSONObject().put("online", true).put("catalogAuthoritative", true)
+            .put("catalog", new JSONArray().put(new JSONObject().put("id", "cold").put("name", "Older chat")))
+            .put("threads", new JSONArray().put(new JSONObject().put("id", "current")));
+        ChatRows.Row row = ChatRows.awaitingThread(state, "cold");
+        assertEquals("transcriptState", row.type);
+        assertEquals("Older chat", row.data.getString("name"));
+        assertEquals("正在同步聊天历史", row.data.getString("title"));
+        assertTrue(row.data.getBoolean("loading"));
+        assertFalse(row.data.has("ready"));
+        assertFalse(row.data.has("activeTurnId"));
+        assertEquals(1, state.getJSONArray("threads").length());
+
+        state.put("online", false);
+        ChatRows.Row offline = ChatRows.awaitingThread(state, "cold");
+        assertEquals(row.key, offline.key);
+        assertEquals("等待连接电脑", offline.data.getString("title"));
+        assertFalse(offline.data.getBoolean("loading"));
+
+        assertEquals("暂无已选会话", ChatRows.awaitingThread(state, "").data.getString("title"));
+        ChatRows.Row missing = ChatRows.awaitingThread(state.put("online", true), "deleted");
+        assertEquals("会话暂不可用", missing.data.getString("title"));
+        assertFalse(missing.data.getBoolean("loading"));
+        state.put("catalogAuthoritative", false);
+        assertEquals("正在确认会话状态", ChatRows.awaitingThread(state, "unknown").data.getString("title"));
     }
     @Test public void toolsRetainOrderAndIndependentUpdatesAroundRepliesAndFollowups() throws Exception {
         JSONObject turn=new JSONObject("{\"id\":\"t\",\"timeline\":[{\"id\":\"u\",\"type\":\"user\",\"text\":\"ask\"},{\"id\":\"a\",\"type\":\"message\",\"text\":\"checking\"},{\"id\":\"x\",\"type\":\"tool\",\"output\":\"one\"},{\"id\":\"f\",\"type\":\"user\",\"text\":\"followup\"},{\"id\":\"y\",\"type\":\"tool\",\"output\":\"two\"},{\"id\":\"z\",\"type\":\"message\",\"text\":\"done\"}]}");

@@ -116,8 +116,12 @@ final class InlineSummaryView extends LinearLayout {
         body.setText(renderedText.subSequence(0, visibleChars));
     }
 
+    private boolean canReveal() {
+        return expanded && live && isAttachedToWindow() && isShown() && getWindowVisibility() == VISIBLE;
+    }
+
     private void scheduleReveal() {
-        if (!expanded || !live || visibleChars >= renderedText.length() || !isAttachedToWindow()) return;
+        if (!canReveal() || visibleChars >= renderedText.length()) return;
         if (!revealHandler.hasCallbacks(revealTicker)) {
             lastRevealAt = SystemClock.uptimeMillis();
             revealHandler.postDelayed(revealTicker, 48);
@@ -125,12 +129,19 @@ final class InlineSummaryView extends LinearLayout {
     }
 
     private void revealNext() {
-        if (!expanded || !live || !isAttachedToWindow()) return;
+        if (!canReveal()) return;
         long now = SystemClock.uptimeMillis();
         visibleChars = SummaryReveal.advance(renderedText, visibleChars, now - lastRevealAt, charactersPerSecond);
         lastRevealAt = now;
         showPrefix();
         scheduleReveal();
+    }
+
+    private void refreshRevealVisibility(boolean visible) {
+        // Visibility callbacks can run before this view's fields are initialized.
+        if (revealHandler == null) return;
+        revealHandler.removeCallbacks(revealTicker);
+        if (visible) scheduleReveal();
     }
 
     private void setExpanded(boolean open, boolean animate) {
@@ -173,5 +184,15 @@ final class InlineSummaryView extends LinearLayout {
         revealHandler.removeCallbacks(revealTicker);
         if (animation != null && animation.isRunning()) animation.end();
         super.onDetachedFromWindow();
+    }
+
+    @Override public void onVisibilityAggregated(boolean visible) {
+        super.onVisibilityAggregated(visible);
+        refreshRevealVisibility(visible);
+    }
+
+    @Override protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        refreshRevealVisibility(visibility == VISIBLE);
     }
 }
