@@ -3,6 +3,60 @@ on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
+  android-apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.5.0'
+      - name: Prepare verified native libraries and debug signing key
+        shell: bash
+        run: |
+          set -euo pipefail
+          native_dir="$GITHUB_WORKSPACE/.local/native/easytier/arm64-v8a"
+          mkdir -p "$native_dir" "$GITHUB_WORKSPACE/.local/secrets"
+          curl --fail --location --retry 3 --silent --show-error \
+            "https://raw.githubusercontent.com/qiin2333/moonlight-vplus/799f50d6e7bd288cd69fe6df2081c9d9502c45b4/app/src/main/jniLibs/arm64-v8a/libeasytier_android_jni.so" \
+            --output "$native_dir/libeasytier_android_jni.so"
+          curl --fail --location --retry 3 --silent --show-error \
+            "https://raw.githubusercontent.com/qiin2333/moonlight-vplus/799f50d6e7bd288cd69fe6df2081c9d9502c45b4/app/src/main/jniLibs/arm64-v8a/libeasytier_ffi.so" \
+            --output "$native_dir/libeasytier_ffi.so"
+          echo "ce6c9e8e7643c30fb2bb28c24e9118cacca31df90c2e6a1aa18fb5d15986de4c  $native_dir/libeasytier_android_jni.so" | sha256sum --check
+          echo "9be5f96d99e530e1817d86f9ae29645ee4dc7c0c6a156e1bc0c90900ea96d70e  $native_dir/libeasytier_ffi.so" | sha256sum --check
+          key="$GITHUB_WORKSPACE/.local/secrets/android-debug.keystore"
+          keytool -genkeypair -alias androiddebugkey -keyalg RSA -keysize 2048 \
+            -validity 10000 -dname "CN=Codex LAN Enhanced CI Build" \
+            -keystore "$key" -storepass android -keypass android -noprompt
+      - name: Run Android tests and assemble APK
+        run: |
+          gradle -p android --no-daemon --max-workers=2 --console=plain \
+            -PcodexRootBuildDir="$GITHUB_WORKSPACE/.local/android-build/root" \
+            -PcodexBuildDir="$GITHUB_WORKSPACE/.local/android-build/app" \
+            -PcodexSigningKey="$GITHUB_WORKSPACE/.local/secrets/android-debug.keystore" \
+            -PcodexTestAbi=arm64-v8a \
+            testDebugUnitTest assembleDebug
+      - name: Verify APK package and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="$GITHUB_WORKSPACE/.local/android-build/app/outputs/apk/debug/app-debug.apk"
+          test -s "$apk"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk" | grep -F "package: name='dev.codexlan.remote.render'"
+          sha256sum "$apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codex-lan-remote-enhanced-android-${{ github.sha }}
+          path: .local/android-build/app/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 1
   node-tests:
     runs-on: windows-latest
     steps:
