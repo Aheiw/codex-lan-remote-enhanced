@@ -1,6 +1,6 @@
 # 版本与接手说明
 
-权威公开仓库：[Aheiw/codex-lan-remote-enhanced](https://github.com/Aheiw/codex-lan-remote-enhanced)，唯一发布基线为 `main`。功能分支 `feature/render40-reconcile` 基于 `main` 的 `4de011f7a0b086e163a7ba2774348dee55d70201`；截至 2026-12-18，本轮功能提交为 `77bed9144817829f6a3ccfa4888c79d4be967293`，PR #4 指向自有 `main`，仍未合并。后续如有文档提交，以远端分支最新 SHA 和其 Actions 为准。
+权威公开仓库：[Aheiw/codex-lan-remote-enhanced](https://github.com/Aheiw/codex-lan-remote-enhanced)。截至 2026-12-18，`main` 为 `f4c3b40568021cda63b8990d955aa05e266929f1`；ANR/新建聊天排查分支 `fix/anr-main-thread` 为 `bfdd86b3502106a637377cbde446d8c3dbc760e9`，领先 `main` 3 个提交，尚无 PR。不要把功能分支的 APK 说成已发布到 `main`。
 
 ## 版本对账
 
@@ -12,16 +12,18 @@
 
 插件与 APK 是两条独立版本线，数字不可互比。公开 `.25` APK 不是 `.40` 插件，也不含当前 `.38` Android 改动。
 
-## 本轮内容与验证
+## 当前修复与验证
 
-桌面端增加实时桥就绪阶段/重试诊断、过期操作防护、网络恢复、按版本切换后台和逐会话状态。Android 增加同步/工作/未读/模型显示、原图上传诊断与重试、文件夹附件、连接恢复和富文本节流。图片仍按原字节传输；主线已验证的有界上传队列与同 key 重试保持未改。
+`428fa8e` 缓存已验证的安全配置解密；`b44e728` 将新建会话后的 Service 状态合并、历史快照保存移出主线程；`bfdd86b` 在创建 API 成功回调后立即用新会话占位状态刷新界面，避免旧快照暂时盖回去。图片仍按原始字节传输。
 
-本地 Windows + JDK 17 环境 `npm test` 已通过 **199/199**。功能 SHA `77bed9144817829f6a3ccfa4888c79d4be967293` 的 push run [50249821030](https://github.com/Aheiw/codex-lan-remote-enhanced/actions/runs/50249821030) 与 PR run [50249881633](https://github.com/Aheiw/codex-lan-remote-enhanced/actions/runs/50249881633) 的 Node 和 Android jobs 均成功。push run 的 `build-info.txt` 核对 package `dev.codexlan.remote.render`、versionCode `70`、versionName `0.5.0-render.38`，APK SHA-256 为 `a28a74a2af072c172b9c857081bd669dadbbf4ea3eeb3ac67ea8eb22ecd0f005`。其 artifact `codex-lan-remote-enhanced-android-77bed9144817829f6a3ccfa4888c79d4be967293`（ID `17206475467`，16,790,641 bytes）有效至 `2026-12-19 07:39:33 UTC`。这不是旧 `.25` run。
+`bfdd86b3502106a637377cbde446d8c3dbc760e9` 同 SHA Actions [50311399719](https://github.com/Aheiw/codex-lan-remote-enhanced/actions/runs/50311399719) 已成功：Node **199/199**、Android 单测、APK 身份校验和 artifact 上传均通过。Artifact `codex-lan-remote-enhanced-android-bfdd86b3502106a637377cbde446d8c3dbc760e9`（16,792,848 bytes，保留 1 天）；包名 `dev.codexlan.remote.render`，versionCode `70`，versionName `0.5.0-render.38`，APK SHA-256 `0e93949b5f11256828fe900699877779b41a4c930a8b855af6bb9174b4977427`。这只是功能分支的 debug 测试 APK，不是发行签名。
 
-没有在真实手机上验证聊天就绪或原图上传，也没有声称完成新 APK 安装烟测；这些仍是待办。
+**ANR 仍未证实已修复。** `emulator-5554` 上 `dumpsys activity lastanr` 报告本次启动后没有 ANR；logcat 里有 34–176 帧跳帧记录，但没有 `ANR in`、InputDispatcher 超时或主线程 ANR trace，跳帧不能当作 ANR 证据。当前模拟器画面显示 HTTP 502，创建 API 不可达，尚未完成新建聊天回归。`127.0.0.1:57321` 是 Codex++ 的可选 `/proxy-status` 查询端口，不是手机连接管理器；本机管理器在 `19547`，不带本地令牌时 `/api/status` 返回 401 属预期保护。
+
+调用链检查显示 Android 在 worker 线程请求 `/v1/threads/new`，桌面依次等待 `app-server` 的 `initialize`、`thread/start`、`thread/name/set` 回执（每步 20 秒超时），成功后才异步 hydrate。它可能造成长等待，但目前没有对应阶段耗时或 ANR 栈，不能断言其为根因。
 
 ## 接手步骤
 
-1. PR #4 仍开在自有仓库；审阅后再决定合并。若分支有后续提交，确认该最新 SHA 的 `Verify enhanced source` 全绿。
-2. 在 Actions **Artifacts** 下载 `codex-lan-remote-enhanced-android-<commit-sha>`；包内有 `app-debug.apk` 与 `build-info.txt`，保留 1 天。APK 为 debug 签名测试包，不是发行签名。
-3. 安装/真机回归只用独立测试设备/AVD；签名不同时不要卸载现有应用。验证桌面聊天就绪和原图上传闭环后，才能宣称端到端通过。
+1. 从上述 run 的 **Artifacts** 下载与确切 SHA 同名的 `codex-lan-remote-enhanced-android-<commit-sha>`；包内有 `app-debug.apk` 与 `build-info.txt`，保留 1 天。
+2. 复现时先确保测试手机能到达已配对桌面网关，再分别记录 Android `lastanr`/ANR trace 和桌面 `initialize`、`thread/start`、`thread/name/set` 阶段耗时；不要把 502、跳帧或构建通过写成 ANR 根因。
+3. 新建聊天回归使用可丢弃的测试项目/会话；设备安装与真实 Codex 桌面端交互仍未验证。签名不同时不要卸载用户现有应用。
