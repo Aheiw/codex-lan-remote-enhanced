@@ -2,6 +2,9 @@ package dev.codexlan.remote;
 
 import android.animation.ValueAnimator;
 import android.graphics.Color;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Gravity;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -17,10 +20,18 @@ final class InlineSummaryView extends LinearLayout {
     private final ActivityStatusView title;
     private final TextView body;
     private final ImageView arrow;
-    private JSONArray parts;
+    private final Handler revealHandler = new Handler(Looper.getMainLooper());
+    private final Runnable revealTicker = this::revealNext;
     private boolean expanded;
+    private boolean live;
     private float reveal;
     private ValueAnimator animation;
+    private String identity = "";
+    private String rawText = "";
+    private CharSequence renderedText = "";
+    private int visibleChars;
+    private int charactersPerSecond = 60;
+    private long lastRevealAt;
 
     InlineSummaryView(UiKit ui, Consumer<Boolean> onToggle) {
         super(ui.activity);
@@ -48,38 +59,87 @@ final class InlineSummaryView extends LinearLayout {
         content.addView(body, new LayoutParams(0, -2, 1));
         addView(content, new LayoutParams(-1, -2));
         header.setOnClickListener(v -> {
-            onToggle.accept(!expanded);
-            setExpanded(!expanded, true);
+            boolean open = !expanded;
+            onToggle.accept(open);
+            setExpanded(open, true);
+            if (open) showCurrentText();
         });
     }
 
-    void bind(JSONObject data, Boolean choice) {
-        boolean live = data.optBoolean("live");
-        parts = data.optJSONArray("parts");
+    void bind(JSONObject data, Boolean choice, String key) {
+        boolean nextLive = data.optBoolean("live");
+        JSONArray parts = data.optJSONArray("parts");
+        StringBuilder raw = new StringBuilder();
+        for (int i = 0; parts != null && i < parts.length(); i++) {
+            if (i > 0) raw.append("\n\n");
+            raw.append(parts.optString(i));
+        }
+        String nextRaw = raw.toString();
+        String nextIdentity = key == null ? "" : key;
+        boolean sameIdentity = nextIdentity.equals(identity);
+        boolean appended = sameIdentity && nextRaw.startsWith(rawText);
+        boolean progressive = nextLive && (!sameIdentity || appended);
+        identity = nextIdentity;
+        rawText = nextRaw;
+        live = nextLive;
+        renderedText = DocumentStyle.render(nextRaw, ui.accent, ui.muted);
+        charactersPerSecond = Math.max(60, Math.min(600, renderedText.length() * 1000 / 1600));
         if (live) title.showActivity(data.optString("label", "正在思考…"));
         else title.setStatusText("思考摘要");
         boolean open = choice != null ? choice : live;
-        if (expanded == open && animation != null && animation.isRunning()) {
-            if (open) updateText();
-            return;
+        if (expanded != open) setExpanded(open, false);
+        if (!open) return;
+        if (progressive) {
+            if (!sameIdentity) visibleChars = 0;
+            visibleChars = Math.min(visibleChars, renderedText.length());
+            showPrefix();
+            scheduleReveal();
+        } else {
+            revealHandler.removeCallbacks(revealTicker);
+            visibleChars = renderedText.length();
+            body.setText(renderedText);
         }
-        setExpanded(open, false);
     }
 
-    private void updateText() {
-        StringBuilder text = new StringBuilder();
-        for (int i = 0; parts != null && i < parts.length(); i++) {
-            if (i > 0) text.append("\n\n");
-            text.append(parts.optString(i));
+    private void showCurrentText() {
+        if (!live) {
+            revealHandler.removeCallbacks(revealTicker);
+            visibleChars = renderedText.length();
+            body.setText(renderedText);
+            return;
         }
-        body.setText(DocumentStyle.render(text.toString(), ui.accent, ui.muted));
+        visibleChars = Math.min(visibleChars, renderedText.length());
+        showPrefix();
+        scheduleReveal();
+    }
+
+    private void showPrefix() {
+        visibleChars = SummaryReveal.boundary(renderedText, visibleChars);
+        body.setText(renderedText.subSequence(0, visibleChars));
+    }
+
+    private void scheduleReveal() {
+        if (!expanded || !live || visibleChars >= renderedText.length() || !isAttachedToWindow()) return;
+        if (!revealHandler.hasCallbacks(revealTicker)) {
+            lastRevealAt = SystemClock.uptimeMillis();
+            revealHandler.postDelayed(revealTicker, 48);
+        }
+    }
+
+    private void revealNext() {
+        if (!expanded || !live || !isAttachedToWindow()) return;
+        long now = SystemClock.uptimeMillis();
+        visibleChars = SummaryReveal.advance(renderedText, visibleChars, now - lastRevealAt, charactersPerSecond);
+        lastRevealAt = now;
+        showPrefix();
+        scheduleReveal();
     }
 
     private void setExpanded(boolean open, boolean animate) {
         if (animation != null) animation.cancel();
         expanded = open;
+        if (!open) revealHandler.removeCallbacks(revealTicker);
         header.setContentDescription(open ? "收起思考摘要" : "展开思考摘要");
-        if (open) updateText();
         float target = open ? 1f : 0f;
         if (!animate || !ValueAnimator.areAnimatorsEnabled()) {
             setReveal(target);
@@ -106,7 +166,13 @@ final class InlineSummaryView extends LinearLayout {
         }
     }
 
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        scheduleReveal();
+    }
+
     @Override protected void onDetachedFromWindow() {
+        revealHandler.removeCallbacks(revealTicker);
         if (animation != null && animation.isRunning()) animation.end();
         super.onDetachedFromWindow();
     }

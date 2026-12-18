@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.IBinder;
 import android.os.Build;
+import android.os.SystemClock;
 import org.json.JSONObject;
 import org.json.JSONArray;
 import java.util.UUID;
@@ -46,6 +47,7 @@ public final class SessionService extends Service {
     private volatile String recoveredSelectionFrom = "";
     private volatile long refreshVersion;
     private volatile RemoteApi api;
+    private long selectedSyncPendingSince;
     private LiveSyncBridge liveSync;
     private HistoryCache cache;
     private final ExecutorService cacheWorker=Executors.newSingleThreadExecutor();
@@ -76,18 +78,30 @@ public final class SessionService extends Service {
         message = nextMessage;
         if (changed && !stopped) broadcast();
     }
-    private void updatePhaseForState(JSONObject state) {
-        if (state == null || !state.optBoolean("online")) return;
+    private synchronized void updatePhaseForState(JSONObject state) {
+        if (state == null || !state.optBoolean("online")) {
+            Diagnostics.recordState("sync", "offline");
+            return;
+        }
         JSONObject thread = selectedThread(state);
         if (thread == null) {
+            selectedSyncPendingSince = selectedSyncPendingSince == 0 ? SystemClock.elapsedRealtime() : selectedSyncPendingSince;
+            Diagnostics.recordState("sync", catalogSynced ? "waiting_chat" : "waiting_catalog");
             setConnecting(catalogSynced ? "已连接电脑，正在等待所选聊天…" : "已连接电脑，正在同步会话列表…");
         } else if (thread.optBoolean("ready")) {
+            Diagnostics.recordState("sync", "ready");
+            if (selectedSyncPendingSince != 0) {
+                Diagnostics.recordPhase("sync.await_desktop_ready", SystemClock.elapsedRealtime() - selectedSyncPendingSince);
+                selectedSyncPendingSince = 0;
+            }
             phase = ConnectionPhase.CONNECTED;
             syncConnectedMessage();
         } else {
+            selectedSyncPendingSince = selectedSyncPendingSince == 0 ? SystemClock.elapsedRealtime() : selectedSyncPendingSince;
             String status = thread.optString("liveSyncStatus");
             String stage = thread.optString("liveSyncStage");
             if ("retrying".equals(status)) {
+                Diagnostics.recordState("sync", "retrying");
                 int attempts = thread.optInt("liveSyncAttempts");
                 String retry = attempts > 0 ? "（第 " + attempts + " 次重试）" : "";
                 if ("bridge".equals(stage)) setConnecting("网关已连接，正在重试初始化桌面实时桥" + retry + "…");
@@ -96,18 +110,25 @@ public final class SessionService extends Service {
                 else if ("snapshot".equals(stage)) setConnecting("已连接电脑，正在重试读取聊天状态" + liveSyncWaitSuffix(thread) + retry + "…");
                 else setConnecting("已连接电脑，正在等待桌面实时状态" + retry + "…");
             } else if ("disconnected".equals(status)) {
+                Diagnostics.recordState("sync", "disconnected");
                 setConnecting("桌面实时连接中断，正在重连…");
             } else if ("bridge".equals(stage)) {
+                Diagnostics.recordState("sync", "waiting_live");
                 setConnecting("网关已连接，正在初始化桌面实时桥…");
             } else if ("owner".equals(stage)) {
+                Diagnostics.recordState("sync", "locating_chat");
                 setConnecting("已连接电脑，正在定位所选桌面聊天…");
             } else if ("follow".equals(stage)) {
+                Diagnostics.recordState("sync", "subscribing");
                 setConnecting("已定位聊天，正在建立桌面实时订阅…");
             } else if ("snapshot".equals(stage)) {
+                Diagnostics.recordState("sync", "waiting_snapshot");
                 setConnecting("实时订阅已建立，正在等待桌面聊天状态快照" + liveSyncWaitSuffix(thread) + "…");
             } else if (!historyReady(thread)) {
+                Diagnostics.recordState("sync", "syncing_history");
                 setConnecting("已连接电脑，正在同步所选聊天历史…");
             } else {
+                Diagnostics.recordState("sync", "waiting_live");
                 setConnecting("历史记录已同步，正在等待桌面实时状态…");
             }
         }
@@ -513,7 +534,13 @@ public final class SessionService extends Service {
             setConnecting(catalogSynced ? "正在同步会话列表…" : "已连接电脑，正在同步会话列表…");
         }
         catalogWorker.execute(()->{RemoteApi channel=owner.readChannel();catalogApi=channel;try{
-            JSONObject response=channel.call("GET","/v1/threads",null,null);
+            long catalogStarted = SystemClock.elapsedRealtime();
+            JSONObject response;
+            try {
+                response = channel.call("GET","/v1/threads",null,null);
+            } finally {
+                Diagnostics.recordPhase("sync.catalog_fetch", SystemClock.elapsedRealtime() - catalogStarted);
+            }
             JSONArray rows=response.getJSONArray("threads");
             if(!stopped&&owner==api&&epoch==refreshVersion){
                 catalogSynced=true;
@@ -540,7 +567,13 @@ public final class SessionService extends Service {
                     JSONObject row=rows.getJSONObject(i);String id=row.getString("id");JSONObject cached=cachedById.get(id);
                     if(cached!=null&&(id.equals(selection)&&cached.optBoolean("ready")||cached.optBoolean("historyReady")&&cached.optLong("historyUpdatedAt",-1)==row.optLong("updatedAt")))continue;
                     try{
-                        JSONObject history=channel.call("GET","/v1/history?threadId="+java.net.URLEncoder.encode(id,"UTF-8"),null,null).getJSONObject("thread");
+                        long historyStarted = SystemClock.elapsedRealtime();
+                        JSONObject history;
+                        try {
+                            history = channel.call("GET","/v1/history?threadId="+java.net.URLEncoder.encode(id,"UTF-8"),null,null).getJSONObject("thread");
+                        } finally {
+                            Diagnostics.recordPhase("sync.history_fetch", SystemClock.elapsedRealtime() - historyStarted);
+                        }
                         if(stopped||owner!=api||epoch!=refreshVersion)break;
                         synchronized(stateLock){latest=MobileState.mergeHistory(latest,history).put("catalog",rows).put("catalogAuthoritative",true);}
                         fetched++;
@@ -561,6 +594,7 @@ public final class SessionService extends Service {
                 if (!networkReady(owner,epoch)) {
                     if (latest != null && latest.optBoolean("online")) {
                         synchronized (stateLock) { latest = MobileState.offline(latest); }
+                        Diagnostics.recordState("sync", "offline");
                         broadcast();
                     }
                     version = ""; opened = "";
@@ -575,6 +609,7 @@ public final class SessionService extends Service {
                 String desired = selection == null ? "" : selection;
                 if (refreshed != refreshVersion) { refreshed = refreshVersion; version = ""; opened = ""; catalogFetchedAt = 0; }
                 if (!desired.isEmpty() && !desired.equals(opened)) {
+                    long selectStarted = SystemClock.elapsedRealtime();
                     try{polling.call("POST", "/v1/select", new JSONObject().put("threadId", desired), null, 4000, 12000);opened=desired;}
                     catch(RemoteApi.ApiException error){
                         if(error.status!=404&&error.status!=403)throw error;
@@ -585,11 +620,19 @@ public final class SessionService extends Service {
                         if(MobileState.catalogContains(available,desired))throw error;
                         String replacement=MobileState.replacementSelection(available,desired);catalogSynced=true;catalogRows=available;recoveredSelectionFrom=desired;selection=replacement;
                         refreshVersion++;synchronized(stateLock){latest=MobileState.pruneCatalog(latest,available).put("selectedThreadId",replacement).put("recoveredSelectionFrom",desired).put("online",true);}saveHistory();broadcast();version="";opened="";continue;
+                    } finally {
+                        Diagnostics.recordPhase("sync.select_chat", SystemClock.elapsedRealtime() - selectStarted);
                     }
                     version = "";
                 }
                 if(MobileState.pollObsolete(epoch,refreshVersion,requestedSelection,selection,owner==api))continue;
-                JSONObject incoming = polling.call("GET", "/v1/state?delta=1" + (version.isEmpty() ? "" : "&after=" + version), null, null, 4000, version.isEmpty() ? 12000 : 30000);
+                long statePollStarted = SystemClock.elapsedRealtime();
+                JSONObject incoming;
+                try {
+                    incoming = polling.call("GET", "/v1/state?delta=1" + (version.isEmpty() ? "" : "&after=" + version), null, null, 4000, version.isEmpty() ? 12000 : 30000);
+                } finally {
+                    Diagnostics.recordPhase("sync.state_poll", SystemClock.elapsedRealtime() - statePollStarted);
+                }
                 if(MobileState.pollObsolete(epoch,refreshVersion,requestedSelection,selection,owner==api))continue;
                 version = String.valueOf(incoming.getLong("version"));
                 JSONObject previous,merged;
@@ -615,6 +658,7 @@ public final class SessionService extends Service {
             } catch (Exception error) {
                 if (stopped) break;
                 if(MobileState.pollObsolete(epoch,refreshVersion,requestedSelection,selection,owner==api)){version="";opened="";continue;}
+                Diagnostics.recordState("sync", "retrying");
                 boolean transportFailed = ReconnectPolicy.transportFailed(error);
                 String mode = savedMode();
                 if (transportFailed && owner.hasActiveUploads()) {
@@ -645,6 +689,7 @@ public final class SessionService extends Service {
                 String failure = ConnectionFailure.describe(error);
                 NatPierceVpnService.syncState(owner.address, false, failure);
                 if (syncFailures > ReconnectPolicy.LIMIT) {
+                    Diagnostics.recordState("sync", "failed");
                     phase = ConnectionPhase.ERROR;
                     message = failure;
                     if (!"lan".equals(mode)) NetworkSettings.pauseVpn(this, mode);

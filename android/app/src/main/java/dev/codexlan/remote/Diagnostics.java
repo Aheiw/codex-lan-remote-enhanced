@@ -1,0 +1,221 @@
+package dev.codexlan.remote;
+
+import android.app.Activity;
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
+import android.app.Application;
+import android.content.Context;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+
+final class Diagnostics {
+    interface ExportCallback {
+        void onComplete(boolean success);
+    }
+
+    private static final long HEARTBEAT_INTERVAL_MS = 500;
+    private static final long STALL_THRESHOLD_MS = 5000;
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final java.util.concurrent.ExecutorService WRITER = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "codex-diagnostics-writer");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static final Object STATE_LOCK = new Object();
+    private static final Map<String, String> LAST_STATES = new HashMap<>();
+    private static final AtomicLong writeFailures = new AtomicLong();
+    private static volatile DiagnosticLogStore store;
+    private static boolean installed;
+
+    private Diagnostics() {}
+
+    static synchronized void install(Application application) {
+        if (installed) return;
+        installed = true;
+        store = new DiagnosticLogStore(new java.io.File(application.getFilesDir(), "diagnostics/codex-lan.log"));
+        recordEvent("diagnostics.started");
+
+        application.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+            @Override public void onActivityCreated(Activity activity, android.os.Bundle state) {
+                recordActivity("created", activity);
+            }
+            @Override public void onActivityStarted(Activity activity) {
+                recordActivity("started", activity);
+            }
+            @Override public void onActivityResumed(Activity activity) {
+                recordActivity("resumed", activity);
+            }
+            @Override public void onActivityPaused(Activity activity) {
+                recordActivity("paused", activity);
+            }
+            @Override public void onActivityStopped(Activity activity) {
+                recordActivity("stopped", activity);
+            }
+            @Override public void onActivitySaveInstanceState(Activity activity, android.os.Bundle state) {}
+            @Override public void onActivityDestroyed(Activity activity) {
+                recordActivity("destroyed", activity);
+            }
+        });
+
+        Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
+            try {
+                DiagnosticLogStore current = store;
+                if (current != null) current.appendCrash(error, current.recentEvents());
+            } catch (Throwable ignored) {
+            }
+            if (previous != null) previous.uncaughtException(thread, error);
+            else if (thread.getThreadGroup() != null) thread.getThreadGroup().uncaughtException(thread, error);
+        });
+
+        startMainThreadMonitor();
+        recordPreviousSystemAnr(application);
+    }
+
+    static void recordEvent(String event) {
+        DiagnosticLogStore current = store;
+        if (current != null) enqueueRecord(current.noteEvent(event));
+    }
+
+    static void recordState(String domain, String state) {
+        DiagnosticLogStore current = store;
+        if (current == null) return;
+        String record;
+        synchronized (STATE_LOCK) {
+            if (state != null && state.equals(LAST_STATES.get(domain))) return;
+            record = current.noteState(domain, state);
+            if (record == null) return;
+            LAST_STATES.put(domain, state);
+        }
+        enqueueRecord(record);
+    }
+
+    static void recordPhase(String phase, long durationMillis) {
+        DiagnosticLogStore current = store;
+        if (current != null) enqueueRecord(current.notePhase(phase, durationMillis));
+    }
+
+    static void export(Context context, Uri destination, ExportCallback callback) {
+        Context appContext = context.getApplicationContext();
+        DiagnosticLogStore current = store;
+        WRITER.execute(() -> {
+            boolean success = false;
+            try (OutputStream output = appContext.getContentResolver().openOutputStream(destination, "wt")) {
+                if (output == null || current == null) throw new java.io.IOException("No output stream");
+                output.write(("DIAGNOSTICS_WRITE_FAILURES " + writeFailures.get() + "\n").getBytes(StandardCharsets.UTF_8));
+                current.writeTo(output);
+                output.flush();
+                success = true;
+            } catch (Exception ignored) {
+                writeFailures.incrementAndGet();
+            }
+            boolean result = success;
+            MAIN.post(() -> callback.onComplete(result));
+        });
+    }
+
+    private static void recordActivity(String phase, Activity activity) {
+        DiagnosticLogStore current = store;
+        if (current != null) enqueueRecord(current.noteActivityEvent(phase, activity.getClass().getSimpleName()));
+    }
+
+    private static void enqueueRecord(String record) {
+        if (record != null) enqueue(() -> store.appendRecord(record));
+    }
+
+    private static void enqueue(IoAction action) {
+        if (store == null) return;
+        WRITER.execute(() -> {
+            try {
+                action.run();
+            } catch (Exception ignored) {
+                writeFailures.incrementAndGet();
+            }
+        });
+    }
+
+    private static void startMainThreadMonitor() {
+        Handler mainHandler = new Handler(Looper.getMainLooper());
+        AtomicLong lastHeartbeat = new AtomicLong(System.nanoTime());
+        AtomicBoolean stallRecorded = new AtomicBoolean();
+        Runnable heartbeat = new Runnable() {
+            @Override public void run() {
+                lastHeartbeat.set(System.nanoTime());
+                if (stallRecorded.getAndSet(false)) recordEvent("main_thread.recovered");
+                mainHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS);
+            }
+        };
+        mainHandler.post(heartbeat);
+
+        ScheduledExecutorService monitor = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread thread = new Thread(r, "codex-main-thread-watchdog");
+            thread.setDaemon(true);
+            return thread;
+        });
+        monitor.scheduleAtFixedRate(() -> {
+            long stalledNanos = System.nanoTime() - lastHeartbeat.get();
+            if (stalledNanos < TimeUnit.MILLISECONDS.toNanos(STALL_THRESHOLD_MS)
+                || !stallRecorded.compareAndSet(false, true)) return;
+            try {
+                long stalledMillis = TimeUnit.NANOSECONDS.toMillis(stalledNanos);
+                DiagnosticLogStore current = store;
+                if (current != null) {
+                    current.appendMainThreadStall(
+                        stalledMillis,
+                        Looper.getMainLooper().getThread().getStackTrace(),
+                        current.recentEvents()
+                    );
+                }
+            } catch (Throwable ignored) {
+            }
+        }, 1, 1, TimeUnit.SECONDS);
+    }
+
+    private static void recordPreviousSystemAnr(Application application) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+        WRITER.execute(() -> {
+            try {
+                Api30.recordPreviousSystemAnr(application);
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    @android.annotation.TargetApi(30)
+    private static final class Api30 {
+        static void recordPreviousSystemAnr(Application application) throws Exception {
+            android.content.SharedPreferences preferences =
+                application.getSharedPreferences("diagnostics", Context.MODE_PRIVATE);
+            long lastTimestamp = preferences.getLong("lastSystemAnrTimestamp", 0);
+            ActivityManager manager = application.getSystemService(ActivityManager.class);
+            if (manager == null) return;
+            for (ApplicationExitInfo exit : manager.getHistoricalProcessExitReasons(
+                application.getPackageName(), 0, 8
+            )) {
+                long timestamp = exit.getTimestamp();
+                if (exit.getReason() != ApplicationExitInfo.REASON_ANR || timestamp <= lastTimestamp) continue;
+                try (java.io.InputStream trace = exit.getTraceInputStream()) {
+                    if (trace != null && store.appendSystemAnrTrace(trace, timestamp)) {
+                        preferences.edit().putLong("lastSystemAnrTimestamp", timestamp).commit();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    private interface IoAction {
+        void run() throws Exception;
+    }
+}

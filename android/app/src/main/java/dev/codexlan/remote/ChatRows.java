@@ -164,6 +164,8 @@ final class ChatRows {
     static List<Row> build(JSONObject thread) throws Exception {
         List<Row> rows=new ArrayList<>();
         String chat=thread.optString("id");
+        boolean threadReady=thread.optBoolean("ready");
+        boolean terminalStatusPending=false;
         String activeId = MobileState.activeTurnId(thread);
         JSONObject activity = thread.optJSONObject("activity");
         String label = activity == null ? "正在思考…" : activity.optString("label", "正在思考…");
@@ -254,11 +256,14 @@ final class ChatRows {
             }
             String status=turn.optString("status"), failure=turn.optString("failureReason");
             if("failed".equals(status)||!failure.isEmpty()||"interrupted".equals(status)||"cancelled".equals(status)){
-                boolean isError="failed".equals(status)||!failure.isEmpty();
-                String reason=failure.isEmpty()?"failed":failure;
-                String detail=isError?turn.optString("failureDetail"):"此轮执行已被中断，可继续发送消息或重试。";
-                if(isError&&detail.isEmpty())detail=MobileState.failureDetail(reason);
-                rows.add(new Row(prefix+"notice","notice",new JSONObject().put("error",isError).put("title",isError?MobileState.failureTitle(reason):"任务已停止").put("detail",detail)));
+                if(!threadReady)terminalStatusPending=true;
+                else{
+                    boolean isError="failed".equals(status)||!failure.isEmpty();
+                    String reason=failure.isEmpty()?"failed":failure;
+                    String detail=isError?turn.optString("failureDetail"):"此轮执行已被中断，可继续发送消息或重试。";
+                    if(isError&&detail.isEmpty())detail=MobileState.failureDetail(reason);
+                    rows.add(new Row(prefix+"notice","notice",new JSONObject().put("error",isError).put("title",isError?MobileState.failureTitle(reason):"任务已停止").put("detail",detail)));
+                }
             }
             if(i==turns.length()-1&&!"inProgress".equals(status)){
                 JSONObject usage=turn.optJSONObject("usage");
@@ -269,13 +274,20 @@ final class ChatRows {
             }
         }
         if(MobileState.activeTurnId(thread).isEmpty()&&"systemError".equals(thread.optString("runtimeStatus"))){
-            int last=rows.size()-1;
-            if(last>=0&&"turn_usage".equals(rows.get(last).type))last--;
-            boolean alreadyError=last>=0&&"notice".equals(rows.get(last).type)&&rows.get(last).data.optBoolean("error");
-            if(!alreadyError){
-                rows.removeIf(row->row.type.equals("welcome"));
-                rows.add(new Row(chat+":runtime-error","notice",new JSONObject().put("error",true).put("title","电脑端运行异常").put("detail","电脑端 Codex 会话状态异常，任务已停止，请检查电脑端或重试。")));
+            if(!threadReady)terminalStatusPending=true;
+            else{
+                int last=rows.size()-1;
+                if(last>=0&&"turn_usage".equals(rows.get(last).type))last--;
+                boolean alreadyError=last>=0&&"notice".equals(rows.get(last).type)&&rows.get(last).data.optBoolean("error");
+                if(!alreadyError){
+                    rows.removeIf(row->row.type.equals("welcome"));
+                    rows.add(new Row(chat+":runtime-error","notice",new JSONObject().put("error",true).put("title","电脑端运行异常").put("detail","电脑端 Codex 会话状态异常，任务已停止，请检查电脑端或重试。")));
+                }
             }
+        }
+        if(terminalStatusPending){
+            rows.removeIf(row->row.type.equals("welcome"));
+            rows.add(new Row(chat+":sync-status","notice",new JSONObject().put("error",false).put("title","任务状态待确认").put("detail","聊天状态正在同步；同步完成前，缓存中的暂停或错误状态不会作为当前结果显示。")));
         }
         JSONArray confirmed=thread.optJSONArray("confirmedMessages");if(confirmed!=null)for(int i=0;i<confirmed.length();i++){JSONObject item=confirmed.getJSONObject(i);rows.removeIf(row->row.type.equals("welcome"));rows.add(new Row(chat+":sent:"+item.optString("id"),"user",item));}
         JSONArray queued=thread.optJSONArray("queuedMessages");if(queued!=null)for(int i=0;i<queued.length();i++){JSONObject item=queued.getJSONObject(i);rows.removeIf(row->row.type.equals("welcome"));rows.add(new Row(chat+":queued:"+item.optString("id"),"user",new JSONObject().put("queuedId",item.optString("id")).put("text",item.optString("text")).put("files",item.optJSONArray("files")).put("delivery",item.optString("status").equals("outcome-unknown")?"发送状态待确认":"已排队 · 点击立即发送/编辑/撤回")));}

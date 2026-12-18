@@ -28,8 +28,8 @@
   root.CodexStreamTiming={Pacer};
   if(!root.document)return;
   const document=root.document,pacer=new Pacer();
-  let previous='',frame=0,segments=[],blocks=[],live=false,total=0,lastHeight=0,changed=()=>{};
-  function cancel(){if(frame)cancelAnimationFrame(frame);frame=0;segments=[];blocks=[];}
+  let previous='',frame=0,tickCallback=null,segments=[],blocks=[],live=false,total=0,lastHeight=0,changed=()=>{};
+  function cancel(){if(frame)cancelAnimationFrame(frame);frame=0;tickCallback=null;segments=[];blocks=[];}
   function paint(count){
     for(const block of blocks)block.node.hidden=count<=block.start;
     let offset=0;
@@ -44,12 +44,12 @@
   }
   function clean(){for(const block of blocks)block.node.hidden=false;for(const part of segments)if(part.atom)part.node.hidden=false;segments=[];blocks=[];}
   function codePointLength(text){let count=0;for(let i=0;i<text.length;i++){count++;const c=text.charCodeAt(i);if(c>=0xD800&&c<=0xDBFF&&i+1<text.length){const n=text.charCodeAt(i+1);if(n>=0xDC00&&n<=0xDFFF)i++;}}return count;}
-  function finish(){if(!frame&&segments.length===0&&blocks.length===0)return;if(frame)cancelAnimationFrame(frame);frame=0;pacer.shown=pacer.total;paint(total);clean();changed();}
+  function finish(){if(!frame&&segments.length===0&&blocks.length===0)return;if(frame)cancelAnimationFrame(frame);frame=0;tickCallback=null;pacer.shown=pacer.total;paint(total);clean();changed();}
   function update(content,source,streaming,onHeight){
-    const now=performance.now(),continuing=live&&source.startsWith(previous),instant=!streaming&&!continuing||!continuing&&source.length>500||document.hidden||root.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const now=performance.now(),continuing=live&&source.startsWith(previous),instant=!streaming&&!continuing||!continuing&&source.length>500||root.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     cancel();changed=onHeight;total=0;
     function collect(node){
-      if(node.nodeType===3){if(!node.data)return;const characters=Array.from(node.data),front=document.createTextNode('');node.replaceWith(front);segments.push({characters,length:characters.length,front,visible:-1});total+=characters.length;return;}
+      if(node.nodeType===3){if(!node.data)return;const characters=Array.from(node.data),front=document.createTextNode('');node.replaceWith(front);segments.push({characters,length:characters.length,front,visible:0});total+=characters.length;return;}
       if(node.nodeType!==1||node.matches('.code-bar,.message-copy,button,summary,[hidden]'))return;
       if(node.matches('.math-inline,.math-block,.visual-block')){segments.push({atom:true,node,length:1});total++;return;}
       for(const child of [...node.childNodes])collect(child);
@@ -59,13 +59,19 @@
     if(continuing)pacer.receive(total,now,!!streaming);else pacer.reset(total,now,!!streaming);
     previous=source;live=!!streaming;paint(Math.floor(pacer.shown));lastHeight=now;
     function tick(time){
+      frame=0;
       paint(pacer.tick(time));
-      if(pacer.done()){frame=0;clean();changed();return;}
+      if(pacer.done()){tickCallback=null;clean();changed();return;}
       if(time-lastHeight>=48){lastHeight=time;changed();}
-      frame=requestAnimationFrame(tick);
+      if(!document.hidden)frame=requestAnimationFrame(tick);
     }
-    if(pacer.done()){clean();return;}frame=requestAnimationFrame(tick);
+    if(pacer.done()){tickCallback=null;clean();return;}
+    tickCallback=tick;
+    if(!document.hidden)frame=requestAnimationFrame(tick);
   }
-  document.addEventListener('visibilitychange',()=>{if(document.hidden)finish();});
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden){if(frame)cancelAnimationFrame(frame);frame=0;return;}
+    if(!frame&&tickCallback)frame=requestAnimationFrame(tickCallback);
+  });
   root.CodexStream={update,finish,state:()=>({shown:Math.floor(pacer.shown),total:pacer.total,live,animating:!!frame,speed:pacer.speed,arrivalRate:pacer.rate,interval:pacer.interval})};
 })(globalThis);

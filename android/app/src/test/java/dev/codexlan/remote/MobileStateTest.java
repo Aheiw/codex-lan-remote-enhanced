@@ -930,6 +930,37 @@ public class MobileStateTest {
         assertEquals(1, MobileState.alerts(prev, currFailed).length());
         assertEquals("network", MobileState.alerts(prev, currFailed).getJSONObject(0).getString("failureReason"));
     }
+    @Test public void terminalStatusFromUnsyncedChatRemainsPendingUntilReady() throws Exception {
+        JSONObject thread = new JSONObject()
+            .put("id", "cached-chat")
+            .put("ready", false)
+            .put("historyReady", true)
+            .put("runtimeStatus", "systemError")
+            .put("turns", new JSONArray().put(new JSONObject()
+                .put("id", "cached-turn")
+                .put("status", "interrupted")
+                .put("timeline", new JSONArray())));
+
+        java.util.List<ChatRows.Row> rows = ChatRows.build(thread);
+        assertEquals(1, rows.size());
+        assertEquals("notice", rows.get(0).type);
+        assertFalse(rows.get(0).data.getBoolean("error"));
+        assertEquals("任务状态待确认", rows.get(0).data.getString("title"));
+        assertTrue(rows.get(0).data.getString("detail").contains("正在同步"));
+
+        thread.remove("runtimeStatus");
+        thread.put("ready", true);
+        rows = ChatRows.build(thread);
+        assertEquals(1, rows.size());
+        assertFalse(rows.get(0).data.getBoolean("error"));
+        assertEquals("任务已停止", rows.get(0).data.getString("title"));
+    }
+    @Test public void summaryRevealAdvancesAndNeverSplitsSurrogatePairs() {
+        String text = "A\uD83D\uDE00B";
+        assertEquals(3, SummaryReveal.boundary(text, 2));
+        assertEquals(3, SummaryReveal.advance(text, 1, 48, 20));
+        assertEquals(text.length(), SummaryReveal.advance(text, 3, 48, 600));
+    }
     @Test public void createdThreadRetainsGroupAndQueuedRowsExposeQueueIdentity() throws Exception {
         JSONObject state = new JSONObject()
             .put("catalog", new JSONArray().put(new JSONObject().put("id", "base").put("groupId", "project:p").put("groupName", "Codex").put("groupOrder", 0)))

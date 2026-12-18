@@ -34,6 +34,7 @@ final class SettingsDialogs {
         void onOpenVoiceModels();
         void onOpenPrompts();
         void onClearPairing();
+        void onExportDiagnostics();
     }
 
     private final Activity activity;
@@ -103,6 +104,7 @@ final class SettingsDialogs {
             host::onOpenVoiceModels
         );
         ui.settingRow(items, "通知与后台运行", "任务完成、审批提醒与系统权限", this::notificationSettings);
+        ui.settingRow(items, "导出诊断日志", "时间线、同步/任务状态与阶段耗时、卡顿/崩溃堆栈；不含消息正文或凭据", host::onExportDiagnostics);
         if (currentApi != null) {
             ui.settingRow(items, "重新同步", "重新连接电脑并刷新聊天状态", () -> {
                 host.onPollNow();

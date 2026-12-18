@@ -20,6 +20,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.TextUtils;
@@ -63,6 +64,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
+    private static final int REQUEST_EXPORT_DIAGNOSTICS = 210;
     private final ExecutorService worker = Executors.newFixedThreadPool(3);
     private final ChatFiles chatFiles = new ChatFiles(this);
     private AppUpdates appUpdates;
@@ -148,6 +150,7 @@ public final class MainActivity extends Activity {
     private String pendingVpnMode = "";
     private boolean networkRestoreAttempted;
     private boolean creatingChat;
+    private String diagnosticSelectedChat = "";
 
     void saveVisual(String name, String base64) {
         chatFiles.saveGenerated(name, base64);
@@ -187,7 +190,9 @@ public final class MainActivity extends Activity {
         final String chat = thread.optString("id");
         renderWorker.execute(() -> {
             try {
+                long renderStarted = SystemClock.elapsedRealtime();
                 List<ChatRows.Row> rows = ChatRows.build(sentMessages.project(thread));
+                Diagnostics.recordPhase("render.build_rows", SystemClock.elapsedRealtime() - renderStarted);
                 runOnUiThread(() -> {
                     boolean samePage = !isDestroyed()
                         && page == chatAdapter
@@ -378,6 +383,17 @@ public final class MainActivity extends Activity {
             @Override public void onOpenEasyTier() { connection.easyTierDialog(); }
             @Override public void onOpenVoiceModels() { openVoiceModels(false); }
             @Override public void onOpenPrompts() { promptManager.open(); }
+            @Override public void onExportDiagnostics() {
+                Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("text/plain")
+                    .putExtra(Intent.EXTRA_TITLE, "codex-lan-diagnostics.txt");
+                try {
+                    startActivityForResult(intent, REQUEST_EXPORT_DIAGNOSTICS);
+                } catch (android.content.ActivityNotFoundException unavailable) {
+                    ui.toast("手机未提供文件保存界面");
+                }
+            }
             @Override public void onClearPairing() {
                 generation++;
                 if (api != null) {
@@ -1314,7 +1330,7 @@ public final class MainActivity extends Activity {
             return SessionService.message.isEmpty() ? "正在加载所选聊天历史…" : SessionService.message;
         }
         if (!thread.optBoolean("ready")) {
-            return SessionService.message.isEmpty() ? "已连接电脑，正在等待桌面聊天就绪…" : SessionService.message;
+            return SessionService.message.isEmpty() ? "聊天状态同步中 · 任务状态待确认" : SessionService.message;
         }
         String stopSummary = MobileState.turnStopSummary(thread);
         if (thread.optJSONArray("approvals") != null && thread.optJSONArray("approvals").length() > 0) return "等待审批";
@@ -1367,6 +1383,12 @@ public final class MainActivity extends Activity {
             visibleThread.put("questions", shown);
             currentThread = visibleThread;
         }
+        String diagnosticChat = currentThread == null ? "" : currentThread.optString("id");
+        if (!diagnosticChat.equals(diagnosticSelectedChat)) {
+            diagnosticSelectedChat = diagnosticChat;
+            Diagnostics.recordEvent("chat.selected");
+        }
+        Diagnostics.recordState("task", diagnosticTaskState(currentThread));
         if (currentThread != null) {
             String computer = api == null ? state.optString("computer") : api.fingerprint;
             ConversationUnread.markRead(this, computer, selectedThreadId);
@@ -1420,6 +1442,30 @@ public final class MainActivity extends Activity {
             scheduleRows();
         } else if (!renderHandler.hasCallbacks(prepareRows)) {
             renderHandler.postDelayed(prepareRows, 100);
+        }
+    }
+
+    private static String diagnosticTaskState(JSONObject thread) {
+        if (thread == null) return "unknown";
+        if (!thread.optBoolean("ready")) return "unconfirmed";
+        JSONArray approvals = thread.optJSONArray("approvals");
+        if (approvals != null && approvals.length() > 0) return "waiting_approval";
+        JSONArray questions = thread.optJSONArray("questions");
+        if (questions != null && questions.length() > 0) return "waiting_reply";
+        if (!MobileState.activeTurnId(thread).isEmpty()) return "running";
+        if ("systemError".equals(thread.optString("runtimeStatus"))) return "failed";
+        JSONArray turns = thread.optJSONArray("turns");
+        JSONObject last = turns == null || turns.length() == 0 ? null : turns.optJSONObject(turns.length() - 1);
+        if (last == null) return "idle";
+        switch (last.optString("status")) {
+            case "inProgress": return "running";
+            case "completed": return "completed";
+            case "failed": return "failed";
+            case "interrupted":
+            case "cancelled": return "stopped";
+            default:
+                JSONArray queued = thread.optJSONArray("queuedMessages");
+                return queued != null && queued.length() > 0 ? "pending" : "idle";
         }
     }
 
@@ -1938,20 +1984,25 @@ public final class MainActivity extends Activity {
     }
 
     private void applyRows(List<ChatRows.Row> rows) {
-        if (chatAdapter == null || currentThread == null) return;
-        List<ChatRows.Row> transcript = new ArrayList<>();
-        for (ChatRows.Row row : rows) {
-            if (!"question".equals(row.type)) transcript.add(row);
+        long applyStarted = SystemClock.elapsedRealtime();
+        try {
+            if (chatAdapter == null || currentThread == null) return;
+            List<ChatRows.Row> transcript = new ArrayList<>();
+            for (ChatRows.Row row : rows) {
+                if (!"question".equals(row.type)) transcript.add(row);
+            }
+            String chat = currentThread.optString("id");
+            boolean switched = !chat.equals(displayedChat);
+            if (!switched && chatAdapter.matches(transcript)) return;
+            if (switched) chatAdapter.clearRichCache();
+            scroll.contentWillChange();
+            displayedChat = chat;
+            chatAdapter.replace(transcript);
+            updateJumpRail();
+            if (switched) scroll.showLatest();
+        } finally {
+            Diagnostics.recordPhase("render.apply_rows", SystemClock.elapsedRealtime() - applyStarted);
         }
-        String chat = currentThread.optString("id");
-        boolean switched = !chat.equals(displayedChat);
-        if (!switched && chatAdapter.matches(transcript)) return;
-        if (switched) chatAdapter.clearRichCache();
-        scroll.contentWillChange();
-        displayedChat = chat;
-        chatAdapter.replace(transcript);
-        updateJumpRail();
-        if (switched) scroll.showLatest();
     }
 
     private void updateLatestJump() {
@@ -2226,7 +2277,7 @@ public final class MainActivity extends Activity {
 
             if ("summaries".equals(row.type) && previous != null && row.key.equals(previous.key)
                 && wrapper.getChildAt(0) instanceof InlineSummaryView) {
-                ((InlineSummaryView) wrapper.getChildAt(0)).bind(row.data, summaryChoices.get(row.key));
+                ((InlineSummaryView) wrapper.getChildAt(0)).bind(row.data, summaryChoices.get(row.key), row.key);
                 wrapper.setTag(new Binding(row, bound));
                 return wrapper;
             }
@@ -2281,7 +2332,7 @@ public final class MainActivity extends Activity {
                     scroll.keepRowInPlace(wrapper);
                     summaryChoices.put(key, open);
                 });
-                summary.bind(row.data, summaryChoices.get(key));
+                summary.bind(row.data, summaryChoices.get(key), key);
                 wrapper.addView(summary);
             } else if ("activity".equals(row.type)) {
                 LinearLayout activity = ui.vertical();
@@ -2698,40 +2749,52 @@ public final class MainActivity extends Activity {
             return;
         }
         creatingChat = true;
+        Diagnostics.recordState("chat_create", "started");
         RemoteApi original = api;
         String operation = UUID.randomUUID().toString();
         ui.toast("正在创建新聊天…");
         worker.execute(() -> {
-            RemoteApi channel = original.readChannel();
+            long requestStarted = SystemClock.elapsedRealtime();
+            RemoteApi channel = null;
             try {
+                channel = original.readChannel();
                 JSONObject response = channel.call("POST", "/v1/threads/new", new JSONObject().put("baseThreadId", base), operation);
+                Diagnostics.recordState("chat_create", "confirmed");
                 runOnUiThread(() -> {
-                    if (api != original || isDestroyed()) return;
-                    drafts.put(selectedThreadId, composer == null ? "" : composer.getText().toString());
-                    selectedThreadId = response.optString("id");
-                    String createdName = response.optString("name", "新聊天");
-                    if (composer != null) composer.setText("");
+                    long applyStarted = SystemClock.elapsedRealtime();
                     try {
-                        startForegroundService(
-                            new Intent(this, SessionService.class)
-                                .setAction(SessionService.ACTION_THREAD_CREATED)
-                                .putExtra("createdThreadId", selectedThreadId)
-                                .putExtra("name", createdName)
-                                .putExtra("baseThreadId", base)
-                        );
-                    } catch (Exception ignored) {}
-                    try {
-                        render(MobileState.addCreatedThread(currentState, selectedThreadId, createdName, base));
-                    } catch (Exception ignored) {}
+                        if (api != original || isDestroyed()) return;
+                        drafts.put(selectedThreadId, composer == null ? "" : composer.getText().toString());
+                        selectedThreadId = response.optString("id");
+                        String createdName = response.optString("name", "新聊天");
+                        if (composer != null) composer.setText("");
+                        try {
+                            startForegroundService(
+                                new Intent(this, SessionService.class)
+                                    .setAction(SessionService.ACTION_THREAD_CREATED)
+                                    .putExtra("createdThreadId", selectedThreadId)
+                                    .putExtra("name", createdName)
+                                    .putExtra("baseThreadId", base)
+                            );
+                        } catch (Exception ignored) {}
+                        try {
+                            render(MobileState.addCreatedThread(currentState, selectedThreadId, createdName, base));
+                        } catch (Exception ignored) {}
+                        Diagnostics.recordState("chat_create", "selected");
+                    } finally {
+                        Diagnostics.recordPhase("chat.create.apply", SystemClock.elapsedRealtime() - applyStarted);
+                    }
                 });
             } catch (Exception e) {
+                Diagnostics.recordState("chat_create", "failed");
                 runOnUiThread(() -> {
                     if (api == original && !isDestroyed()) {
                         ui.toast("创建未确认，请先检查会话列表，避免重复创建：" + ui.error(e));
                     }
                 });
             } finally {
-                channel.cancel();
+                if (channel != null) channel.cancel();
+                Diagnostics.recordPhase("chat.create.request", SystemClock.elapsedRealtime() - requestStarted);
                 runOnUiThread(() -> creatingChat = false);
             }
         });
@@ -3030,6 +3093,14 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == REQUEST_EXPORT_DIAGNOSTICS) {
+            if (result == RESULT_OK && data != null && data.getData() != null) {
+                Diagnostics.export(this, data.getData(), success ->
+                    ui.toast(success ? "诊断日志已导出" : "诊断日志导出失败")
+                );
+            }
+            return;
+        }
         if (attachments != null && attachments.result(request, result, data)) return;
         if (chatFiles.saveResult(request, result, data)) return;
         if (appUpdates != null && appUpdates.activityResult(request)) return;
