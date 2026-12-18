@@ -568,6 +568,15 @@ public class MobileStateTest {
         int afterResume=gate.selectionGeneration();
         assertTrue(gate.begin());assertTrue(gate.complete(2,afterResume,true));
     }
+    @Test public void deferredTranscriptRowsAreDiscardedAcrossBackgroundReturn(){
+        RenderGate gate=new RenderGate();gate.selectChat("a");int deferred=gate.selectionGeneration();
+        assertTrue(gate.isCurrent(deferred,true));
+        gate.invalidate();
+        assertFalse(gate.isCurrent(deferred,false));
+        int resumed=gate.selectionGeneration();
+        assertFalse(gate.isCurrent(deferred,true));
+        assertTrue(gate.isCurrent(resumed,true));
+    }
     @Test public void refreshCancellationDoesNotTurnAnOnlineSessionOfflineOrCommitAnOldChatResponse(){
         assertTrue(MobileState.pollObsolete(4,5,"chat","chat",true));
         assertTrue(MobileState.pollObsolete(4,4,"chat","other",true));

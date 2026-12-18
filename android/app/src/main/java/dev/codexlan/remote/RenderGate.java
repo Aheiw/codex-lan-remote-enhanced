@@ -13,9 +13,12 @@ final class RenderGate {
     }
     int selectionGeneration(){return selectionGeneration;}
     void invalidate(){selectionGeneration++;}
+    boolean isCurrent(int expectedSelectionGeneration,boolean isVisible){
+        return isVisible&&expectedSelectionGeneration==selectionGeneration;
+    }
     boolean complete(int revision,int expectedSelectionGeneration,boolean samePage){
         running=false;
-        if(!samePage||expectedSelectionGeneration!=selectionGeneration||revision<=appliedRevision)return false;
+        if(!isCurrent(expectedSelectionGeneration,samePage)||revision<=appliedRevision)return false;
         appliedRevision=revision;return true;
     }
     void failed(){running=false;}

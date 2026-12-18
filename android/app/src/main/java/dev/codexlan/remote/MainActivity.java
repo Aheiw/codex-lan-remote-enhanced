@@ -134,6 +134,7 @@ public final class MainActivity extends Activity {
     private final RenderGate renderGate = new RenderGate();
     private boolean listScrolling;
     private List<ChatRows.Row> deferredRows;
+    private int deferredSelectionGeneration = -1;
     private int deferredFirst, deferredTop;
     private final Runnable flushRows = this::flushRowsWhenStill;
     private String displayedChat = "";
@@ -602,9 +603,7 @@ public final class MainActivity extends Activity {
             listScrolling = false;
             if (deferredRows != null) {
                 renderHandler.removeCallbacks(flushRows);
-                List<ChatRows.Row> rows = deferredRows;
-                deferredRows = null;
-                applyRows(rows);
+                applyDeferredRowsIfCurrent();
             }
         };
         scroll.setDivider(null);
@@ -660,9 +659,7 @@ public final class MainActivity extends Activity {
                 if (listScrolling) messageActions.dismiss();
                 if (!listScrolling && deferredRows != null) {
                     renderHandler.removeCallbacks(flushRows);
-                    List<ChatRows.Row> rows = deferredRows;
-                    deferredRows = null;
-                    applyRows(rows);
+                    applyDeferredRowsIfCurrent();
                 }
             }
         });
@@ -861,6 +858,7 @@ public final class MainActivity extends Activity {
 
     private void deferRows(List<ChatRows.Row> rows) {
         deferredRows = rows;
+        deferredSelectionGeneration = renderGate.selectionGeneration();
         if (!renderHandler.hasCallbacks(flushRows)) {
             deferredFirst = scroll.getFirstVisiblePosition();
             deferredTop = firstRowTop();
@@ -868,8 +866,20 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void applyDeferredRowsIfCurrent() {
+        List<ChatRows.Row> rows = deferredRows;
+        int expectedSelectionGeneration = deferredSelectionGeneration;
+        deferredRows = null;
+        if (!renderGate.isCurrent(expectedSelectionGeneration, visible)) return;
+        applyRows(rows);
+    }
+
     private void flushRowsWhenStill() {
         if (isDestroyed() || deferredRows == null) return;
+        if (!renderGate.isCurrent(deferredSelectionGeneration, visible)) {
+            deferredRows = null;
+            return;
+        }
         int first = scroll.getFirstVisiblePosition();
         int top = firstRowTop();
         // Native lists can miss IDLE when a fling is interrupted by selection
@@ -3226,6 +3236,9 @@ public final class MainActivity extends Activity {
         if (pendingVpnMode.isEmpty()) networkRestoreAttempted = false;
         visible = false;
         renderGate.invalidate();
+        renderHandler.removeCallbacks(flushRows);
+        deferredRows = null;
+        listScrolling = false;
         SessionService.foreground = false;
         generation++;
         unregisterReceiver(updates);
