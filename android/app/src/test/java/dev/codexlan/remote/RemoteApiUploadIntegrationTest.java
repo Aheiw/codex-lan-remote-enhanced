@@ -26,6 +26,58 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class RemoteApiUploadIntegrationTest {
+    @Test public void cancellingUnusedPairingReleasesOnlyTheNewSessionOverPinnedTls() throws Exception {
+        Path root=Files.createTempDirectory("remote-pairing-");
+        try {
+            Path keyPath=root.resolve("test.p12");
+            createKeyStore(keyPath);
+            KeyStore keys=KeyStore.getInstance("PKCS12");
+            char[] password="upload-test-password".toCharArray();
+            try(InputStream input=Files.newInputStream(keyPath)){keys.load(input,password);}
+            KeyManagerFactory manager=KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            manager.init(keys,password);
+            SSLContext tls=SSLContext.getInstance("TLS");
+            tls.init(manager.getKeyManagers(),null,null);
+            String pin=hex(MessageDigest.getInstance("SHA-256").digest(keys.getCertificate("upload-test").getEncoded()));
+            try(SSLServerSocket server=(SSLServerSocket)tls.getServerSocketFactory()
+                    .createServerSocket(0,4,java.net.InetAddress.getByName("127.0.0.1"))){
+                String address="https://127.0.0.1:"+server.getLocalPort();
+                RemoteApi candidate=new RemoteApi(address,pin,null);
+                RemoteApi saved=new RemoteApi(address,pin,null);
+                try(var issued=PairingHandshake.Pending.issued(saved,new JSONObject().put("token","saved"))){
+                    issued.saved();
+                }
+                JSONObject result=new JSONObject().put("token","unused");
+                assertThrows(IllegalStateException.class,()->PairingHandshake.Pending.issued(saved,result));
+                assertEquals("saved",saved.token);
+                assertThrows(Exception.class,()->PairingHandshake.Pending.issued(candidate,new JSONObject().put("token",JSONObject.NULL)));
+                assertNull(candidate.token);
+                var pending=PairingHandshake.Pending.issued(candidate,result);
+                candidate.cancel();
+                candidate.token="replacement";
+                pending.close();
+                pending.close();
+                server.setSoTimeout(5000);
+                try(SSLSocket socket=(SSLSocket)server.accept()){
+                    socket.setSoTimeout(5000);
+                    InputStream input=socket.getInputStream();
+                    assertTrue(readHttpLine(input).startsWith("DELETE /v1/session HTTP/"));
+                    String auth=null;
+                    for(String line;!(line=readHttpLine(input)).isEmpty();){
+                        if(line.regionMatches(true,0,"Authorization:",0,14))auth=line.substring(14).trim();
+                    }
+                    assertEquals("Bearer unused",auth);
+                    socket.getOutputStream().write(("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        .getBytes(StandardCharsets.US_ASCII));
+                }
+                server.setSoTimeout(400);
+                assertThrows(java.net.SocketTimeoutException.class,server::accept);
+            }
+        }finally{
+            try(var files=Files.walk(root)){for(Path file:files.sorted(Comparator.reverseOrder()).toArray(Path[]::new))Files.deleteIfExists(file);}
+        }
+    }
+
     @Test public void uploadDiagnosticsMeasureOnlyNewBytesAcrossStatusChecks() throws Exception {
         Path root=Files.createTempDirectory("remote-upload-metrics-");
         ExecutorService worker=Executors.newSingleThreadExecutor();

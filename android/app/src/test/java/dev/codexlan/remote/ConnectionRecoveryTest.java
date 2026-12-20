@@ -326,6 +326,9 @@ public class ConnectionRecoveryTest {
         assertEquals("",MobileState.replacementSelection(new JSONArray(),"removed"));
     }
     @Test public void failureMessagesDistinguishAuthorizationCertificateAndTransport()throws Exception{
+        assertTrue(ConnectionFailure.pairing(new RemoteApi.ApiException(409,"private")).contains("授权设备已满"));
+        assertTrue(ConnectionFailure.pairing(new RemoteApi.ApiException(429,"private")).contains("一分钟"));
+        assertFalse(ConnectionFailure.describe(new RemoteApi.ApiException(409,"private")).contains("授权设备已满"));
         assertTrue(ConnectionFailure.describe(new RemoteApi.ApiException(401,"sensitive server response")).contains("授权已失效"));
         assertTrue(ConnectionFailure.describe(new RemoteApi.ApiException(403,"sensitive server response")).contains("未允许访问"));
         assertTrue(ConnectionFailure.describe(new javax.net.ssl.SSLHandshakeException("private details")).contains("证书验证失败"));

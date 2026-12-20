@@ -59,6 +59,7 @@ final class NatPierceConnection {
         SecureSession storage=new SecureSession(context);JSONObject before=storage.load();
         if (restoring && before == null) throw new Exception("请先连接已配对的电脑");
         if(PairingCoordinator.busy())throw new Exception("请先完成或取消当前扫码配对，再连接皎月连");
+        PairingHandshake.Pending pending=null;
         try{
             JSONObject info = verify(address, before, restoring, active, progress);
             if (info == null || !active.getAsBoolean()) return false;
@@ -68,11 +69,12 @@ final class NatPierceConnection {
                 progress.accept("电脑已响应，正在获取连接授权…");
                 // Never automatically retry this credential-creating request.
                 try {
-                    candidate.token = candidate.call("POST", "/v1/lan-connect", new JSONObject().put("name", android.os.Build.MODEL), null, 3000, 8000).getString("token");
+                    JSONObject issued = candidate.call("POST", "/v1/lan-connect", new JSONObject().put("name", android.os.Build.MODEL), null, 3000, 8000);
+                    pending = PairingHandshake.Pending.issued(candidate, issued);
                     if (!active.getAsBoolean()) return false;
                     candidate.probe("/v1/threads", 8000).getJSONArray("threads");
                 } catch (Exception failure) {
-                    throw new Exception(ConnectionFailure.describe(failure), failure);
+                    throw new Exception(pending==null ? ConnectionFailure.pairing(failure) : ConnectionFailure.describe(failure), failure);
                 }
             }
             if(!active.getAsBoolean())return false;
@@ -85,6 +87,7 @@ final class NatPierceConnection {
                 String previous=NetworkSettings.preferences(context).getString("networkMode","lan");
                 new SecureSession(context,"natpierce").save(NatPierceProfile.rememberTarget(config, candidate.fingerprint));
                 storage.save(NetworkSettings.verifiedProfile(current,previous,"natpierce",candidate.address));
+                if(pending!=null)pending.saved();
                 NetworkSettings.preferences(context).edit().putString("networkMode","natpierce").commit();
             }
             if (!restoring) PairingCoordinator.discard(context);
@@ -92,6 +95,9 @@ final class NatPierceConnection {
                 .putExtra("networkMode","natpierce").putExtra("automatic",restoring));
             context.sendBroadcast(new Intent(SessionService.UPDATE).setPackage(context.getPackageName()));
             return true;
-        }finally{cancel();candidate=null;}
+        }finally{
+            if(pending!=null)pending.close();
+            cancel();candidate=null;
+        }
     }
 }

@@ -2,6 +2,14 @@ package dev.codexlan.remote;
 
 /** Show useful failure stages without exposing server responses, URLs or credentials. */
 final class ConnectionFailure {
+    static String pairing(Exception error) {
+        if (error instanceof RemoteApi.ApiException http) {
+            if (http.status == 409) return "电脑授权设备已满，请在电脑的手机连接设置中撤销不用的设备后重试";
+            if (http.status == 429) return "配对次数过多，请等一分钟后重试";
+        }
+        return describe(error);
+    }
+
     static String describe(Exception error){
         for(Throwable cause=error;cause!=null;cause=cause.getCause()){
             if(cause instanceof javax.net.ssl.SSLException && ReconnectPolicy.transportFailed(error))

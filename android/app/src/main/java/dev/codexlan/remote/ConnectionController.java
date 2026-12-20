@@ -345,18 +345,20 @@ final class ConnectionController {
                             new JSONObject().put("code", pairCode).put("name", Build.MODEL),
                             null
                         );
-                        candidate.token = result.getString("token");
-                        JSONObject connection = new JSONObject()
-                            .put("address", candidate.address)
-                            .put("fingerprint", candidate.fingerprint)
-                            .put("token", candidate.token);
                         boolean nat = NatPierceVpnService.ownsAddress(candidate.address);
-                        if (nat) {
-                            connection.put("addresses", new JSONObject().put("natpierce", candidate.address));
-                            NetworkSettings.preferences(activity).edit().putString("networkMode", "natpierce").apply();
+                        try (PairingHandshake.Pending issued = PairingHandshake.Pending.issued(candidate, result)) {
+                            JSONObject connection = new JSONObject()
+                                .put("address", candidate.address)
+                                .put("fingerprint", candidate.fingerprint)
+                                .put("token", candidate.token);
+                            if (nat) connection.put("addresses", new JSONObject().put("natpierce", candidate.address));
+                            storage.save(connection);
+                            issued.saved();
                         }
-                        storage.save(connection);
-                        if (nat) NatPierceVpnService.computerConnected(candidate.address);
+                        if (nat) {
+                            NetworkSettings.preferences(activity).edit().putString("networkMode", "natpierce").apply();
+                            NatPierceVpnService.computerConnected(candidate.address);
+                        }
                         activity.runOnUiThread(() -> {
                             if (activity.isDestroyed()) return;
                             pairingInput = null;
@@ -632,29 +634,28 @@ final class ConnectionController {
                 status(true, "正在连接电脑…");
                 boolean newPairing = candidate.token == null;
                 worker.execute(() -> {
+                    PairingHandshake.Pending pending = null;
                     try {
                         if (newPairing) {
                             JSONObject info = candidate.call("GET", "/v1/info", null, null);
                             if (!info.optBoolean("lanNoPair")) throw new Exception(easyTier ? "请在电脑插件开启局域网和组网免扫码连接" : "请在电脑端开启局域网免扫码连接");
                             if (Thread.currentThread().isInterrupted() || detached) return;
-                            candidate.token = candidate.call("POST", "/v1/lan-connect", new JSONObject().put("name", Build.MODEL), null).getString("token");
+                            JSONObject result = candidate.call("POST", "/v1/lan-connect", new JSONObject().put("name", Build.MODEL), null);
+                            pending = PairingHandshake.Pending.issued(candidate, result);
                         }
                         JSONObject verified = easyTier ? candidate.probe("/v1/threads", 10000)
                             : candidate.call("GET", "/v1/state?delta=1", null, null);
                         if (!easyTier) verified.getLong("version");
                         verified.getJSONArray("threads");
+                        PairingHandshake.Pending issued = pending;
                         activity.runOnUiThread(() -> {
-                            if (!valid(original, epoch)) {
-                                if (newPairing) releaseUnusedPairing(candidate);
-                                return;
-                            }
-                            boolean saved = false;
-                            try {
+                            try (issued) {
+                                if (!valid(original, epoch)) return;
                                 if (easyTier && !EasyTierVpnService.ownsAddress(candidate.address)) throw new Exception("EasyTier 连接已变化，请重试");
                                 String mode = EasyTierVpnService.ownsAddress(candidate.address) ? "easytier"
                                     : NatPierceVpnService.ownsAddress(candidate.address) ? "natpierce" : "lan";
                                 NetworkSettings.saveVerified(activity, original, candidate, mode);
-                                saved = true;
+                                if (issued != null) issued.saved();
                                 if ("lan".equals(mode)) {
                                     EasyTierVpnService.disconnect(activity);
                                     NatPierceVpnService.disconnect(activity);
@@ -670,13 +671,16 @@ final class ConnectionController {
                                 }
                                 ui.toast("电脑验证成功，正在同步聊天");
                             } catch (Exception error) {
-                                if (newPairing && !saved) releaseUnusedPairing(candidate);
                                 status(false, ui.error(error));
                             }
                         });
                     } catch (Exception error) {
-                        if (newPairing && candidate.token != null) releaseUnusedPairing(candidate);
-                        activity.runOnUiThread(() -> { if (visible()) status(false, "连接失败：" + (easyTier && (error instanceof java.io.IOException || error instanceof RemoteApi.ApiException) ? ConnectionFailure.describe(error) : ui.error(error))); });
+                        if (pending != null) pending.close();
+                        String reason = newPairing && pending == null && error instanceof RemoteApi.ApiException
+                            ? ConnectionFailure.pairing(error)
+                            : easyTier && (error instanceof java.io.IOException || error instanceof RemoteApi.ApiException)
+                                ? ConnectionFailure.describe(error) : ui.error(error);
+                        activity.runOnUiThread(() -> { if (visible()) status(false, "连接失败：" + reason); });
                     }
                 });
             }
@@ -694,14 +698,6 @@ final class ConnectionController {
             return true;
         });
         return easyTier ? direct : discover;
-    }
-
-    private void releaseUnusedPairing(RemoteApi candidate) {
-        java.util.concurrent.CompletableFuture.runAsync(() -> {
-            try { candidate.call("DELETE", "/v1/session", null, null, 3000, 3000); }
-            catch (Exception ignored) {}
-            finally { candidate.cancel(); }
-        });
     }
 
     private static void setFeedback(TextView view, String message) {

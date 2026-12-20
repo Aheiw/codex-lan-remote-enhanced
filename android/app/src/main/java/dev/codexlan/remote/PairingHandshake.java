@@ -4,6 +4,36 @@ import org.json.JSONObject;
 
 /** Wait for a verified peer; never automatically replay a pairing POST. */
 final class PairingHandshake {
+    // Only a newly issued, unsaved pairing belongs to this attempt.
+    static final class Pending implements AutoCloseable {
+        private Runnable release;
+
+        Pending(Runnable release) { this.release = release; }
+
+        static Pending issued(RemoteApi candidate, JSONObject result) throws Exception {
+            if (candidate.token != null) throw new IllegalStateException("请保留已有配对");
+            if (!(result.opt("token") instanceof String token) || token.isEmpty()) throw new Exception("电脑未返回有效配对凭据");
+            candidate.token = token;
+            RemoteApi cleanup = candidate.readChannel();
+            return new Pending(() -> {
+                // The VPN worker can be interrupted or cancelled during verification.
+                java.util.concurrent.CompletableFuture.runAsync(() -> {
+                    try { cleanup.call("DELETE", "/v1/session", null, null, 3000, 3000); }
+                    catch (Exception ignored) { /* Best effort when the network has gone away. */ }
+                    finally { cleanup.cancel(); }
+                });
+            });
+        }
+
+        void saved() { release = null; }
+
+        @Override public void close() {
+            Runnable action = release;
+            release = null;
+            if (action != null) action.run();
+        }
+    }
+
     interface Transport { JSONObject call(String method,String path,JSONObject body) throws Exception; }
     interface Clock { long now(); }
     interface Pause { void sleep(long millis) throws Exception; }

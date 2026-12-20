@@ -50,8 +50,10 @@ final class PairingCoordinator {
                         new JSONObject().put("code",info.code).put("name",android.os.Build.MODEL),android.os.SystemClock::uptimeMillis,Thread::sleep,()->{
                             pending.put("phase","submitting");new SecureSession(context,"pending-pairing").save(pending);announce(context,"正在验证电脑并完成配对…");
                         });
-                    String token=result.getString("token");if(token.isEmpty())throw new Exception("电脑未返回有效配对凭据");
-                    new SecureSession(context).save(new JSONObject().put("address",info.address).put("fingerprint",info.fingerprint).put("token",token).put("addresses",new JSONObject().put("easytier",info.address)));
+                    try(PairingHandshake.Pending issued=PairingHandshake.Pending.issued(candidate,result)){
+                        new SecureSession(context).save(new JSONObject().put("address",info.address).put("fingerprint",info.fingerprint).put("token",candidate.token).put("addresses",new JSONObject().put("easytier",info.address)));
+                        issued.saved();
+                    }
                     NetworkSettings.preferences(context).edit().putString("networkMode","easytier").apply();
                     new SecureSession(context,"pending-pairing").clear();failed=false;announce(context,"配对成功，正在进入对话…");
                 }catch(Exception error){failed=true;announce(context,error.getMessage()==null?"配对未完成，请重试或重新扫码":error.getMessage());}
