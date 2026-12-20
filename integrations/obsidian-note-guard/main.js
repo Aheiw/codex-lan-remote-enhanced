@@ -78,13 +78,21 @@ async function writeNote(root,name,text,mtime,dirty){
   }finally{await fs.unlink(temp).catch(()=>{});}
 }
 
-async function copyConflicts(root,db,name,revisions){
+async function copyConflict(root,db,local,id,name,rev){
   if(!note(name)||name.includes(' (冲突副本 '))return;
-  for(const rev of new Set(revisions)){
-    const leaf=await db.getConflictedDoc(name,rev);
-    if(!leaf||leaf.rev!==rev||leaf.path&&leaf.path!==name)throw Error('冲突版本尚不可用');
-    if(!leaf.deleted&&typeof leaf.data==='string')await publishCopy(await resolveNote(root,name),Buffer.from(leaf.data));
+  const leaf=await db.getConflictedDoc(name,rev);
+  if(!leaf||leaf.rev!==rev||leaf.path&&leaf.path!==name)throw Error('冲突版本尚不可用');
+  if(leaf.deleted)return;
+  let text=leaf.data;
+  // LiveSync 1.0.53 can interpret legacy inline notes as zero-chunk files.
+  if(text===''){
+    const raw=await local.get(id,{rev});
+    if(raw._id!==id||raw._rev!==rev||raw.path&&raw.path!==name||raw.deleted||raw._deleted)throw Error('冲突版本不匹配');
+    if((!raw.type||raw.type==='notes')&&typeof raw.data==='string')text=raw.data;
+    if(!text&&(raw.size>0||raw.children?.length||raw.data?.length))throw Error('冲突内容尚未就绪');
   }
+  if(typeof text!=='string')throw Error('冲突内容格式不支持');
+  await publishCopy(await resolveNote(root,name),Buffer.from(text));
 }
 
 class NoteGuard extends Plugin {
@@ -150,7 +158,7 @@ class NoteGuard extends Plugin {
         for(const revision of doc._conflicts){
           const key=JSON.stringify([name,revision]);
           if(pending.has(key))continue;
-          const job=copyConflicts(this.root,db,name,[revision]).catch(()=>{
+          const job=copyConflict(this.root,db,local,doc._id,name,revision).catch(()=>{
             if(this.feed===feed)this.failure='冲突副本保存失败，原版本仍由 LiveSync 管理';
           }).finally(()=>pending.delete(key));
           pending.set(key,job);

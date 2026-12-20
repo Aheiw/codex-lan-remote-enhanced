@@ -59,6 +59,46 @@ test('isolated vault serializes repeated edits, preserves competing drafts and d
   assert.equal(feed.listenerCount('change'),0);
 });
 
+test('empty LiveSync conflict reads recover inline text only from the matching revision',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'lan-legacy-conflict-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const source=await readFile(new URL('../integrations/obsidian-note-guard/main.js',import.meta.url),'utf8');
+  const require=createRequire(import.meta.url),module={};
+  runInNewContext(source,{module,Buffer,require:name=>name==='obsidian'?{Plugin:class{}}:require(name)});
+  const guard=new module.exports();
+  const feed=new EventEmitter();
+  feed.cancel=()=>feed.removeAllListeners();
+  const requests=[];
+  const local={changes:()=>feed,get:async(id,{rev})=>{
+    requests.push([id,rev]);
+    const raw={_id:id,_rev:rev,path:'note.md',type:'notes',data:'异地修改',size:12};
+    if(rev==='1-wrong')return {...raw,path:'other.md'};
+    if(rev==='1-chunks')return {...raw,type:'plain',children:['h:missing'],data:''};
+    return raw;
+  }};
+  const db={localDatabase:local,getConflictedDoc:async(path,rev)=>({path,rev,data:''})};
+  const storage={vaultAccess:{_writeOp(){}},writeFileAuto(){}};
+  const plugin={manifest:{version:'1.0.53'},core:{storageAccess:storage,localDatabase:db}};
+  guard.app={plugins:{plugins:{'obsidian-livesync':plugin}}};
+  guard.label={setText(){}};
+  guard.root=root;
+  guard.tick();
+  t.after(()=>guard.onunload());
+  const revisions=['1-wrong','1-chunks','1-legacy'];
+  feed.emit('change',{doc:{_id:'legacy',path:'note.md',_conflicts:revisions}});
+  const deadline=Date.now()+4000;
+  let entries;
+  do{
+    await new Promise(resolve=>setTimeout(resolve,15));
+    entries=await readdir(root);
+  }while((!entries.length||entries.some(e=>e.endsWith('.tmp')))&&Date.now()<deadline);
+  assert.deepEqual(requests,revisions.map(rev=>['legacy',rev]));
+  assert.equal(entries.length,1);
+  assert.match(entries[0],/冲突副本/);
+  assert.equal(await readFile(join(root,entries[0]),'utf8'),'异地修改');
+  assert.match(guard.failure,/冲突副本保存失败/);
+});
+
 test('note guard retries when LiveSync services are still starting',async t=>{
   const root=await mkdtemp(join(tmpdir(),'lan-note-guard-start-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
