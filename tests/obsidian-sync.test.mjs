@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {configureVault,configureLocalRoute,liveSyncOptions} from '../scripts/configure-obsidian-sync.mjs';
 import {createHash} from 'node:crypto';
 import {forwardSync} from '../desktop/live-sync.mjs';
-import {createServer} from 'node:http';
+import {createServer,request} from 'node:http';
 import {once} from 'node:events';
 import {EventEmitter} from 'node:events';
 import {createRequire} from 'node:module';
@@ -72,7 +72,8 @@ test('isolated vault serializes repeated edits, preserves competing drafts and d
   guard.app={plugins:{plugins:{'obsidian-livesync':plugin}},workspace:{getLeavesOfType:()=>dirty?
     [{view:{file:{path:'note.md'},editor:{getValue:()=> 'local unsaved edit'}}}]:[]}};
   guard.label={setText(){}};
-  guard.root=root;
+  // Match NoteGuard.onload even when Windows TEMP uses a short directory alias.
+  guard.root=await realpath(root);
   guard.tick();
   const write=value=>storage.writeFileAuto('note.md',value,{mtime:Date.now()});
   await Promise.all(['first','second','third'].map(write));
@@ -123,7 +124,7 @@ test('empty LiveSync conflict reads recover inline text only from the matching r
   const plugin={manifest:{version:'1.0.53'},core:{storageAccess:storage,localDatabase:db}};
   guard.app={plugins:{plugins:{'obsidian-livesync':plugin}}};
   guard.label={setText(){}};
-  guard.root=root;
+  guard.root=await realpath(root);
   guard.tick();
   t.after(()=>guard.onunload());
   const revisions=['1-wrong','1-chunks','1-legacy'];
@@ -174,7 +175,12 @@ test('LiveSync distinguishes denied requests, successful data transfers and comm
   }
   const db=await listen(async(req,res)=>{
     if(!req.headers.authorization)return res.writeHead(401).end();
-    if(req.url.endsWith('/conflict'))return res.writeHead(409).end();
+    if(req.url.endsWith('/conflict')){
+      // Test a conflict after the entire document has arrived.
+      req.resume();
+      await once(req,'end');
+      return res.writeHead(409).end();
+    }
     res.writeHead(201);
     for await(const bytes of req)res.write(bytes);
     res.end();
@@ -201,6 +207,30 @@ test('LiveSync distinguishes denied requests, successful data transfers and comm
   assert.equal(state.lastResponse,last);
   assert.equal(state.error,null);
   assert.doesNotMatch(JSON.stringify(state),/private|notes|test/);
+});
+
+test('LiveSync returns an early rejection while the caller is still sending a checkpoint',async t=>{
+  const state={};
+  const db=createServer((req,res)=>res.writeHead(409,{'connection':'close'}).end('conflict'));
+  const proxy=createServer((req,res)=>forwardSync(req,res,state,db.address().port));
+  for(const server of [db,proxy]){
+    server.listen(0,'127.0.0.1');
+    await once(server,'listening');
+    t.after(()=>{server.closeAllConnections();server.close();});
+  }
+  const upload=request(`http://127.0.0.1:${proxy.address().port}/notes/_local/test`,{
+    method:'PUT',headers:{'content-length':600000},agent:false,signal:AbortSignal.timeout(5000)
+  });
+  t.after(()=>upload.destroy());
+  const response=once(upload,'response');
+  upload.write('first bytes');
+  const [reply]=await response;
+  assert.equal(reply.statusCode,409);
+  let body='';
+  for await(const chunk of reply)body+=chunk;
+  assert.equal(body,'conflict');
+  assert.equal(state.error,'HTTP 409');
+  assert.equal(state.lastCheckpoint,undefined);
 });
 
 test('LiveSync streams large responses intact and does not confirm an interrupted checkpoint',async t=>{

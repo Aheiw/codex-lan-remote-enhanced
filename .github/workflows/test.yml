@@ -51,12 +51,16 @@ jobs:
           set -euo pipefail
           apk="$GITHUB_WORKSPACE/.local/android-build/app/outputs/apk/debug/app-debug.apk"
           test -s "$apk"
+          metadata="$(dirname "$apk")/output-metadata.json"
+          version_code="$(jq -er '.elements[] | select(.outputFile == "app-debug.apk") | .versionCode' "$metadata")"
+          version_name="$(jq -er '.elements[] | select(.outputFile == "app-debug.apk") | .versionName' "$metadata")"
+          [[ "$version_code" =~ ^[1-9][0-9]*$ && "$version_name" =~ ^[0-9]+\.[0-9]+\.[0-9]+-render\.[0-9]+$ ]]
           badging="$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk")"
-          printf '%s\n' "$badging" | grep -F "package: name='dev.codexlan.remote.render' versionCode='78' versionName='0.5.0-render.46'"
+          printf '%s\n' "$badging" | grep -F "package: name='dev.codexlan.remote.render' versionCode='$version_code' versionName='$version_name'"
           apk_sha="$(sha256sum "$apk" | cut -d ' ' -f 1)"
           info="$GITHUB_WORKSPACE/.local/android-build/build-info.txt"
-          printf 'source_sha=%s\npackage=dev.codexlan.remote.render\nversion_code=78\nversion_name=0.5.0-render.46\napk_sha256=%s\n' \
-            "$GITHUB_SHA" "$apk_sha" > "$info"
+          printf 'source_sha=%s\npackage=dev.codexlan.remote.render\nversion_code=%s\nversion_name=%s\napk_sha256=%s\n' \
+            "$GITHUB_SHA" "$version_code" "$version_name" "$apk_sha" > "$info"
           cat "$info"
       - uses: actions/upload-artifact@v4
         with:
