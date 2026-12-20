@@ -59,8 +59,14 @@ final class NetworkSettings {
         try {
             ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
             NetworkCapabilities network = manager.getNetworkCapabilities(manager.getActiveNetwork());
-            return ReconnectPolicy.mayRestore(visible, syncDemand, network != null,
-                network != null && network.hasTransport(NetworkCapabilities.TRANSPORT_VPN));
+            if (!ReconnectPolicy.mayRestore(visible, syncDemand, network != null,
+                    network != null && network.hasTransport(NetworkCapabilities.TRANSPORT_VPN))) return false;
+            // A split tunnel can be active while Wi-Fi is still the default network.
+            for (android.net.Network candidate : manager.getAllNetworks()) {
+                NetworkCapabilities caps = manager.getNetworkCapabilities(candidate);
+                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false;
+            }
+            return true;
         } catch (RuntimeException unavailable) { return false; }
     }
     static void pauseVpn(Context context, String mode) {

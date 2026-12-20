@@ -33,6 +33,8 @@ public final class EasyTierVpnService extends VpnService {
     private volatile boolean cleanupComplete;
     private EasyTierProfile profile;
     private volatile EasyTierProfile assignedProfile;
+    private static volatile long interfaceVersion;
+    static long interfaceVersion() { return interfaceVersion; }
     static boolean ownsAddress(String address) {
         EasyTierVpnService service = instance;
         try {
@@ -50,7 +52,8 @@ public final class EasyTierVpnService extends VpnService {
             if (intent != null) NetworkSettings.pauseVpn(this, "easytier");
             stopNetwork(Status.DISCONNECTED, "已断开"); return START_NOT_STICKY;
         }
-        if ("restore".equals(intent.getAction()) && !NetworkSettings.canRestore(this,"easytier")) {
+        if ("restore".equals(intent.getAction()) && (!NetworkSettings.canRestore(this,"easytier")
+                || !NetworkSettings.availableForVpn(this, true, false))) {
             if (!running) stopSelf(startId);
             return START_NOT_STICKY;
         }
@@ -80,7 +83,7 @@ public final class EasyTierVpnService extends VpnService {
                 // Never log config or native error strings: they may contain network credentials.
                 if (EasyTierJNI.INSTANCE.parseConfig(profile.toml()) != 0 || EasyTierJNI.INSTANCE.runNetworkInstance(profile.toml()) != 0) throw new Exception();
                 nativeStarted = true; startedAt = System.currentTimeMillis(); status = Status.CONNECTING; state = "正在等待虚拟网络…";
-                worker.scheduleWithFixedDelay(this::monitor, 0, 3, TimeUnit.SECONDS);
+                checkNetwork();
             } catch (Throwable error) { stopNetwork(Status.ERROR, "EasyTier 启动失败，请检查配置和原生库兼容性"); }
         });
         return START_NOT_STICKY;
@@ -92,6 +95,17 @@ public final class EasyTierVpnService extends VpnService {
             .setContentTitle("Codex LAN · EasyTier").setContentText(state).setContentIntent(open)
             .setOngoing(false).setOnlyAlertOnce(true).setShowWhen(false)
             .addAction(new Notification.Action.Builder(null, "断开组网", stop).build()).build();
+    }
+    private void checkNetwork() {
+        monitor();
+        if (!stopping) {
+            // Poll quickly only while the native interface is being created.
+            try {
+                worker.schedule(this::checkNetwork, isReady() ? 3000 : 250, TimeUnit.MILLISECONDS);
+            } catch (java.util.concurrent.RejectedExecutionException stopped) {
+                if (!stopping) throw stopped;
+            }
+        }
     }
     private void monitor() {
         if (stopping) return;
@@ -113,6 +127,7 @@ public final class EasyTierVpnService extends VpnService {
             stage = "校验虚拟地址";
             EasyTierProfile assigned=profile.assigned(node.getJSONObject("virtual_ipv4"));
             String cidr=assigned.address+"/"+assigned.prefix;
+            boolean changed = tun == null || !cidr.equals(tunCidr) || status != Status.CONNECTED;
             if (tun == null || !cidr.equals(tunCidr)) {
                 stage = "创建 VPN 接口";
                 Builder builder = new Builder().setSession("Codex LAN EasyTier").setMtu(1380).setBlocking(false)
@@ -128,9 +143,12 @@ public final class EasyTierVpnService extends VpnService {
                 tunCidr=cidr;
             }
             int peers = instance.optJSONArray("routes") == null ? 0 : instance.optJSONArray("routes").length();
+            if (stopping) return;
             assignedProfile = assigned;
+            if (changed) interfaceVersion++;
             status = Status.CONNECTED;
             state = "虚拟接口 " + cidr + (profile.dhcp?" · DHCP":"") + " · 路由节点 " + peers;
+            if (changed) SessionService.easyTierReady();
             if (!state.equals(notifiedState)) {
                 notifiedState = state;
                 getSystemService(NotificationManager.class).notify(7, notification());

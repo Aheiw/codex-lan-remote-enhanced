@@ -6,6 +6,29 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class ConnectionRecoveryTest {
+    @Test public void reopeningRetriesInterruptedSyncButLeavesPauseAndHealthySessionsAlone() {
+        assertTrue(SessionService.restartOnForeground(SessionService.ConnectionPhase.ERROR, false));
+        assertTrue(SessionService.restartOnForeground(SessionService.ConnectionPhase.WAITING, false));
+        assertTrue(SessionService.restartOnForeground(SessionService.ConnectionPhase.CONNECTING, true));
+        assertFalse(SessionService.restartOnForeground(SessionService.ConnectionPhase.CONNECTING, false));
+        assertFalse(SessionService.restartOnForeground(SessionService.ConnectionPhase.PAUSED, true));
+        assertFalse(SessionService.restartOnForeground(SessionService.ConnectionPhase.CONNECTED, true));
+    }
+    @Test public void lanShortcutUsesAdvertisedAndRememberedAddressesWithoutSavingThemFirst() throws Exception {
+        JSONObject saved = new JSONObject().put("address","https://192.168.101.1:9443").put("lastMode","easytier")
+            .put("addresses",new JSONObject().put("lan","192.168.0.2:9443"));
+        JSONObject hints = new JSONObject().put("lan","192.168.0.3:10443");
+        String before = saved.toString();
+        assertEquals(java.util.List.of("https://192.168.0.3:10443","https://192.168.0.2:9443"),
+            DirectConnection.lanTargets(saved, hints));
+        assertEquals(before, saved.toString());
+        assertEquals(java.util.List.of("https://192.168.0.2:9443"),
+            DirectConnection.lanTargets(saved, hints.put("lan","https://example.com")));
+    }
+    @Test public void picturePreviewUsesTheAvailableScreenOnTabletsAndPhones() {
+        assertEquals(2202, ChatFiles.imageWidth(2560,1600));
+        assertEquals(1015, ChatFiles.imageWidth(1080,2400));
+    }
     @Test public void handoverWaitsForReplacementAndSurvivesLongVpnSessions() {
         ReconnectPolicy policy = new ReconnectPolicy();
         assertTrue(policy.claim(100));

@@ -424,12 +424,10 @@ public final class NatPierceActivity extends Activity {
 
     private void startConnection() {
         try {
-            NetworkSettings.pauseVpn(this, "easytier");
-            if (EasyTierVpnService.running) EasyTierVpnService.disconnect(this);
             feedback = "";
             resumeVerifiedSync = false;
             awaitingStart = true;
-            startForegroundService(new Intent(this, NatPierceVpnService.class).setAction("connect"));
+            NatPierceVpnService.connect(this);
             renderStatus();
         } catch (Exception failure) {
             awaitingStart = false;

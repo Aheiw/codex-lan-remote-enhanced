@@ -48,6 +48,7 @@ public final class SessionService extends Service {
     private final Object wakeLock = new Object();
     private volatile boolean awaitingTunnel;
     private volatile long tunnelWaitStarted;
+    private volatile long verifiedEasyTier = -1;
     private volatile int syncFailures;
     private volatile boolean stopped, started;
     private volatile String selection = "";
@@ -232,9 +233,15 @@ public final class SessionService extends Service {
             boolean initialStart = !started;
             boolean manualSwitch = "switch-address".equals(intent.getAction());
             boolean refresh = "refresh".equals(intent.getAction());
-            boolean resumeNetwork = ACTION_RESUME_NETWORK.equals(intent.getAction());
+            boolean resumeNetwork = ACTION_RESUME_NETWORK.equals(intent.getAction())
+                || (ACTION_FOREGROUND.equals(intent.getAction()) && started
+                    && restartOnForeground(phase, intent.getBooleanExtra("reopened", false))
+                    && !PairingCoordinator.busy() && !api.hasActiveUploads());
+            if (resumeNetwork) verifiedEasyTier = -1;
+            if (manualSwitch && "easytier".equals(intent.getStringExtra("networkMode"))
+                    && EasyTierVpnService.isReady()) verifiedEasyTier = EasyTierVpnService.interfaceVersion();
             if (manualSwitch || resumeNetwork) recovery.clearHandover();
-            if(started && reloadSavedConnectionForAction(intent.getAction())) {
+            if(started && (resumeNetwork || reloadSavedConnectionForAction(intent.getAction()))) {
                 JSONObject saved=new SecureSession(this).load();
                 if(saved==null || !api.fingerprint.equals(saved.optString("fingerprint")))throw new Exception("切换地址需要相同电脑身份");
                 if(refresh || manualSwitch || resumeNetwork || !ConnectionProfile.matches(saved,api.address,api.fingerprint,api.token)){
@@ -375,6 +382,14 @@ public final class SessionService extends Service {
         return START_NOT_STICKY;
     }
     private void broadcast() { sendBroadcast(new Intent(UPDATE).setPackage(getPackageName())); }
+    static boolean restartOnForeground(ConnectionPhase phase, boolean reopened) {
+        return phase == ConnectionPhase.ERROR || phase == ConnectionPhase.WAITING
+            || (reopened && (phase == ConnectionPhase.CONNECTING || phase == ConnectionPhase.IDLE));
+    }
+    static void easyTierReady() {
+        SessionService session = active;
+        if (session != null && "easytier".equals(session.savedMode())) session.wakeSync(true);
+    }
     static void vpnInterrupted(String mode) {
         SessionService session = active;
         if (session == null) return;
@@ -611,6 +626,39 @@ public final class SessionService extends Service {
             tunnelWaitStarted = 0;
             awaitingTunnel = false;
             recovery.clearHandover();
+            if (!nat && verifiedEasyTier != EasyTierVpnService.interfaceVersion()) {
+                long version = EasyTierVpnService.interfaceVersion();
+                setConnecting("正在通过 EasyTier 验证电脑…");
+                JSONObject config = new SecureSession(this, "easytier").load();
+                String address = config == null ? owner.address : NetworkSettings.easyTierTarget(config, owner.address);
+                if (!EasyTierVpnService.ownsAddress(address)) {
+                    return waitForNetwork(owner, ConnectionPhase.ERROR, "invalid_target", "请检查 EasyTier 电脑地址和虚拟子网");
+                }
+                RemoteApi candidate = address.equals(owner.address) ? owner.readChannel()
+                    : new RemoteApi(address, owner.fingerprint, owner.token);
+                synchronized (pollLock) {
+                    if (stopped || owner != api || epoch != refreshVersion) return false;
+                    pollApi = candidate;
+                }
+                try {
+                    DirectConnection.verifyEasyTier(candidate);
+                } finally {
+                    synchronized (pollLock) { if (pollApi == candidate) pollApi = null; }
+                }
+                synchronized (NetworkSettings.class) {
+                    if (stopped || owner != api || epoch != refreshVersion || version != EasyTierVpnService.interfaceVersion()
+                            || !EasyTierVpnService.ownsAddress(address) || !NetworkSettings.canRestore(this, mode)) return false;
+                    if (!address.equals(owner.address)) {
+                        NetworkSettings.saveVerified(this, owner, candidate, mode);
+                        replaceRoute(candidate, true);
+                        refreshVersion++;
+                        broadcast();
+                    }
+                    verifiedEasyTier = version;
+                }
+                setConnecting("电脑验证通过，正在同步会话…");
+                if (owner != api) return false;
+            }
             Diagnostics.recordState("tunnel", "ready");
             owner.uploadNetworkReady();
             return true;

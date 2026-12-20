@@ -23,9 +23,9 @@ final class NatPierceConnection {
         return (int)remaining;
     }
 
-    private JSONObject verify(String address, JSONObject before, boolean restoring, BooleanSupplier active,
+    private JSONObject verify(String address, JSONObject before, BooleanSupplier active,
                               Consumer<String> progress) throws Exception {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(restoring ? 8 : 12);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
         int attempt = 0;
         while (active.getAsBoolean()) {
             try {
@@ -61,7 +61,7 @@ final class NatPierceConnection {
         if(PairingCoordinator.busy())throw new Exception("请先完成或取消当前扫码配对，再连接皎月连");
         PairingHandshake.Pending pending=null;
         try{
-            JSONObject info = verify(address, before, restoring, active, progress);
+            JSONObject info = verify(address, before, active, progress);
             if (info == null || !active.getAsBoolean()) return false;
             if(before==null){
                 if(!info.optBoolean("lanNoPair"))throw new Exception("皎月连已接通。请在电脑插件开启“组网免扫码连接”，或返回连接引导扫码配对。");

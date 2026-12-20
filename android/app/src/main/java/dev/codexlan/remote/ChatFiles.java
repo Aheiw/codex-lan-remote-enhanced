@@ -549,13 +549,17 @@ final class ChatFiles {
         imagePreview(null, bitmap, title, remove);
     }
     private void imagePreview(File local, Bitmap bitmap, String title, Runnable remove) {
-        int width = previewWidth();
-        int height = Math.min((int)(activity.getResources().getDisplayMetrics().heightPixels * .72f),
-            Math.max(dp(100), Math.round(width * bitmap.getHeight() / (float) bitmap.getWidth())));
+        android.util.DisplayMetrics screen = activity.getResources().getDisplayMetrics();
+        int width = imageWidth(screen.widthPixels, screen.heightPixels);
+        int height = Math.min(Math.round(screen.heightPixels * .88f),
+            Math.max(dp(100), Math.round(width * (bitmap.getHeight() / (float) bitmap.getWidth()))));
         ZoomImage image = new ZoomImage(activity, bitmap);
         image.setMinimumHeight(0);
         image.setContentDescription("图片，双指缩放，双击放大");
         previewCard(local, image, width, height, null, title, remove);
+    }
+    static int imageWidth(int width, int height) {
+        return Math.round(width * (width > height ? .86f : .94f));
     }
     private int previewWidth(){return Math.min(dp(420),activity.getResources().getDisplayMetrics().widthPixels-dp(32));}
     private void previewCard(File local,View content,int width,int height){

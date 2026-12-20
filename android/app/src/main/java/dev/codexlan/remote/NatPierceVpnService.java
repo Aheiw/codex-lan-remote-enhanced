@@ -41,6 +41,12 @@ public final class NatPierceVpnService extends VpnService {
     private final AtomicBoolean checkingChat=new AtomicBoolean();
     private final AtomicBoolean reconnecting=new AtomicBoolean();
 
+    static void connect(Context context) {
+        NetworkSettings.pauseVpn(context, "easytier");
+        if (EasyTierVpnService.running) EasyTierVpnService.disconnect(context);
+        context.startForegroundService(new Intent(context, NatPierceVpnService.class).setAction("connect"));
+    }
+
     @Override public void onCreate(){super.onCreate();instance=this;}
     @Override public int onStartCommand(Intent intent,int flags,int id){
         startId=id;
@@ -49,7 +55,8 @@ public final class NatPierceVpnService extends VpnService {
             stopNetwork("已断开");return START_NOT_STICKY;
         }
         boolean auto = "restore".equals(intent.getAction());
-        if (auto && (!NetworkSettings.canRestore(this,"natpierce") || PairingCoordinator.busy())) {
+        if (auto && (!NetworkSettings.canRestore(this,"natpierce") || PairingCoordinator.busy()
+                || !NetworkSettings.availableForVpn(this, true, false))) {
             if (!started) stopSelf(id);
             return START_NOT_STICKY;
         }
@@ -163,7 +170,6 @@ public final class NatPierceVpnService extends VpnService {
                         String reason = tunnelConfirmed
                             ? "皎月连已接通，但「" + peerName + "」的聊天服务未响应。请确认选中了运行 Codex LAN 的电脑，端口为 " + peerPort
                             : "所选电脑未响应，请确认皎月连在线后重试";
-                        if (!restoring) NetworkSettings.pauseVpn(this,"natpierce");
                         stopNetwork(reason);
                     } else {
                         status(safe(unavailable));

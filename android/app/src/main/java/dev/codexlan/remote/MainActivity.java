@@ -169,6 +169,7 @@ public final class MainActivity extends Activity {
     private TextView sendModeChoice;
     private String pendingVpnMode = "";
     private boolean networkRestoreAttempted;
+    private boolean firstForeground = true;
     private long creationChoice = -1;
     private boolean pendingSelectionCheck;
     private long chatChoice;
@@ -2819,7 +2820,7 @@ public final class MainActivity extends Activity {
         try {
             Intent intent = new Intent(this, SessionService.class);
             if (refresh) intent.setAction("refresh");
-            else if (resume) intent.setAction(SessionService.ACTION_FOREGROUND);
+            else if (resume) intent.setAction(SessionService.ACTION_FOREGROUND).putExtra("reopened", firstForeground);
             if (!selectedThreadId.isEmpty()) intent.putExtra("threadId", selectedThreadId);
             startForegroundService(intent);
             if (SessionService.latest != null && api.fingerprint.equals(SessionService.latest.optString("computer"))) {
@@ -3430,6 +3431,7 @@ public final class MainActivity extends Activity {
         if (api != null) {
             restoreSavedNetwork();
             beginPolling(false, true);
+            firstForeground = false;
             if (pendingSelectionCheck) checkSelectionAfterCreate();
         }
         renderHandler.post(themeClock);
