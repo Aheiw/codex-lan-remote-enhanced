@@ -1,0 +1,101 @@
+package dev.codexlan.remote;
+
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketException;
+import java.util.ArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.Test;
+import static org.junit.Assert.*;
+
+public class LiveSyncBridgeTest {
+    private static final String PIN="a".repeat(64);
+    private static final String HOST="127.0.0.1";
+
+    private static RemoteApi route(String pin) throws Exception {
+        return new RemoteApi("https://"+HOST+":9443",pin,"test");
+    }
+
+    private static Socket connect(LiveSyncBridge bridge) throws Exception {
+        long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(4);
+        while(bridge.listeningPort()<0&&System.nanoTime()<deadline)Thread.sleep(10);
+        assertTrue(bridge.listeningPort()>0);
+        Socket socket=new Socket(HOST,bridge.listeningPort());
+        socket.setSoTimeout(4000);
+        return socket;
+    }
+
+    private static void assertClosed(Socket socket) throws Exception {
+        socket.setSoTimeout(4000);
+        try { assertEquals(-1,socket.getInputStream().read()); }
+        catch(SocketException reset){ /* A reset is also a closed tunnel. */ }
+    }
+
+    @Test public void handoverFreesSlotsBeforeOldHandshakesReturn() throws Exception {
+        RemoteApi api=route(PIN);
+        CountDownLatch pending=new CountDownLatch(16),release=new CountDownLatch(1);
+        AtomicInteger attempts=new AtomicInteger();
+        ArrayList<Socket> old=new ArrayList<>();
+        try(ServerSocket server=new ServerSocket(0,32,InetAddress.getByName(HOST));
+            LiveSyncBridge bridge=new LiveSyncBridge(PIN,()->api,0,route->{
+                if(attempts.incrementAndGet()<=16){
+                    pending.countDown();
+                    if(!release.await(10,TimeUnit.SECONDS))throw new java.io.IOException();
+                }
+                return new Socket(HOST,server.getLocalPort());
+            })){
+            server.setSoTimeout(4000);
+            bridge.start();
+            for(int i=0;i<16;i++)old.add(connect(bridge));
+            assertTrue(pending.await(5,TimeUnit.SECONDS));
+            bridge.routeChanged();
+            for(Socket client:old)assertClosed(client);
+            try(Socket fresh=connect(bridge);Socket upstream=server.accept()){
+                upstream.setSoTimeout(4000);
+                fresh.getOutputStream().write(71);
+                assertEquals(71,upstream.getInputStream().read());
+                release.countDown();
+                for(int i=0;i<16;i++)try(Socket obsolete=server.accept()){assertClosed(obsolete);}
+                upstream.getOutputStream().write(82);
+                assertEquals(82,fresh.getInputStream().read());
+                bridge.routeChanged();
+                assertClosed(fresh);
+                assertClosed(upstream);
+            }
+        }finally{
+            release.countDown();
+            for(Socket socket:old)socket.close();
+        }
+    }
+
+    @Test public void offlineAndWrongComputerDoNotForwardThenOriginalRecovers() throws Exception {
+        AtomicReference<RemoteApi> selected=new AtomicReference<>();
+        AtomicInteger opened=new AtomicInteger();
+        try(ServerSocket server=new ServerSocket(0,4,InetAddress.getByName(HOST));
+            LiveSyncBridge bridge=new LiveSyncBridge(PIN,selected::get,0,route->{
+                opened.incrementAndGet();
+                return new Socket(HOST,server.getLocalPort());
+            })){
+            server.setSoTimeout(4000);
+            bridge.start();
+            try(Socket offline=connect(bridge)){assertClosed(offline);}
+            selected.set(route("b".repeat(64)));
+            try(Socket other=connect(bridge)){assertClosed(other);}
+            assertEquals(0,opened.get());
+            selected.set(route(PIN));
+            try(Socket client=connect(bridge);Socket desktop=server.accept()){
+                desktop.setSoTimeout(4000);
+                client.getOutputStream().write(123);
+                assertEquals(123,desktop.getInputStream().read());
+                bridge.close();
+                assertClosed(client);
+                assertClosed(desktop);
+                assertEquals(-1,bridge.listeningPort());
+            }
+        }
+    }
+}

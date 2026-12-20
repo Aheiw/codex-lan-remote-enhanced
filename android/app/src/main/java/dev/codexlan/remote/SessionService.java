@@ -186,7 +186,12 @@ public final class SessionService extends Service {
     private boolean connectionAnnounced;
     private final ExecutorService worker = Executors.newFixedThreadPool(2);
     private final android.os.Handler networkHandler=new android.os.Handler(android.os.Looper.getMainLooper());
-    private final Runnable networkChanged = () -> wakeSync(true);
+    private final Runnable networkChanged = () -> {
+        if(stopped)return;
+        // VPN replacement can leave the saved desktop address unchanged.
+        if(liveSync!=null)liveSync.routeChanged();
+        wakeSync(true);
+    };
     private android.net.ConnectivityManager.NetworkCallback networkCallback;
     @Override public void onCreate(){
         super.onCreate();
@@ -231,7 +236,7 @@ public final class SessionService extends Service {
                 if(saved==null || !api.fingerprint.equals(saved.optString("fingerprint")))throw new Exception("切换地址需要相同电脑身份");
                 if(refresh || manualSwitch || resumeNetwork || !ConnectionProfile.matches(saved,api.address,api.fingerprint,api.token)){
                     RemoteApi replacement=new RemoteApi(saved.getString("address"),saved.getString("fingerprint"),saved.getString("token"));
-                    replaceRoute(replacement);
+                    replaceRoute(replacement,manualSwitch||resumeNetwork);
                     synchronized (stateLock) { latest = MobileState.offline(latest); }
                     syncWait.reset();
                     refreshVersion++;
@@ -526,6 +531,7 @@ public final class SessionService extends Service {
             boolean nat = "natpierce".equals(mode);
             if (nat && !NatPierceVpnService.isRestoring() && !NatPierceVpnService.verifiedAddress(owner.address)) return false;
             awaitingTunnel = true;
+            if(liveSync!=null)liveSync.routeChanged();
             setConnecting("连接失败，正在断开旧连接…");
             if (nat) NatPierceVpnService.disconnect(this);
             else EasyTierVpnService.disconnect(this);
@@ -1010,9 +1016,12 @@ public final class SessionService extends Service {
         });
     }
     private void replaceRoute(RemoteApi next) {
+        replaceRoute(next,false);
+    }
+    private void replaceRoute(RemoteApi next, boolean renewedTunnel) {
         RemoteApi previous = api;
         api = next;
-        if (liveSync != null && !previous.address.equals(next.address)) liveSync.routeChanged();
+        if (liveSync != null && (renewedTunnel||!previous.address.equals(next.address))) liveSync.routeChanged();
     }
 
     @Override public void onDestroy() {
