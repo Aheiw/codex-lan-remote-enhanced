@@ -17,17 +17,39 @@ export async function waitForFreshEndpoint(root, previousToken, attempts = 12) {
   }
   return false;
 }
-export async function managerLockBusy(lock) {
+async function windowsProcessStart(pid) {
+  if (process.platform !== 'win32') return null;
+  const { stdout } = await run(join(process.env.SystemRoot || 'C:/Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-Command',
+      `([DateTimeOffset](Get-Process -Id ${pid} -ErrorAction Stop).StartTime).ToUnixTimeMilliseconds()`],
+    { windowsHide: true, timeout: 3000, maxBuffer: 4096 });
+  return Number(stdout.trim());
+}
+export async function managerLockBusy(lock, processStart = windowsProcessStart) {
+  const pidFile = join(lock, 'pid');
   try {
-    const owner = Number(await readFile(join(lock, 'pid'), 'utf8').catch(error => {
+    const owner = Number(await readFile(pidFile, 'utf8').catch(error => {
       if (error.code !== 'ENOENT') throw error;
       return 0;
     }));
-    if (!Number.isSafeInteger(owner) || owner < 1) return Date.now() - (await stat(lock)).mtimeMs < 30000;
-    process.kill(owner, 0);
-    return true;
+    if (!Number.isSafeInteger(owner) || owner < 1 || owner > 2147483647) return Date.now() - (await stat(lock)).mtimeMs < 30000;
+    const file = await stat(pidFile);
+    try {
+      process.kill(owner, 0);
+      // Windows can reuse a PID across boots. A later process cannot have created
+      // this lock. Allow for timestamp rounding and never evict on a failed query.
+      const started = await processStart(owner).catch(() => null);
+      if (!Number.isFinite(started) || started <= file.mtimeMs + 2000) return true;
+    } catch (error) {
+      if (error.code !== 'ESRCH') return true;
+    }
+    // A different daemon may have claimed the directory during the lookup.
+    const current = await stat(pidFile);
+    return current.ino !== file.ino || current.mtimeMs !== file.mtimeMs ||
+      Number(await readFile(pidFile, 'utf8')) !== owner;
   } catch (error) {
-    return error.code !== 'ESRCH' && error.code !== 'ENOENT';
+    if (error.code !== 'ENOENT') return true;
+    return stat(lock).then(() => true, failure => failure.code !== 'ENOENT');
   }
 }
 export async function configureAutoStart(root) {

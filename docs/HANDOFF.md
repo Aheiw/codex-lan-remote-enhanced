@@ -6,7 +6,7 @@
 
 | 产品 | 版本 | 身份与来源 |
 | --- | --- | --- |
-| Codex 桌面插件 | `0.5.0-render.53` | `codex-lan-desktop`。分开显示桌面笔记库传输和手机复制检查点，支持 Note Guard 0.2.0 本机线路。 |
+| Codex 桌面插件 | `0.5.0-render.54` | `codex-lan-desktop`。恢复后台时核对 Windows 进程启动时间，避免进程号复用阻塞启动。分开显示桌面笔记库传输和手机复制检查点，支持 Note Guard 0.2.0 本机线路。 |
 | Android 测试版 | `0.5.0-render.50` | `dev.codexlan.remote.render`，versionCode `81`。支持后台同步通道恢复、断点传输、HTML 预览与诊断分享。下文 `.38` 的构建与设备验证记录仅对应旧版。 |
 | 先前公开 Android 版 | `0.5.0-render.25` | 同包名，versionCode `57`；基线提交 `4de011f7a0b086e163a7ba2774348dee55d70201`，APK SHA-256 `4e097307b5d5fd46187e12e891077af2f6077a6387e673e3d318a4e448b2ee3a`。 |
 

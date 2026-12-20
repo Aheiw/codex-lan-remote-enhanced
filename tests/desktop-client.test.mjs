@@ -42,6 +42,31 @@ test('a starting or live owner blocks fallback while an abandoned lock permits r
   assert.equal(await managerLockBusy(lock),false);
 });
 
+test('a recycled Windows PID cannot block recovery or displace a replacement manager', async t => {
+  const lock = await mkdtemp(join(tmpdir(), 'codex-lan-recycled-'));
+  t.after(() => rm(lock, {recursive:true, force:true}));
+  const pid = join(lock, 'pid');
+  await writeFile(pid, String(process.pid));
+  await utimes(pid, new Date(0), new Date(0));
+  assert.equal(await managerLockBusy(lock, async () => 2000), true);
+  assert.equal(await managerLockBusy(lock, async () => { throw Error('access denied'); }), true);
+  assert.equal(await managerLockBusy(lock, async () => Date.now()), false);
+  if (process.platform === 'win32') assert.equal(await managerLockBusy(lock), false);
+  assert.equal(await managerLockBusy(lock, async () => {
+    await unlink(pid);
+    return Date.now();
+  }), true);
+  await writeFile(pid, String(process.pid));
+  await utimes(pid, new Date(0), new Date(0));
+  assert.equal(await managerLockBusy(lock, async () => {
+    await writeFile(pid, String(process.pid + 1));
+    await utimes(pid, new Date(0), new Date(0));
+    return Date.now();
+  }), true);
+  await writeFile(pid, String(process.pid));
+  assert.equal(await managerLockBusy(lock), true);
+});
+
 test('background task handover requires a fresh manager endpoint', async t => {
   const root=await mkdtemp(join(tmpdir(),'codex-lan-autostart-fresh-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
