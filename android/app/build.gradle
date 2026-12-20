@@ -8,11 +8,13 @@ android {
     buildToolsVersion '36.0.0'
     defaultConfig {
         applicationId 'dev.codexlan.remote'
-        applicationIdSuffix providers.gradleProperty('codexApplicationIdSuffix').getOrElse('.render')
+        def suffix = providers.gradleProperty('codexApplicationIdSuffix').getOrElse('.render')
+        applicationIdSuffix suffix
+        resValue 'string', 'app_label', suffix == '.render.preview' ? 'Codex LAN 测试版' : 'Codex LAN Enhanced'
         minSdk 28
         targetSdk 35
-        versionCode 70
-        versionName '0.5.0-render.38'
+        versionCode 78
+        versionName '0.5.0-render.46'
         def syncPin = providers.gradleProperty('liveSyncCertificate').getOrElse('')
         if (syncPin && !(syncPin ==~ /[a-f0-9]{64}/)) throw new GradleException('Invalid LiveSync certificate fingerprint')
         resValue 'string', 'live_sync_certificate', syncPin

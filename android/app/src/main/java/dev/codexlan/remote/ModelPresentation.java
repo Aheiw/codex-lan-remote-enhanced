@@ -1,6 +1,20 @@
 package dev.codexlan.remote;
 
 final class ModelPresentation {
+    static boolean applied(org.json.JSONObject request, org.json.JSONObject settings, String effortKey) {
+        return settings != null && !request.optString("model").isEmpty()
+            && request.optString("model").equals(settings.optString("model"))
+            && !request.optString("effort").isEmpty()
+            && request.optString("effort").equals(settings.optString(effortKey))
+            && (!request.has("serviceTier") || request.optString("serviceTier").equals(settings.optString("serviceTier")));
+    }
+
+    static boolean appliedToThread(org.json.JSONObject request, org.json.JSONObject thread) {
+        return thread != null && thread.optBoolean("ready") && !thread.optBoolean("historyPending")
+            && !thread.optBoolean("metadataOnly") && request.optString("threadId").equals(thread.optString("id"))
+            && applied(request, thread, "reasoningEffort");
+    }
+
     static org.json.JSONObject currentSettings(org.json.JSONObject supplied, org.json.JSONObject thread) {
         org.json.JSONObject result;
         try {

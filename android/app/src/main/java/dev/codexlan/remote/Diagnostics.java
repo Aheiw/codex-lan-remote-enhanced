@@ -16,7 +16,7 @@ import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 final class Diagnostics {
@@ -25,7 +25,7 @@ final class Diagnostics {
     }
 
     private static final long HEARTBEAT_INTERVAL_MS = 500;
-    private static final long STALL_THRESHOLD_MS = 5000;
+    private static final long[] STALL_SAMPLES_MS = {3000, 6000, 12000};
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final java.util.concurrent.ExecutorService WRITER = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "codex-diagnostics-writer");
@@ -128,6 +128,9 @@ final class Diagnostics {
             try (OutputStream output = appContext.getContentResolver().openOutputStream(destination, "wt")) {
                 if (output == null || current == null) throw new java.io.IOException("No output stream");
                 output.write(("DIAGNOSTICS_WRITE_FAILURES " + writeFailures.get() + "\n").getBytes(StandardCharsets.UTF_8));
+                output.write(("ANDROID_API " + Build.VERSION.SDK_INT + " APP_VERSION_CODE "
+                    + appContext.getPackageManager().getPackageInfo(appContext.getPackageName(), 0).getLongVersionCode()
+                    + "\n").getBytes(StandardCharsets.UTF_8));
                 current.writeTo(output);
                 output.flush();
                 success = true;
@@ -162,11 +165,11 @@ final class Diagnostics {
     private static void startMainThreadMonitor() {
         Handler mainHandler = new Handler(Looper.getMainLooper());
         AtomicLong lastHeartbeat = new AtomicLong(System.nanoTime());
-        AtomicBoolean stallRecorded = new AtomicBoolean();
+        AtomicInteger samples = new AtomicInteger();
         Runnable heartbeat = new Runnable() {
             @Override public void run() {
                 lastHeartbeat.set(System.nanoTime());
-                if (stallRecorded.getAndSet(false)) recordEvent("main_thread.recovered");
+                if (samples.getAndSet(0) > 0) recordEvent("main_thread.recovered");
                 mainHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS);
             }
         };
@@ -178,20 +181,19 @@ final class Diagnostics {
             return thread;
         });
         monitor.scheduleAtFixedRate(() -> {
-            long stalledNanos = System.nanoTime() - lastHeartbeat.get();
-            if (stalledNanos < TimeUnit.MILLISECONDS.toNanos(STALL_THRESHOLD_MS)
-                || !stallRecorded.compareAndSet(false, true)) return;
+            long beat = lastHeartbeat.get();
+            long stalledMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - beat);
+            int sample = samples.get();
+            if (sample >= STALL_SAMPLES_MS.length || stalledMillis < STALL_SAMPLES_MS[sample]) return;
             try {
-                long stalledMillis = TimeUnit.NANOSECONDS.toMillis(stalledNanos);
+                StackTraceElement[] frames = Looper.getMainLooper().getThread().getStackTrace();
+                if (beat != lastHeartbeat.get() || !samples.compareAndSet(sample, sample + 1)) return;
                 DiagnosticLogStore current = store;
                 if (current != null) {
-                    current.appendMainThreadStall(
-                        stalledMillis,
-                        Looper.getMainLooper().getThread().getStackTrace(),
-                        current.recentEvents()
-                    );
+                    current.appendMainThreadStall(stalledMillis, frames, current.recentEvents());
                 }
             } catch (Throwable ignored) {
+                writeFailures.incrementAndGet();
             }
         }, 1, 1, TimeUnit.SECONDS);
     }
@@ -219,12 +221,16 @@ final class Diagnostics {
             )) {
                 long timestamp = exit.getTimestamp();
                 if (exit.getReason() != ApplicationExitInfo.REASON_ANR || timestamp <= lastTimestamp) continue;
+                if (!application.getPackageName().equals(exit.getProcessName())) continue;
+                boolean captured = false;
                 try (java.io.InputStream trace = exit.getTraceInputStream()) {
-                    if (trace != null && store.appendSystemAnrTrace(trace, timestamp)) {
-                        preferences.edit().putLong("lastSystemAnrTimestamp", timestamp).commit();
-                        break;
-                    }
+                    captured = store.appendSystemAnrTrace(trace, timestamp);
+                } catch (java.io.IOException | RuntimeException unavailable) {
+                    // Some devices report the exit but withhold the trace.
                 }
+                if (!captured) store.appendSystemAnrWithoutTrace(timestamp);
+                preferences.edit().putLong("lastSystemAnrTimestamp", timestamp).commit();
+                break;
             }
         }
     }

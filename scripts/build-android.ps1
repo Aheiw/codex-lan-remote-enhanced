@@ -98,7 +98,11 @@ $taskVersion = [regex]::Match($taskAppGradle, "versionName\s+'([0-9A-Za-z.-]+)'"
 if (-not $taskVersion) { throw '无法读取 Android 版本号' }
 $taskVariant = if ($NatPierceApk) { '-full' } else { '' }
 $taskArchitecture = if ($Abi -eq 'arm64-v8a') { 'arm64' } else { $Abi }
-$taskTestVariant = if ($ApplicationIdSuffix -eq '.render') { '' } else { '-emutest' }
+$taskTestVariant = switch ($ApplicationIdSuffix) {
+    '.render' { '' }
+    '.render.uploaddiagtest' { '-uploaddiagtest' }
+    default { '-emutest' }
+}
 $taskApk = Join-Path $taskOutput ('Codex-LAN-Enhanced-' + $taskVersion + $taskVariant + '-' + $taskArchitecture + $taskTestVariant + '.apk')
 Copy-Item -LiteralPath (Join-Path $BuildRoot 'app\outputs\apk\debug\app-debug.apk') -Destination $taskApk -Force
 Write-Output $taskApk

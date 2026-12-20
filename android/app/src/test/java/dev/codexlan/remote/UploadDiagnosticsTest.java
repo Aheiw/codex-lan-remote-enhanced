@@ -29,6 +29,26 @@ public class UploadDiagnosticsTest {
         @Override public Principal getLocalPrincipal() { return null; }
     }
 
+    @Test public void retiringPollDefersDisconnectAndLeavesNewChannelAlive() throws Exception {
+        RemoteApi owner = new RemoteApi("https://192.168.101.1:9443", "a".repeat(64), "device-token");
+        RemoteApi poll = owner.readChannel();
+        TestConnection old = new TestConnection();
+        poll.registerUploadConnection(old, poll.cancellationToken());
+        java.util.List<Runnable> pending = new java.util.ArrayList<>();
+        poll.retireReadChannel(pending::add);
+        poll.retireReadChannel(pending::add);
+        assertFalse(old.disconnected);
+        assertEquals(1, pending.size());
+        RemoteApi next = owner.readChannel();
+        TestConnection fresh = new TestConnection();
+        next.registerUploadConnection(fresh, next.cancellationToken());
+        pending.get(0).run();
+        assertTrue(old.disconnected);
+        assertFalse(fresh.disconnected);
+        assertThrows(java.io.InterruptedIOException.class,
+            () -> poll.call("GET", "/v1/state", null, null));
+    }
+
     @Test public void cancellationAndUploadConnectionRegistrationShareOneBoundary() throws Exception {
         RemoteApi beforeRegistration = new RemoteApi("https://192.168.101.1:9443", "a".repeat(64), "device-token").readChannel();
         long oldToken = beforeRegistration.cancellationToken();

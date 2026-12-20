@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { X509Certificate } from 'node:crypto';
 import { createGateway } from '../server/gateway.mjs';
+import { streamState } from '../server/state-stream.mjs';
 import { DesktopBridge } from '../server/desktop-bridge.mjs';
 import { gunzipSync } from 'node:zlib';
 import { fileReference } from '../server/chat-files.mjs';
@@ -38,6 +39,70 @@ class FakeBridge extends EventEmitter {
   async modelOptions(){return {models:[{model:'available',efforts:['high']}],current:{model:'available',effort:'high'}};}
   async command(id, command) { this.count++; await new Promise(resolve => setTimeout(resolve, 20)); return { accepted: true, text: command.text }; }
 }
+
+test('paired stream on secondary listener sends ordered updates and closes on revocation', {timeout:5000}, async t => {
+  const f = await fixture(t);
+  const path = '/v1/state?delta=1&stream=1';
+  assert.equal((await f.request('GET',path)).status,401);
+  const listener = f.gateway.createListener();
+  listener.listen(0,'127.0.0.1');
+  await once(listener,'listening');
+  t.after(() => { listener.closeAllConnections(); listener.close(); });
+  const req = https.get({hostname:'127.0.0.1',port:listener.address().port,path,ca:certificate.toString(),
+    headers:{authorization:'Bearer '+await f.pair()}});
+  const [res] = await once(req,'response');
+  assert.equal(res.headers['content-type'],'application/x-codex-state-v1');
+  const input = res[Symbol.asyncIterator]();
+  let buffer = Buffer.alloc(0);
+  async function read() {
+    while (buffer.length < 4 || buffer.length < buffer.readUInt32BE()+4) {
+      buffer = Buffer.concat([buffer,(await input.next()).value]);
+    }
+    const end = 4 + buffer.readUInt32BE();
+    const value = JSON.parse(gunzipSync(buffer.subarray(4,end)));
+    buffer = buffer.subarray(end);
+    return value;
+  }
+  const first = await read();
+  assert.equal(first.sync,'full');
+  f.bridge.snapshot = () => [{id:'allowed-chat',turns:[{id:'new'}]}];
+  f.bridge.emit('changed',true);
+  const next = await read();
+  assert.equal(next.baseVersion,first.version);
+  assert.equal(next.threads[0].turns[0].id,'new');
+  const closed = new Promise(resolve => res.once('close',resolve));
+  await f.gateway.revokeDevice(f.gateway.listDevices()[0].id);
+  await closed;
+});
+
+test('a slow reader receives a single catch-up frame and idle heartbeat', {timeout:2000}, async t => {
+  const res = new EventEmitter(), frames = [];
+  res.writeHead = res.destroy = () => {};
+  res.write = frame => { frames.push(frame); res.emit('written'); return frames.length !== 1; };
+  let version = 1;
+  const stream = streamState(res, base => ({baseline:version,payload:{base,version}}),()=>true,()=>{},20);
+  t.after(stream.stop);
+  for (;version<=20; version++) stream.send();
+  assert.equal(frames.length,1);
+  res.emit('drain');
+  assert.deepEqual(JSON.parse(gunzipSync(frames[1].subarray(4))),{base:1,version:21});
+  await once(res,'written');
+  assert.deepEqual(frames[2],Buffer.alloc(4));
+});
+
+test('sidebar status is paired, bounded, and never selects a conversation', async t => {
+  const f = await fixture(t);
+  f.bridge.openThread = () => assert.fail('must not select');
+  f.bridge.sidebarStatus = async ids => {
+    assert.deepEqual(ids,['one','two']);
+    return {one:true,two:false};
+  };
+  const post = (ids,headers) => f.request('POST','/v1/thread-status',{ids},headers);
+  assert.equal((await post(['one'])).status,401);
+  const auth = {authorization:'Bearer '+await f.pair()};
+  for (const ids of [[],['not/an/id'],Array(33).fill('one'),[42]]) assert.equal((await post(ids,auth)).status,400);
+  assert.deepEqual((await post(['one','two','one'],auth)).data,{working:{one:true,two:false}});
+});
 
 test('history edit validates confirmed positions and deduplicates replacement requests', async t => {
   const f = await fixture(t);

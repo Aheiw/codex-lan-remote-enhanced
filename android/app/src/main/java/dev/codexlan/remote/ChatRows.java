@@ -275,7 +275,9 @@ final class ChatRows {
                     } else if("message".equals(type)){
                         display=MobileState.copyFields(display);
                         String visibleText=displayText(display.optString("text"));
-                        display.put("text",visibleText).put("streaming","inProgress".equals(turn.optString("status"))&&j==lastMessage);
+                        boolean liveReply = (active || !thread.has("ready") && !thread.has("activeTurnId"))
+                            && "inProgress".equals(turn.optString("status")) && j == lastVisible && j == lastMessage;
+                        display.put("text",visibleText).put("streaming",liveReply);
                         JSONArray visibleFiles=display.optJSONArray("files");
                         if(visibleText.trim().isEmpty()&&(visibleFiles==null||visibleFiles.length()==0))continue;
                         if (active && j == lastVisible && (thinking || "正在回复…".equals(label))) showActivity = false;
@@ -285,7 +287,7 @@ final class ChatRows {
             }
             String status=turn.optString("status"), failure=turn.optString("failureReason");
             if("failed".equals(status)||!failure.isEmpty()||"interrupted".equals(status)||"cancelled".equals(status)){
-                if(!terminalStatusReady)terminalStatusPending=true;
+                if(!terminalStatusReady || active)terminalStatusPending=true;
                 else{
                     boolean isError="failed".equals(status)||!failure.isEmpty();
                     String reason=failure.isEmpty()?"failed":failure;
@@ -314,9 +316,9 @@ final class ChatRows {
                 }
             }
         }
-        if(terminalStatusPending){
+        if(terminalStatusPending && activeId.isEmpty()){
             rows.removeIf(row->row.type.equals("welcome"));
-            rows.add(new Row(chat+":sync-status","notice",new JSONObject().put("error",false).put("title","任务状态待确认").put("detail","聊天状态正在同步；同步完成前，缓存中的暂停或错误状态不会作为当前结果显示。")));
+            rows.add(new Row(chat+":sync-status","notice",new JSONObject().put("error",false).put("title","任务状态待确认").put("detail","正在同步聊天状态…")));
         }
         JSONArray confirmed=thread.optJSONArray("confirmedMessages");if(confirmed!=null)for(int i=0;i<confirmed.length();i++){JSONObject item=confirmed.getJSONObject(i);rows.removeIf(row->row.type.equals("welcome"));rows.add(new Row(chat+":sent:"+item.optString("id"),"user",item));}
         JSONArray queued=thread.optJSONArray("queuedMessages");if(queued!=null)for(int i=0;i<queued.length();i++){JSONObject item=queued.getJSONObject(i);rows.removeIf(row->row.type.equals("welcome"));rows.add(new Row(chat+":queued:"+item.optString("id"),"user",new JSONObject().put("queuedId",item.optString("id")).put("text",item.optString("text")).put("files",item.optJSONArray("files")).put("delivery",item.optString("status").equals("outcome-unknown")?"发送状态待确认":"已排队 · 点击立即发送/编辑/撤回")));}

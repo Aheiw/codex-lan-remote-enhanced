@@ -56,6 +56,24 @@ test('new chat uses an authorized project directory without starting a task',asy
   const result=await bridge.createThread({baseThreadId:'active',name:'phone chat'});assert.equal(created.cwd,'test-project');assert.equal(shown,'new-chat');assert.equal(result.id,'new-chat');assert.equal(bridge.snapshot().find(row=>row.id==='new-chat').ready,true);
 });
 
+test('sidebar reads live status only for permitted catalog rows without opening chats', async t => {
+  const {bridge,client}=fixture([],{allowSelectedChats:true});
+  t.after(()=>bridge.close());
+  await bridge.connect();
+  await bridge.catalog();
+  const read=[];
+  client.threadStatus=async id=>{read.push(id);return id==='other';};
+  assert.deepEqual({...await bridge.sidebarStatus(['other','active','unknown'])},{active:false,other:true});
+  assert.deepEqual(read.sort(),['active','other']);
+  assert.equal(bridge.entries.size,0);
+  assert.deepEqual(client.enabled,[]);
+  assert.deepEqual(client.historyRequests,[]);
+  client.threadStatus=async id=>{if (id==='active') throw Error('unavailable');return false;};
+  assert.deepEqual({...await bridge.sidebarStatus(['other','active'])},{other:false});
+  bridge.allowSelectedChats=false;
+  assert.deepEqual({...await bridge.sidebarStatus(['other'])},{});
+});
+
 test('background history sync neither follows nor enables control for unopened chats',async t=>{
   const {bridge,client}=fixture([]);t.after(()=>bridge.close());await bridge.connect();
   const history=await bridge.history('other');assert.equal(history.ready,false);assert.equal(history.historyReady,true);assert.equal(history.writable,false);assert.equal(history.turns[0].input,'old question');

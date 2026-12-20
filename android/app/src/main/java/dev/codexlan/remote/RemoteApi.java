@@ -320,6 +320,13 @@ final class RemoteApi {
     private final javax.net.ssl.HostnameVerifier verifier;
     private final Set<HttpsURLConnection> connections = ConcurrentHashMap.newKeySet();
     private final Object cancellationLock = new Object();
+    private boolean retired;
+    private static final java.util.concurrent.Executor disconnects =
+        java.util.concurrent.Executors.newFixedThreadPool(2, task -> {
+            Thread thread = new Thread(task, "codex-read-disconnect");
+            thread.setDaemon(true);
+            return thread;
+        });
     private final java.util.concurrent.atomic.AtomicLong cancellationGeneration = new java.util.concurrent.atomic.AtomicLong();
     RemoteApi(String address, String fingerprint, String token) throws Exception {
         URI uri = new URI(address.trim());
@@ -380,6 +387,39 @@ final class RemoteApi {
     JSONObject probe(String path, int remainingMs) throws Exception {
         return call("GET", path, null, null, Math.min(3000, remainingMs), Math.min(5000, remainingMs), remainingMs);
     }
+    private java.io.DataInputStream frames;
+    private HttpsURLConnection streamConnection;
+    boolean streaming() { return frames != null; }
+
+    static JSONObject readFrame(java.io.DataInputStream input) throws Exception {
+        int length = input.readInt();
+        if (length == 0) return null;
+        if (length < 0 || length > 9 * 1024 * 1024) throw new java.io.IOException("无效同步帧");
+        byte[] data = new byte[length];
+        input.readFully(data);
+        try (InputStream gzip = new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(data))) {
+            ByteArrayOutputStream result = new ByteArrayOutputStream();
+            byte[] block = new byte[8192];
+            int count;
+            while ((count = gzip.read(block)) != -1) {
+                if (result.size() + count > 8 * 1024 * 1024) throw new java.io.IOException("同步帧过大");
+                result.write(block, 0, count);
+            }
+            return new JSONObject(result.toString("UTF-8"));
+        }
+    }
+
+    JSONObject readState(String after, boolean offerStream) throws Exception {
+        if (frames != null) {
+            ScheduledFuture<?> deadline = deadlines.schedule(() -> retireReadChannel(), 30, TimeUnit.SECONDS);
+            try { return readFrame(frames); }
+            finally { deadline.cancel(false); }
+        }
+        // A normal gateway poll can wait 20s. Bound the entire response, including a stalled body.
+        boolean longPoll = !after.isEmpty();
+        return call("GET", "/v1/state?delta=1" + (offerStream ? "&stream=1" : longPoll ? "&after=" + after : ""),
+            null, null, 4000, longPoll || offerStream ? 26000 : 12000, longPoll && !offerStream ? 30000 : 16000);
+    }
     private JSONObject call(String method, String path, JSONObject body, String operationId, int connectTimeout,
                             int readTimeout, int totalTimeout) throws Exception {
         HttpsURLConnection connection = (HttpsURLConnection) new URL(address + path).openConnection();
@@ -391,8 +431,11 @@ final class RemoteApi {
         // A read timeout alone is reset by every chunk of a slow response.
         ScheduledFuture<?> timeout = totalTimeout > 0
             ? deadlines.schedule(connection::disconnect, totalTimeout, TimeUnit.MILLISECONDS) : null;
-        connections.add(connection);
         try {
+            synchronized (cancellationLock) {
+                if (retired) throw new java.io.InterruptedIOException();
+                connections.add(connection);
+            }
             if (timeout != null && Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException();
             connection.setSSLSocketFactory(socketFactory);
             // Identity is the explicitly pinned certificate; IP addresses may change across networks.
@@ -412,6 +455,15 @@ final class RemoteApi {
             InputStream input = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
             if (input == null) throw new Exception("电脑未返回数据（" + status + "）");
             requestStage = "read";
+            if (status == 200 && path.equals("/v1/state?delta=1&stream=1")
+                    && "application/x-codex-state-v1".equals(connection.getContentType())) {
+                frames = new java.io.DataInputStream(input);
+                JSONObject first = readFrame(frames);
+                if (first == null || !"full".equals(first.optString("sync"))) throw new java.io.IOException("缺少初始状态");
+                streamConnection = connection;
+                requestStage = "complete";
+                return first;
+            }
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             try (input) {
                 byte[] buffer = new byte[8192]; int read;
@@ -447,8 +499,10 @@ final class RemoteApi {
                 TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - requestStarted)
             );
             if (timeout != null) timeout.cancel(false);
-            connections.remove(connection);
-            connection.disconnect();
+            if (streamConnection != connection) {
+                connections.remove(connection);
+                connection.disconnect();
+            }
         }
     }
 
@@ -495,6 +549,20 @@ final class RemoteApi {
             }
             if(expected>=0&&received!=expected)throw new Exception("文件下载不完整，请重试");
         }finally{connections.remove(connection);connection.disconnect();}
+    }
+    // Poll, catalog and usage channels are single-use. Retire synchronously so
+    // a racing follow-up call cannot start, but close TLS sockets off the UI.
+    void retireReadChannel() {
+        retireReadChannel(disconnects);
+    }
+    void retireReadChannel(java.util.concurrent.Executor executor) {
+        Set<HttpsURLConnection> active;
+        synchronized (cancellationLock) {
+            if (retired) return;
+            retired = true;
+            active = new java.util.HashSet<>(connections);
+        }
+        for (HttpsURLConnection connection : active) executor.execute(connection::disconnect);
     }
     void cancel() {
         Set<HttpsURLConnection> active;

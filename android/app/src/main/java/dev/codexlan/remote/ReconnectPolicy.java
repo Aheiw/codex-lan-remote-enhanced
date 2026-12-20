@@ -24,6 +24,47 @@ final class ReconnectPolicy {
         return Math.min(10000L, 650L << Math.max(0, Math.min(4, failures - 1)));
     }
 
+    private static final long[] SYNC_DELAYS = {0, 1000, 3000, 8000, 15000, 30000};
+
+    static long syncDelay(int failures, boolean foreground, boolean busy) {
+        long delay = SYNC_DELAYS[Math.max(0, Math.min(failures - 1, SYNC_DELAYS.length - 1))];
+        if (busy) delay = Math.max(delay, 3000);
+        return foreground ? delay : Math.max(2000, delay);
+    }
+
+    static boolean confirmSilently(Exception error, int failures, boolean online) {
+        return online && failures == 1 && retryAfterCooldown(error);
+    }
+
+    static boolean shouldWakePoll(boolean routeChanged, long now, long lastSnapshot) {
+        return routeChanged || now - lastSnapshot >= 3000;
+    }
+
+    interface GatewayCheck {
+        void probe() throws Exception;
+    }
+
+    static boolean confirmedRouteLoss(GatewayCheck check, java.util.function.BooleanSupplier current) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (!current.getAsBoolean()) return false;
+            try {
+                check.probe();
+                return false;
+            } catch (Exception error) {
+                if (!transportFailed(error)) return false;
+            }
+        }
+        return current.getAsBoolean();
+    }
+
+    static boolean retryAfterCooldown(Exception error) {
+        if (error instanceof RemoteApi.ApiException) {
+            int status = ((RemoteApi.ApiException) error).status;
+            return status == 408 || status == 429 || status >= 500 && status < 600;
+        }
+        return transportFailed(error);
+    }
+
     static boolean transportFailed(Throwable error) {
         boolean network = false;
         boolean handshake = false;

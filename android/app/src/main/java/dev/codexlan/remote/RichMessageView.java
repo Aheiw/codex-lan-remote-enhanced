@@ -52,6 +52,8 @@ final class RichMessageView extends WebView {
     private org.json.JSONArray linkFiles;
     private boolean loaded,disposed,dark,streaming;
     private boolean fullscreenVisual;
+    private boolean restoreFirstRender;
+    void restoreFirstRender() { restoreFirstRender = true; }
     private final RichRenderQueue renderQueue = new RichRenderQueue();
     private final Runnable renderFrame = () -> {
         if (renderQueue.onFrame()) renderLatest();
@@ -195,7 +197,8 @@ final class RichMessageView extends WebView {
         if(disposed||!loaded)return;
         shownPictures.clear();
         String quoted=JSONObject.quote(source).replace("\u2028","\\u2028").replace("\u2029","\\u2029");
-        evaluateJavascript("window.CodexRich&&window.CodexRich.update("+quoted+","+dark+","+revision+","+(!fitContent)+","+streaming+","+fullscreenVisual+")",null);
+        evaluateJavascript("window.CodexRich&&window.CodexRich.update("+quoted+","+dark+","+revision+","+(!fitContent)+","+streaming+","+fullscreenVisual+","+restoreFirstRender+")",null);
+        restoreFirstRender = false;
     }
     private final Set<String> shownPictures = new java.util.HashSet<>();
     private void hideShownCards() {

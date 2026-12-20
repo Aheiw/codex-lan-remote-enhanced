@@ -1,6 +1,7 @@
 package dev.codexlan.remote;
 
 import android.animation.ValueAnimator;
+import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
@@ -42,7 +43,7 @@ final class ComposerStatusView extends FrameLayout {
         rim.setStroke(Math.max(1, ui.dp(1) / 2), ui.palette.dark ? 0xff424247 : 0xffe7e7ea);
         processing.setBackground(rim);
         processing.setPadding(ui.dp(9), 0, ui.dp(7), 0);
-        infinity = new AnimatedMark(ui, true);
+        infinity = new AnimatedMark(getContext(), true, ui.palette.dark ? 0xffc1abff : 0xff522392);
         processing.addView(infinity, new LinearLayout.LayoutParams(ui.dp(19), ui.dp(19)));
         processing.addView(text("处理中", 12, ui.foreground));
         elapsed = text("", 12, ui.muted);
@@ -52,7 +53,7 @@ final class ComposerStatusView extends FrameLayout {
         phaseRow = new LinearLayout(getContext());
         phaseRow.setGravity(Gravity.CENTER_VERTICAL);
         proxy.addView(phaseRow);
-        pulse = new AnimatedMark(ui, false);
+        pulse = new AnimatedMark(getContext(), false, RequestStatus.color("requesting"));
         phaseRow.addView(pulse, new LinearLayout.LayoutParams(ui.dp(15), ui.dp(15)));
         phase = text("", 12, ui.foreground);
         phase.setPadding(0, 0, 0, 0);
@@ -182,6 +183,10 @@ final class ComposerStatusView extends FrameLayout {
         super.onDetachedFromWindow();
     }
 
+    static View pulseDot(Context context, int color) {
+        return new AnimatedMark(context, false, color);
+    }
+
     private static final class AnimatedMark extends View {
         final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         final Path loop = new Path(), trail = new Path();
@@ -191,11 +196,11 @@ final class ComposerStatusView extends FrameLayout {
         int color;
         float progress;
 
-        AnimatedMark(UiKit ui, boolean infinity) {
-            super(ui.activity);
+        AnimatedMark(Context context, boolean infinity, int color) {
+            super(context);
             this.infinity = infinity;
+            this.color = color;
             if (infinity) {
-                color = ui.palette.dark ? 0xffc1abff : 0xff522392;
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(1.85f);
                 paint.setStrokeCap(Paint.Cap.ROUND);

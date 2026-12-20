@@ -10,8 +10,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
-import android.os.Handler;
-import android.os.Looper;
 import android.provider.Settings;
 import android.text.InputType;
 import android.view.View;
@@ -43,8 +41,9 @@ final class SettingsDialogs {
     private final UiKit ui;
     private final Host host;
     private Dialog activeDialog;
-    private Handler activeHandler;
-    private Runnable activeRefresh;
+    private Dialog detailDialog;
+    private Runnable refreshDetail;
+    private TextView connectionLabel;
 
     SettingsDialogs(Activity activity, UiKit ui, Host host) {
         this.activity = activity;
@@ -53,47 +52,73 @@ final class SettingsDialogs {
     }
 
     void close() {
-        if (activeHandler != null && activeRefresh != null) {
-            activeHandler.removeCallbacks(activeRefresh);
-        }
-        activeHandler = null;
-        activeRefresh = null;
+        if (detailDialog != null) detailDialog.dismiss();
+        detailDialog = null;
+        refreshDetail = null;
+        connectionLabel = null;
         if (activeDialog != null && activeDialog.isShowing()) {
             activeDialog.dismiss();
         }
         activeDialog = null;
     }
 
+    void refresh() {
+        if (connectionLabel != null) connectionLabel.setText(connectionSummary());
+        if (refreshDetail != null && detailDialog != null && detailDialog.isShowing()) refreshDetail.run();
+    }
+
+    private String connectionSummary() {
+        return host.api() == null ? "尚未配对" : host.connection().networkModeLabel().replace("  ›", "");
+    }
+
+    private void section(LinearLayout items, String title) {
+        TextView label = ui.text(title, 13, ui.muted);
+        label.setTextIsSelectable(false);
+        label.setPadding(ui.dp(4), ui.dp(items.getChildCount() == 0 ? 8 : 20), 0, 0);
+        items.addView(label);
+    }
+
+    private LinearLayout page(Dialog dialog, String title) {
+        LinearLayout page = ui.panel(dialog, title);
+        ScrollView scroll = new ScrollView(activity);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout items = ui.vertical();
+        scroll.addView(items);
+        page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        return items;
+    }
+
+    private void showDetail(String title, java.util.function.Consumer<LinearLayout> populate) {
+        if (detailDialog != null && detailDialog.isShowing()) return;
+        Dialog dialog = ui.fullscreenDialog();
+        detailDialog = dialog;
+        LinearLayout items = page(dialog, title);
+        refreshDetail = () -> {
+            items.removeAllViews();
+            populate.accept(items);
+        };
+        refreshDetail.run();
+        dialog.setOnDismissListener(d -> {
+            if (detailDialog != dialog) return;
+            detailDialog = null;
+            refreshDetail = null;
+            refresh();
+        });
+        dialog.show();
+    }
+
     void openSettings() {
         close();
         Dialog dialog = ui.fullscreenDialog();
         activeDialog = dialog;
-        LinearLayout page = ui.panel(dialog, "设置");
-        ScrollView settingsScroll = new ScrollView(activity);
-        settingsScroll.setVerticalScrollBarEnabled(false);
-        LinearLayout items = ui.vertical();
-        settingsScroll.addView(items);
-        page.addView(settingsScroll, new LinearLayout.LayoutParams(-1, 0, 1));
-
-        items.addView(ui.text("连接与设备", 13, ui.muted));
-        RemoteApi currentApi = host.api();
-        ui.settingRow(items, "连接方式", host.connection().networkModeLabel(), v -> {
-            if (host.api() == null) dialog.dismiss();
-            host.connection().connectionSettingsDialog(v);
-        });
-
-        ui.settingRow(items, "当前电脑", currentApi == null ? "尚未配对" : currentApi.address, () ->
-            new AlertDialog.Builder(activity)
-                .setTitle("电脑连接")
-                .setMessage(host.api() == null ? "尚未配对" : host.api().address + "\n\n" + SessionService.message)
-                .setPositiveButton("重新同步", (d, w) -> host.onPollNow())
-                .setNegativeButton("关闭", null)
-                .show()
-        );
-        TextView networkHint = ui.settingRow(items, "EasyTier 组网", EasyTierVpnService.state, host::onOpenEasyTier);
-        ui.settingRow(items, "皎月连", NatPierceVpnService.state + " · 应用内登录与一键连接", host::onOpenNatPierce);
-        ui.settingRow(items, "UI 显示模式", displayModeLabel(), this::displaySettings);
-        if (currentApi != null) {
+        LinearLayout items = page(dialog, "设置");
+        section(items, "常用");
+        connectionLabel = ui.settingRow(items, "连接", connectionSummary(), () -> showDetail("连接", this::connections));
+        ui.settingRow(items, "通知与后台运行", "消息提醒、系统权限与省电设置",
+            () -> showDetail("通知与后台运行", this::notificationSettings));
+        ui.settingRow(items, "外观", displayModeLabel(), this::displaySettings);
+        section(items, "聊天");
+        if (host.api() != null) {
             ui.settingRow(items, "Codex-X 提示词", "管理系统指令模板与 AGENTS.md", () -> {
                 dialog.dismiss();
                 host.onOpenPrompts();
@@ -105,22 +130,40 @@ final class SettingsDialogs {
             VoiceModels.ready(activity) ? "中文模型已下载 · 约 42 MB" : "首次使用时下载 · 中文离线识别",
             host::onOpenVoiceModels
         );
-        ui.settingRow(items, "通知与后台运行", "任务完成、审批提醒与系统权限", this::notificationSettings);
-        ui.settingRow(items, "导出诊断日志", "时间线、同步/任务状态与阶段耗时、卡顿/崩溃堆栈；不含消息正文或凭据", host::onExportDiagnostics);
+        section(items, "关于与支持");
+        ui.settingRow(items, "导出诊断日志", "卡顿、崩溃与同步记录，不含聊天正文或凭据", host::onExportDiagnostics);
+        ui.settingRow(items, "检测更新", "Codex LAN · " + appVersion(), host.appUpdates()::open);
+        dialog.setOnDismissListener(d -> {
+            if (activeDialog == dialog) {
+                activeDialog = null;
+                connectionLabel = null;
+            }
+        });
+        dialog.show();
+    }
+
+    private void connections(LinearLayout items) {
+        RemoteApi currentApi = host.api();
+        section(items, "连接方式");
+        ui.settingRow(items, "局域网直连", "同一网络 · 搜索电脑或填写地址", () -> {
+            if (currentApi == null) close();
+            host.connection().showLanComputers();
+        });
+        ui.settingRow(items, "皎月连", NatPierceVpnService.state, host::onOpenNatPierce);
+        ui.settingRow(items, "EasyTier", EasyTierVpnService.state, host::onOpenEasyTier);
+        section(items, "电脑与配对");
         if (currentApi != null) {
+            ui.settingRow(items, "当前电脑 · " + connectionSummary(), currentApi.address + "\n" + SessionService.message,
+                host.connection()::connectionSettingsDialog);
             ui.settingRow(items, "重新同步", "重新连接电脑并刷新聊天状态", () -> {
                 host.onPollNow();
                 ui.toast("正在重新同步");
             });
-            ui.settingRow(items, "查看连接引导", "预览扫码与配对页面，保留当前连接", () -> {
-                dialog.dismiss();
-                host.onOpenGuide();
-            });
         }
-
-        items.addView(ui.text("关于", 13, ui.muted));
-        items.addView(ui.text("Codex LAN · " + appVersion() + "\n非官方远控客户端", 14, ui.muted));
-        ui.settingRow(items, "检测更新", "主／次版本提醒、GitHub 下载与电脑插件更新", host.appUpdates()::open);
+        ui.settingRow(items, "连接引导", "扫码或手动配对电脑", () -> {
+            close();
+            host.onOpenGuide();
+        });
         if (currentApi != null) {
             ui.settingRow(items, "清除本机配对", "删除本机连接信息，重新配对电脑", () ->
                 new AlertDialog.Builder(activity)
@@ -128,32 +171,13 @@ final class SettingsDialogs {
                     .setMessage("手机上的连接信息将删除。电脑端的授权记录仍需在电脑撤销；EasyTier 配置保留。")
                     .setNegativeButton("返回", null)
                     .setPositiveButton("清除", (d, w) -> {
-                        dialog.dismiss();
+                        close();
                         host.onClearPairing();
                     })
                     .show()
             );
         }
 
-        Handler refresh = new Handler(Looper.getMainLooper());
-        Runnable networkRefresh = new Runnable() {
-            @Override public void run() {
-                networkHint.setText(EasyTierVpnService.state);
-                if (dialog.isShowing()) refresh.postDelayed(this, 1000);
-            }
-        };
-        activeHandler = refresh;
-        activeRefresh = networkRefresh;
-        dialog.setOnDismissListener(d -> {
-            refresh.removeCallbacks(networkRefresh);
-            if (activeDialog == dialog) activeDialog = null;
-        });
-        dialog.show();
-        if (dialog.getWindow() != null) {
-            dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
-            dialog.getWindow().setLayout(-1, -1);
-        }
-        refresh.post(networkRefresh);
     }
 
     private String appVersion() {
@@ -179,7 +203,7 @@ final class SettingsDialogs {
     private void displaySettings() {
         SharedPreferences p = displayPreferences();
         Dialog dialog = ui.fullscreenDialog();
-        LinearLayout page = ui.panel(dialog, "UI 显示模式");
+        LinearLayout page = ui.panel(dialog, "外观");
         ScrollView bodyScroll = new ScrollView(activity);
         LinearLayout body = ui.vertical();
         bodyScroll.addView(body);
@@ -325,43 +349,52 @@ final class SettingsDialogs {
             .show();
     }
 
-    private void notificationSettings() {
+    private void notificationSettings(LinearLayout items) {
         NotificationManager manager = activity.getSystemService(NotificationManager.class);
-        boolean appEnabled = manager != null && manager.areNotificationsEnabled();
-        NotificationPresentation.ChannelSpec[] channels =
-            NotificationPresentation.channels(ChatNotifications.resultChannel(activity));
-        int created = 0;
-        int visible = 0;
-        String[] items = new String[channels.length + 2];
-        for (int i = 0; i < channels.length; i++) {
-            NotificationChannel channel = manager == null ? null : manager.getNotificationChannel(channels[i].id);
-            if (channel != null) {
-                created++;
-                if (channel.getImportance() != NotificationManager.IMPORTANCE_NONE) visible++;
-            }
-            items[i + 1] = channels[i].title + " · "
-                + NotificationPresentation.channelStatus(appEnabled, channel);
+        ChatNotifications.ensureChannels(activity);
+        String result = ChatNotifications.resultChannel(activity);
+        boolean appEnabled = manager.areNotificationsEnabled();
+        ui.settingRow(items, "系统通知权限", appEnabled ? "已开启" : "已关闭，所有提醒均无法显示", this::openAppNotificationSettings);
+        section(items, "消息提醒");
+        for (NotificationPresentation.Reminder reminder : NotificationPresentation.Reminder.values()) {
+            String id = reminder.channel(result);
+            NotificationChannel channel = manager.getNotificationChannel(id);
+            boolean blocked = channel != null && channel.getImportance() == NotificationManager.IMPORTANCE_NONE;
+            Switch toggle = new Switch(activity);
+            toggle.setText(reminder.title);
+            toggle.setTextColor(ui.foreground);
+            toggle.setTextSize(16);
+            toggle.setPadding(ui.dp(14), ui.dp(10), ui.dp(14), ui.dp(10));
+            toggle.setMinHeight(ui.dp(56));
+            toggle.setBackground(ui.pressable(ui.cardSurface(31, 31, 31, 14), 14, false));
+            toggle.setChecked(ChatNotifications.enabled(activity, reminder));
+            toggle.setOnCheckedChangeListener((button, checked) -> {
+                ChatNotifications.setEnabled(activity, reminder, checked);
+                if (checked && !appEnabled) openAppNotificationSettings();
+                else if (checked && blocked) openNotificationChannel(id);
+            });
+            LinearLayout.LayoutParams spacing = new LinearLayout.LayoutParams(-1, -2);
+            spacing.topMargin = ui.dp(8);
+            items.addView(toggle, spacing);
         }
-        items[0] = "应用通知权限 · " + NotificationPresentation.appStatus(appEnabled)
-            + "\n" + NotificationPresentation.summary(appEnabled, created, visible, channels.length);
-        items[items.length - 1] = "后台运行与省电 · 打开系统设置";
-        new AlertDialog.Builder(activity)
-            .setTitle("通知与后台同步")
-            .setItems(items, (dialog, which) -> {
-                if (which == 0) {
-                    openAppNotificationSettings();
-                } else if (which <= channels.length) {
-                    openNotificationChannel(channels[which - 1].id);
-                } else {
-                    try {
-                        activity.startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
-                    } catch (ActivityNotFoundException ignored) {
-                        ui.toast("请在系统设置 → 省电策略中设为“无限制”");
-                    }
-                }
-            })
-            .setNegativeButton("返回", null)
-            .show();
+        section(items, "系统通知类别与声音");
+        for (NotificationPresentation.ChannelSpec spec : NotificationPresentation.channels(result)) {
+            NotificationChannel channel = manager.getNotificationChannel(spec.id);
+            if (channel == null) continue;
+            ui.settingRow(items, spec.title, NotificationPresentation.channelStatus(appEnabled, channel),
+                () -> {
+                    if (appEnabled) openNotificationChannel(spec.id);
+                    else openAppNotificationSettings();
+                });
+        }
+        section(items, "后台运行");
+        ui.settingRow(items, "电池优化", "系统省电设置", () -> {
+            try {
+                activity.startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (ActivityNotFoundException ignored) {
+                ui.toast("请在系统设置 → 省电策略中设为“无限制”");
+            }
+        });
     }
 
     private void openAppNotificationSettings() {

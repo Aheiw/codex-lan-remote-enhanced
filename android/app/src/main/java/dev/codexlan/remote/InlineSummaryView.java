@@ -9,6 +9,7 @@ import android.view.Gravity;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import java.util.Map;
 import java.util.function.Consumer;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -23,7 +24,7 @@ final class InlineSummaryView extends LinearLayout {
     private final Handler revealHandler = new Handler(Looper.getMainLooper());
     private final Runnable revealTicker = this::revealNext;
     private boolean expanded;
-    private boolean live;
+    private final Map<String, Integer> progress;
     private float reveal;
     private ValueAnimator animation;
     private String identity = "";
@@ -32,9 +33,10 @@ final class InlineSummaryView extends LinearLayout {
     private int charactersPerSecond = 60;
     private long lastRevealAt;
 
-    InlineSummaryView(UiKit ui, Consumer<Boolean> onToggle) {
+    InlineSummaryView(UiKit ui, Map<String, Integer> progress, Consumer<Boolean> onToggle) {
         super(ui.activity);
         this.ui = ui;
+        this.progress = progress;
         setOrientation(VERTICAL);
         header = new LinearLayout(ui.activity);
         header.setGravity(Gravity.CENTER_VERTICAL);
@@ -57,6 +59,7 @@ final class InlineSummaryView extends LinearLayout {
         content.addView(rule, new LayoutParams(ui.dp(2), -1));
         content.addView(body, new LayoutParams(0, -2, 1));
         addView(content, new LayoutParams(-1, -2));
+        setExpanded(false, false);
         header.setOnClickListener(v -> {
             boolean open = !expanded;
             onToggle.accept(open);
@@ -66,7 +69,7 @@ final class InlineSummaryView extends LinearLayout {
     }
 
     void bind(JSONObject data, Boolean choice, String key) {
-        boolean nextLive = data.optBoolean("live");
+        boolean live = data.optBoolean("live");
         JSONArray parts = data.optJSONArray("parts");
         StringBuilder raw = new StringBuilder();
         for (int i = 0; parts != null && i < parts.length(); i++) {
@@ -79,32 +82,22 @@ final class InlineSummaryView extends LinearLayout {
         CharSequence nextRenderedText = DocumentStyle.render(nextRaw, ui.accent, ui.muted);
         int nextVisibleChars = sameIdentity
             ? SummaryReveal.retainVisible(renderedText, nextRenderedText, visibleChars)
-            : 0;
+            : Math.min(nextRenderedText.length(), progress.getOrDefault(nextIdentity, 0));
         identity = nextIdentity;
-        live = nextLive;
         renderedText = nextRenderedText;
-        charactersPerSecond = Math.max(60, Math.min(600, renderedText.length() * 1000 / 1600));
+        charactersPerSecond = SummaryReveal.speed(renderedText.length() - nextVisibleChars);
         if (live) title.showActivity(data.optString("label", "正在思考…"));
         else title.setStatusText("思考摘要");
-        boolean open = choice != null ? choice : live;
+        boolean open = choice != null ? choice : data.optBoolean("defaultOpen", live);
         if (expanded != open) setExpanded(open, false);
-        visibleChars = live ? nextVisibleChars : renderedText.length();
-        if (!live) revealHandler.removeCallbacks(revealTicker);
-        if (!open) return;
-        if (live) {
-            showPrefix();
-            scheduleReveal();
-        } else {
-            body.setText(renderedText);
-        }
+        visibleChars = nextVisibleChars;
+        if (open) showCurrentText();
     }
 
     private void showCurrentText() {
-        if (!live) {
+        if (!ValueAnimator.areAnimatorsEnabled()) {
             revealHandler.removeCallbacks(revealTicker);
             visibleChars = renderedText.length();
-            body.setText(renderedText);
-            return;
         }
         visibleChars = Math.min(visibleChars, renderedText.length());
         showPrefix();
@@ -113,18 +106,20 @@ final class InlineSummaryView extends LinearLayout {
 
     private void showPrefix() {
         visibleChars = SummaryReveal.boundary(renderedText, visibleChars);
+        progress.put(identity, visibleChars);
         body.setText(renderedText.subSequence(0, visibleChars));
     }
 
     private boolean canReveal() {
-        return expanded && live && isAttachedToWindow() && isShown() && getWindowVisibility() == VISIBLE;
+        return expanded && isAttachedToWindow() && isShown() && getWindowVisibility() == VISIBLE;
     }
 
     private void scheduleReveal() {
         if (!canReveal() || visibleChars >= renderedText.length()) return;
-        if (!revealHandler.hasCallbacks(revealTicker)) {
+        if (android.os.Build.VERSION.SDK_INT < 29 || !revealHandler.hasCallbacks(revealTicker)) {
+            if (android.os.Build.VERSION.SDK_INT < 29) revealHandler.removeCallbacks(revealTicker);
             lastRevealAt = SystemClock.uptimeMillis();
-            revealHandler.postDelayed(revealTicker, 48);
+            revealHandler.postDelayed(revealTicker, 32);
         }
     }
 

@@ -7,6 +7,15 @@ import java.util.Iterator;
 
 /** Merge wire snapshots without erasing locally retained history on a reconnect. */
 final class MobileState {
+    static final class SnapshotRequired extends Exception {
+        SnapshotRequired(String message) { super(message); }
+    }
+    static boolean selectedSnapshot(JSONObject state, String id) {
+        JSONArray rows = state.optJSONArray("threads");
+        JSONObject first = rows == null ? null : rows.optJSONObject(0);
+        return first != null && id.equals(first.optString("id")) && !first.optBoolean("metadataOnly");
+    }
+
     static boolean catalogContains(JSONArray catalog,String id){
         if(catalog!=null)for(int i=0;i<catalog.length();i++){JSONObject row=catalog.optJSONObject(i);if(row!=null&&id.equals(row.optString("id")))return true;}return false;
     }
@@ -198,8 +207,20 @@ final class MobileState {
         JSONObject last = turns == null || turns.length() == 0 ? null : turns.optJSONObject(turns.length() - 1);
         return last != null && "inProgress".equals(last.optString("status")) ? last.optString("id") : "";
     }
+    static JSONObject forDisplay(JSONObject thread, String serviceSelection, boolean connecting) throws Exception {
+        JSONObject visible = copyFields(thread);
+        if (connecting || !thread.optString("id").equals(serviceSelection)) {
+            visible.put("historyPending", true);
+        }
+        return visible;
+    }
+    static boolean bridgeUnavailable(JSONObject thread) {
+        return thread != null && !thread.optBoolean("ready")
+            && "bridge".equals(thread.optString("liveSyncStage"))
+            && "retrying".equals(thread.optString("liveSyncStatus"));
+    }
     static boolean terminalStatusReady(JSONObject thread) {
-        if (thread == null || !thread.optBoolean("ready")) return false;
+        if (thread == null || !thread.optBoolean("ready") || thread.optBoolean("historyPending")) return false;
         return thread.has("historyReady") ? thread.optBoolean("historyReady") : thread.optJSONArray("turns") != null;
     }
     static String unavailableReason(JSONObject state, JSONObject thread, boolean sending) {
@@ -215,7 +236,7 @@ final class MobileState {
         while(keys.hasNext()){String key=keys.next();result.put(key,source.get(key));}return result;
     }
     static JSONObject merge(JSONObject previous, JSONObject incoming) throws Exception {
-        if(incoming!=null&&"delta".equals(incoming.optString("sync"))&&(previous==null||incoming.optLong("baseVersion",-1)!=previous.optLong("version",-2)))throw new Exception("增量同步基线已变化，需要完整同步");
+        if(incoming!=null&&"delta".equals(incoming.optString("sync"))&&(previous==null||incoming.optLong("baseVersion",-1)!=previous.optLong("version",-2)))throw new SnapshotRequired("增量同步基线已变化，需要完整同步");
         LinkedHashMap<String, JSONObject> threads = new LinkedHashMap<>();
         for (JSONObject source : new JSONObject[] { previous, incoming }) {
             JSONArray values = source == null ? null : source.optJSONArray("threads");
@@ -247,10 +268,12 @@ final class MobileState {
                 boolean partialLiveOverHistory=old!=null&&old.optBoolean("historyReady")&&!thread.optBoolean("historyReady");
                 if(source==incoming&&(unhydratedPlaceholder||partialLiveOverHistory)){
                     if(old.optBoolean("historyReady")){
+                        // Retained turns are readable, but cannot confirm this live snapshot.
+                        thread.put("historyPending", true);
                         thread.put("historyReady",true);
                         if(!thread.has("historyUpdatedAt")&&old.has("historyUpdatedAt"))thread.put("historyUpdatedAt",old.get("historyUpdatedAt"));
                     }
-                }else if(source==incoming&&order!=null){LinkedHashMap<String,JSONObject> ordered=new LinkedHashMap<>();for(int j=0;j<order.length();j++){String key=order.getString(j);JSONObject value=turns.get(key);if(value==null)throw new Exception("聊天缓存缺失，需要完整同步");ordered.put(key,value);}turns=ordered;}
+                }else if(source==incoming&&order!=null){LinkedHashMap<String,JSONObject> ordered=new LinkedHashMap<>();for(int j=0;j<order.length();j++){String key=order.getString(j);JSONObject value=turns.get(key);if(value==null)throw new SnapshotRequired("聊天缓存缺失，需要完整同步");ordered.put(key,value);}turns=ordered;}
                 while (turns.size() > 50) turns.remove(turns.keySet().iterator().next());
                 thread.put("turns", new JSONArray(turns.values())); threads.put(id, thread);
             }
@@ -323,7 +346,7 @@ final class MobileState {
             JSONArray turns = before.getJSONObject(i).optJSONArray("turns"); if (turns == null) continue;
             JSONObject thread = before.getJSONObject(i); long latest = 0;
             for (int j = 0; j < turns.length(); j++) { JSONObject turn = turns.getJSONObject(j); statuses.put(thread.getString("id") + ":" + turn.getString("id"), turn.optString("status")); latest = Math.max(latest, turn.optLong("startedAtMs")); }
-            if (previous.optBoolean("online") && thread.optBoolean("ready") && thread.optBoolean("historyReady")) liveBaselines.put(thread.getString("id"), latest);
+            if (previous.optBoolean("online") && terminalStatusReady(thread) && thread.optBoolean("historyReady")) liveBaselines.put(thread.getString("id"), latest);
         }
         JSONArray result = new JSONArray(), threads = current.optJSONArray("threads");
         if (threads == null) return result;

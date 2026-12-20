@@ -75,6 +75,30 @@ function visibleText(node) {
   return node.childNodes.map(visibleText).join('');
 }
 
+test('restoring a live reply in a new WebView skips the old text and paces the next delta', () => {
+  const { box, document, frames } = createHarness();
+  const source = 'already shown';
+  const old = new Element([document.createTextNode(source)]);
+  box.CodexStream.update(old, source, true, () => {}, true);
+  assert.equal(visibleText(old), source);
+  assert.equal(frames.size, 0);
+  const next = new Element([document.createTextNode(source + ' more')]);
+  box.CodexStream.update(next, source + ' more', true, () => {});
+  assert.equal(visibleText(next), source);
+  assert.equal(frames.size, 1);
+});
+
+test('an offline history row returning to live mode keeps the visible Unicode prefix', () => {
+  const { box, document, frames } = createHarness();
+  const source = '已经显示的文字\u{1f310}';
+  for (const streaming of [false, true, false, true]) {
+    const content = new Element([document.createTextNode(source)]);
+    box.CodexStream.update(content, source, streaming, () => {});
+    assert.equal(visibleText(content), source);
+    assert.equal(frames.size, 0);
+  }
+});
+
 test('a live stream continues revealing new text after a hidden-page update', () => {
   const { box, document, visibilityChanged, runFrame } = createHarness();
   const firstContent = new Element([document.createTextNode('hello')]);

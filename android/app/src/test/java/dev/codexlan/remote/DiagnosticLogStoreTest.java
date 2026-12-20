@@ -12,6 +12,24 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class DiagnosticLogStoreTest {
+    @Test public void exitWithoutTraceStillExportsPriorContextAfterRestart() throws Exception {
+        File log = File.createTempFile("codex-diagnostics", ".log");
+        DiagnosticLogStore first = new DiagnosticLogStore(log);
+        first.appendEvent("chat.selected");
+        first.appendMainThreadStall(3000, new StackTraceElement[0]);
+        long exit = System.currentTimeMillis();
+        DiagnosticLogStore second = new DiagnosticLogStore(log);
+        second.restoreRecentEvents();
+        assertFalse(second.appendSystemAnrTrace(null, exit));
+        second.appendSystemAnrWithoutTrace(exit);
+        String text = new String(second.readAll(), StandardCharsets.UTF_8);
+        assertTrue(text.contains("MAIN_THREAD_STALL"));
+        assertTrue(text.contains("SYSTEM_ANR_EXIT\nexit_timestamp_ms=" + exit));
+        assertTrue(text.substring(text.indexOf("SYSTEM_ANR_EXIT")).contains("chat.selected"));
+        assertFalse(text.contains("SYSTEM_ANR_TRACE"));
+        log.delete();
+    }
+
     @Test public void crashLogKeepsStackButNeverPersistsExceptionMessage() throws Exception {
         File log = File.createTempFile("codex-diagnostics", ".log");
         log.delete();

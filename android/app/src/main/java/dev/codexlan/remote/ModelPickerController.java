@@ -54,6 +54,9 @@ final class ModelPickerController {
     private final Map<String, JSONObject> modelCache = new LinkedHashMap<>();
     private final Map<String, Long> modelCacheAt = new HashMap<>();
     private final Map<String, ModelLoad> modelLoading = new HashMap<>();
+    private String catalogComputer = "";
+    private JSONArray catalog;
+    private long catalogAt;
     private String modelOpenWanted = "";
     private PopupWindow modelPopup;
     private PopupKind popupKind;
@@ -125,6 +128,14 @@ final class ModelPickerController {
         int epoch = host.generation();
 
         JSONObject cached = modelCache.get(key);
+        if (catalog != null && client.fingerprint.equals(catalogComputer) && catalogAt > modelCacheAt.getOrDefault(key, -1L)
+                && SystemClock.uptimeMillis() - catalogAt < 60000 && !thread.optString("model").isEmpty()) {
+            try {
+                // The desktop catalog is shared, but settings always belong to this thread.
+                cached = new JSONObject().put("models", catalog).put("current", ModelPresentation.currentSettings(null, thread));
+                rememberModels(key, cached, catalogAt);
+            } catch (Exception ignored) {}
+        }
         if (cached != null && !thread.optString("model").isEmpty()) {
             try {
                 cached.put("current", ModelPresentation.currentSettings(cached.optJSONObject("current"), thread));
@@ -146,18 +157,13 @@ final class ModelPickerController {
         ModelLoad prior = modelLoading.get(key);
         if (prior != null && prior.client == client && prior.epoch == epoch) return;
         long age = SystemClock.uptimeMillis() - modelCacheAt.getOrDefault(key, 0L);
-        if (!open && age < (cached == null ? 15000 : 60000)) return;
+        if (!open && modelCacheAt.containsKey(key) && age < (cached == null ? 15000 : 60000)) return;
 
         ModelLoad request = new ModelLoad(client, epoch);
         modelLoading.put(key, request);
         worker.execute(() -> {
             try {
-                JSONObject result = client.call(
-                    "GET",
-                    "/v1/models?threadId=" + URLEncoder.encode(threadId, "UTF-8"),
-                    null,
-                    null
-                );
+                JSONObject result = client.probe("/v1/models?threadId=" + URLEncoder.encode(threadId, "UTF-8"), 6500);
                 activity.runOnUiThread(() -> {
                     if (modelLoading.get(key) == request) modelLoading.remove(key);
                     if (activity.isDestroyed() || client != host.api() || epoch != host.generation()) return;
@@ -170,11 +176,6 @@ final class ModelPickerController {
                         }
                         return;
                     }
-                    if (modelCache.size() >= 24 && !modelCache.containsKey(key)) {
-                        String oldest = modelCache.keySet().iterator().next();
-                        modelCache.remove(oldest);
-                        modelCacheAt.remove(oldest);
-                    }
                     JSONObject activeThread = host.currentThread();
                     if (threadId.equals(host.selectedThreadId()) && activeThread != null
                             && threadId.equals(activeThread.optString("id"))) {
@@ -182,8 +183,10 @@ final class ModelPickerController {
                             result.put("current", ModelPresentation.currentSettings(result.optJSONObject("current"), activeThread));
                         } catch (Exception ignored) {}
                     }
-                    modelCache.put(key, result);
-                    modelCacheAt.put(key, SystemClock.uptimeMillis());
+                    catalogComputer = client.fingerprint;
+                    catalog = models;
+                    catalogAt = SystemClock.uptimeMillis();
+                    rememberModels(key, result, catalogAt);
                     if (key.equals(modelOpenWanted)) {
                         modelOpenWanted = "";
                         if (modelChoice != null) modelChoice.setAlpha(1);
@@ -205,6 +208,16 @@ final class ModelPickerController {
                 });
             }
         });
+    }
+
+    private void rememberModels(String key, JSONObject result, long timestamp) {
+        if (modelCache.size() >= 24 && !modelCache.containsKey(key)) {
+            String oldest = modelCache.keySet().iterator().next();
+            modelCache.remove(oldest);
+            modelCacheAt.remove(oldest);
+        }
+        modelCache.put(key, result);
+        modelCacheAt.put(key, timestamp);
     }
 
     private void refreshOpenPopup(JSONObject cached, String threadId, RemoteApi client, int epoch) {

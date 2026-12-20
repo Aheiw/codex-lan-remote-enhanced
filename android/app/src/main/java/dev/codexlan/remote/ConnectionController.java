@@ -77,6 +77,8 @@ final class ConnectionController {
     private Consumer<String> easyTierScan;
     private Handler easyTierHandler;
     private Runnable easyTierRefresh;
+    private final Handler routeHandler = new Handler(Looper.getMainLooper());
+    private int routeRequest;
 
     ConnectionController(Activity activity, UiKit ui, SecureSession storage, ExecutorService worker, Host host) {
         this.activity = activity;
@@ -106,6 +108,8 @@ final class ConnectionController {
     }
 
     void close() {
+        routeRequest++;
+        routeHandler.removeCallbacksAndMessages(null);
         dismissPopups();
         if (easyTierHandler != null && easyTierRefresh != null) {
             easyTierHandler.removeCallbacks(easyTierRefresh);
@@ -420,7 +424,7 @@ final class ConnectionController {
         }
     }
 
-    private void showLanComputers() {
+    void showLanComputers() {
         dismissPopups();
         Dialog dialog = new Dialog(activity);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -780,6 +784,7 @@ final class ConnectionController {
         boolean canRestore = NetworkSettings.canRestore(activity, current);
         if (canRestore && SessionService.phase != SessionService.ConnectionPhase.CONNECTED) {
             addNetworkRow(card, "停止重连", false, () -> {
+                routeRequest++;
                 NetworkSettings.pauseVpn(activity, current);
                 if ("natpierce".equals(current)) NatPierceVpnService.disconnect(activity);
                 else EasyTierVpnService.disconnect(activity);
@@ -789,7 +794,7 @@ final class ConnectionController {
             try {
                 boolean configured = new SecureSession(activity, "easytier").load() != null;
                 if (NetworkSettings.shouldOfferEasyTierReconnect(current, canRestore, configured)) {
-                    addNetworkRow(card, "恢复 EasyTier 连接", false, this::prepareEasyTier);
+                    addNetworkRow(card, "恢复 EasyTier 连接", false, () -> connectSavedRoute("easytier"));
                 }
             } catch (Exception ignored) {}
         }
@@ -828,7 +833,24 @@ final class ConnectionController {
     private static final int VPN_NAT = 209;
     private static final int VPN_ET = 210;
 
+    void reconnect() {
+        String mode = NetworkSettings.preferences(activity).getString("networkMode", "lan");
+        if (!"lan".equals(mode)) {
+            connectSavedRoute(mode);
+            return;
+        }
+        routeRequest++;
+        try {
+            activity.startForegroundService(new Intent(activity, SessionService.class).setAction("refresh")
+                .putExtra("threadId", host.selectedThreadId()));
+        } catch (Exception error) { ui.toast("无法启动同步，请回到前台重试"); }
+    }
+
     private void connectSavedRoute(String mode) {
+        connectSavedRoute(mode, android.os.SystemClock.elapsedRealtime() + 65000);
+    }
+
+    private void connectSavedRoute(String mode, long deadline) {
         if (host.isSending() || PairingCoordinator.busy()) {
             ui.toast("请等待当前发送或配对结束");
             return;
@@ -851,6 +873,9 @@ final class ConnectionController {
                 if (!history.isEmpty()) address = history.get(0);
             }
             JSONObject vpn = lan ? null : new SecureSession(activity, mode).load();
+            if ("easytier".equals(mode) && vpn != null) {
+                address = NetworkSettings.easyTierTarget(vpn, address);
+            }
             if (address.isEmpty() || (!lan && vpn == null)) {
                 ui.toast("首次连接请点右侧箭头设置线路");
                 return;
@@ -867,6 +892,36 @@ final class ConnectionController {
                 }
             }
             RemoteApi candidate = new RemoteApi(MobileState.connectionAddress(address), original.fingerprint, original.token);
+            int request = ++routeRequest;
+            if ("easytier".equals(mode)) {
+                if (original.hasActiveUploads()) {
+                    ui.toast("请等待文件传输完成");
+                    return;
+                }
+                if (EasyTierVpnService.releasing()) {
+                    if (android.os.SystemClock.elapsedRealtime() >= deadline) {
+                        ui.toast("旧连接释放超时，请稍后重试");
+                        return;
+                    }
+                    routeHandler.postDelayed(() -> {
+                        if (request == routeRequest && host.api() == original && host.isVisible()
+                            && !activity.isDestroyed()) connectSavedRoute(mode, deadline);
+                    }, 400);
+                    return;
+                }
+                NetworkSettings.resumeVpn(activity, mode);
+                if (!EasyTierVpnService.running && !EasyTierVpnService.releasing()) {
+                    activity.startForegroundService(new Intent(activity, EasyTierVpnService.class));
+                }
+                if (mode.equals(current) && candidate.address.equals(original.address)) {
+                    activity.startForegroundService(new Intent(activity, SessionService.class)
+                        .setAction(SessionService.ACTION_RESUME_NETWORK).putExtra("threadId", host.selectedThreadId()));
+                } else {
+                    ui.toast("正在通过 EasyTier 验证电脑…");
+                    verifyEasyTierRoute(original, candidate, request, deadline);
+                }
+                return;
+            }
             JSONObject offline = MobileState.offline(host.currentState());
             NetworkSettings.saveVerified(activity, original, candidate, mode);
             if (!nat) NatPierceVpnService.disconnect(activity);
@@ -876,6 +931,46 @@ final class ConnectionController {
         } catch (Exception error) {
             ui.toast(ui.error(error));
         }
+    }
+
+    private void verifyEasyTierRoute(RemoteApi original, RemoteApi candidate, int request, long deadline) {
+        if (request != routeRequest || host.api() != original || activity.isDestroyed() || !host.isVisible()) return;
+        if (android.os.SystemClock.elapsedRealtime() >= deadline) {
+            ui.toast("EasyTier 连接超时，请检查电脑和组网节点");
+            return;
+        }
+        if (!EasyTierVpnService.isReady()) {
+            routeHandler.postDelayed(
+                () -> verifyEasyTierRoute(original, candidate, request, deadline), 400);
+            return;
+        }
+        if (!EasyTierVpnService.ownsAddress(candidate.address)) {
+            ui.toast("电脑地址不在当前 EasyTier 子网内");
+            return;
+        }
+        worker.execute(() -> {
+            try {
+                candidate.probe("/v1/info", 3500);
+                candidate.probe("/v1/threads", 10000).getJSONArray("threads");
+                activity.runOnUiThread(() -> {
+                    if (request != routeRequest || host.api() != original || !host.isVisible() || activity.isDestroyed()
+                        || host.isSending() || original.hasActiveUploads() || PairingCoordinator.busy()
+                        || !EasyTierVpnService.ownsAddress(candidate.address)) return;
+                    try {
+                        NetworkSettings.saveVerified(activity, original, candidate, "easytier");
+                        host.onConnectionSwitched(candidate, MobileState.offline(host.currentState()), "easytier");
+                    } catch (Exception error) { ui.toast(ui.error(error)); }
+                });
+            } catch (Exception error) {
+                activity.runOnUiThread(() -> {
+                    if (request != routeRequest || host.api() != original || activity.isDestroyed() || !host.isVisible()) return;
+                    if (ReconnectPolicy.retryAfterCooldown(error)) {
+                        routeHandler.postDelayed(
+                            () -> verifyEasyTierRoute(original, candidate, request, deadline), 1000);
+                    } else ui.toast(ConnectionFailure.describe(error));
+                });
+            }
+        });
     }
 
     private void addNetworkRow(LinearLayout card, String name, boolean current, Runnable open) {
@@ -1327,6 +1422,7 @@ final class ConnectionController {
             connect.setOnClickListener(save);
             saveOnly.setOnClickListener(save);
             disconnect.setOnClickListener(view -> {
+                routeRequest++;
                 NetworkSettings.pauseVpn(activity, "easytier");
                 if (EasyTierVpnService.running) EasyTierVpnService.disconnect(activity);
                 dialog.dismiss();

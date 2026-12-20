@@ -66,6 +66,7 @@ import org.json.JSONObject;
 public final class MainActivity extends Activity {
     private static final int REQUEST_EXPORT_DIAGNOSTICS = 210;
     private final ExecutorService worker = Executors.newFixedThreadPool(3);
+    private final ExecutorService submissions = Executors.newFixedThreadPool(2);
     private final ChatFiles chatFiles = new ChatFiles(this);
     private AppUpdates appUpdates;
     private UiPalette palette;
@@ -80,6 +81,7 @@ public final class MainActivity extends Activity {
     private ConnectionController connection;
     private ModelPickerController modelPicker;
     private SettingsDialogs settingsDialogs;
+    private Dialog conversationDrawer;
     private PromptManagerDialog promptManager;
     private ApprovalAndQuestionUi approvalAndQuestionUi;
 
@@ -119,6 +121,13 @@ public final class MainActivity extends Activity {
 
     private final Set<String> expandedTools = new HashSet<>();
     private final Map<String, Boolean> summaryChoices = new HashMap<>();
+    private final Map<String, Boolean> processChoices = new HashMap<>();
+    // Only row identities and progress survive recycling, never WebViews or message bodies.
+    private final Map<String, Integer> revealed = new java.util.LinkedHashMap<>(128, .75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, Integer> entry) {
+            return size() > 512;
+        }
+    };
     private final Map<String, String> drafts = new HashMap<>();
     private final SentMessages sentMessages = new SentMessages();
     private JSONObject currentThread;
@@ -141,6 +150,7 @@ public final class MainActivity extends Activity {
 
     private final CommandTracker commands = new CommandTracker();
     private final Map<String, RemoteApi> commandChannels = new HashMap<>();
+    private final Map<String, ModelChange> modelChanges = new HashMap<>();
     private final SimpleDateFormat usageResetFormat = new SimpleDateFormat("M月d日 HH:mm", Locale.CHINA);
     private final SimpleDateFormat usageTimeFormat = new SimpleDateFormat("HH:mm", Locale.CHINA);
     private JSONObject currentState;
@@ -150,7 +160,10 @@ public final class MainActivity extends Activity {
     private TextView sendModeChoice;
     private String pendingVpnMode = "";
     private boolean networkRestoreAttempted;
-    private boolean creatingChat;
+    private long creationChoice = -1;
+    private boolean pendingSelectionCheck;
+    private long chatChoice;
+    private String openingChat = "";
     private String diagnosticSelectedChat = "";
 
     void saveVisual(String name, String base64) {
@@ -180,7 +193,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean isSending() {
-        return commands.pending(selectedThreadId);
+        return creationChoice == chatChoice || commands.pending(selectedThreadId);
     }
 
     private final Runnable prepareRows = () -> {
@@ -193,7 +206,7 @@ public final class MainActivity extends Activity {
         renderWorker.execute(() -> {
             try {
                 long renderStarted = SystemClock.elapsedRealtime();
-                List<ChatRows.Row> rows = ChatRows.build(sentMessages.project(thread));
+                List<ChatRows.Row> rows = ProcessRows.prepare(ChatRows.build(sentMessages.project(thread)));
                 Diagnostics.recordPhase("render.build_rows", SystemClock.elapsedRealtime() - renderStarted);
                 runOnUiThread(() -> {
                     boolean samePage = !isDestroyed()
@@ -327,6 +340,7 @@ public final class MainActivity extends Activity {
             @Override public boolean isGuideVisible() { return connectionGuideVisible; }
             @Override public LinearLayout currentRoot() { return root; }
             @Override public void onPaired(RemoteApi client) {
+                if (settingsDialogs != null) settingsDialogs.close();
                 if (api != null && !api.fingerprint.equals(client.fingerprint)) {
                     if (attachments != null) attachments.cancelUploadsForComputer(api.fingerprint);
                     generation++;
@@ -335,6 +349,8 @@ public final class MainActivity extends Activity {
                     drafts.clear();
                     expandedTools.clear();
                     summaryChoices.clear();
+                    processChoices.clear();
+                    revealed.clear();
                 }
                 api = client;
                 selectedThreadId = getPreferences(MODE_PRIVATE).getString("selected:" + api.fingerprint, "");
@@ -343,6 +359,7 @@ public final class MainActivity extends Activity {
                 if (visible) beginPolling();
             }
             @Override public void onConnectionSwitched(RemoteApi candidate, JSONObject verified, String mode) throws Exception {
+                if (settingsDialogs != null) settingsDialogs.close();
                 if (attachments != null && api != null) attachments.cancelUploadsForComputer(api.fingerprint);
                 api = candidate;
                 generation++;
@@ -370,7 +387,7 @@ public final class MainActivity extends Activity {
             @Override public boolean isSending() { return MainActivity.this.isSending(); }
             @Override public TextView anchor() { return modelChoice; }
             @Override public void sendCommand(JSONObject payload, Runnable confirmed, Runnable failed) {
-                command(payload, false, confirmed, failed);
+                changeModel(payload, confirmed, failed);
             }
         });
 
@@ -380,7 +397,7 @@ public final class MainActivity extends Activity {
             @Override public RemoteApi api() { return api; }
             @Override public ConnectionController connection() { return connection; }
             @Override public AppUpdates appUpdates() { return appUpdates; }
-            @Override public void onPollNow() { beginPolling(true); }
+            @Override public void onPollNow() { connection.reconnect(); }
             @Override public void onOpenGuide() { connectionPage(); }
             @Override public void onOpenNatPierce() { openNatPierce(); }
             @Override public void onOpenEasyTier() { connection.easyTierDialog(); }
@@ -409,6 +426,7 @@ public final class MainActivity extends Activity {
                 currentState = null;
                 selectedThreadId = "";
                 drafts.clear();
+                revealed.clear();
                 synchronized (NetworkSettings.class) { storage.clear(); }
                 connectionPage();
             }
@@ -762,8 +780,13 @@ public final class MainActivity extends Activity {
         root.addView(sendStatus, statusParams);
         sendStatus.setOnClickListener(view -> {
             if (sendStatus.showDetails()) return;
-            ui.toast("正在重新同步所选聊天");
-            beginPolling(true);
+            if (isSending()) return;
+            if (bridgeUnavailable(currentThread) && currentState != null && currentState.optBoolean("online")) {
+                ui.toast("请在电脑的 Codex++ 中热重载拓展，手机会自动重试");
+                beginPolling(true);
+            } else {
+                connection.reconnect();
+            }
         });
 
         send.setOnClickListener(view -> {
@@ -799,21 +822,6 @@ public final class MainActivity extends Activity {
 
         attachments.bind(attachmentStrip);
         setButtons(false);
-
-        RemoteApi client = api;
-        worker.execute(() -> {
-            try {
-                JSONObject cached = MobileState.offline(new HistoryCache(this, client.fingerprint).load());
-                runOnUiThread(() -> {
-                    if (api != client || isDestroyed() || (currentState != null && currentState.optBoolean("online"))) return;
-                    try { render(cached); } catch (Exception ignored) {}
-                });
-            } catch (Exception error) {
-                runOnUiThread(() -> {
-                    if (api == client) status.setText("本地缓存读取失败，将重新同步电脑历史");
-                });
-            }
-        });
     }
 
     private void restoreSavedNetwork() {
@@ -824,13 +832,13 @@ public final class MainActivity extends Activity {
         if (nat ? NatPierceVpnService.running : EasyTierVpnService.running) return;
         try {
             JSONObject saved = new SecureSession(this, mode).load();
-            if (saved == null || (nat && saved.optString("target").isEmpty())) return;
+            if (saved == null || (nat && NatPierceProfile.restoreTarget(saved, storage.load()).optString("target").isEmpty())) return;
             networkRestoreAttempted = true;
             Intent permission = VpnService.prepare(this);
             if (permission != null) {
                 pendingVpnMode = mode;
                 startActivityForResult(permission, 206);
-            } else {
+            } else if (!(nat ? NatPierceVpnService.releasing() : EasyTierVpnService.releasing())) {
                 startSavedVpnRestore(mode);
             }
         } catch (Exception ignored) {
@@ -973,6 +981,94 @@ public final class MainActivity extends Activity {
         command(payload, clearComposer, confirmed, null);
     }
 
+    private final class ModelChange {
+        final String id = UUID.randomUUID().toString();
+        final String chat = selectedThreadId;
+        final RemoteApi owner = api;
+        final RemoteApi channel = owner.readChannel();
+        final int epoch = generation;
+        final JSONObject request;
+        final Runnable confirmed, failed;
+        final Runnable delayedCheck = () -> {
+            if (modelChanges.get(chat) == this && owner == api && epoch == generation) {
+                worker.execute(() -> {
+                    if (readBack()) runOnUiThread(() -> finish(null));
+                });
+            }
+        };
+
+        ModelChange(JSONObject request, Runnable confirmed, Runnable failed) {
+            this.request = request;
+            this.confirmed = confirmed;
+            this.failed = failed;
+        }
+
+        boolean readBack() {
+            try {
+                JSONObject current = channel.probe("/v1/models?threadId=" + java.net.URLEncoder.encode(chat, "UTF-8"), 3500)
+                    .optJSONObject("current");
+                return ModelPresentation.applied(request, current, "effort");
+            } catch (Exception unavailable) {
+                return false;
+            }
+        }
+
+        void submit() {
+            try {
+                channel.call("POST", "/v1/command", request, id, 4000, 9000);
+                runOnUiThread(() -> finish(null));
+            } catch (Exception error) {
+                // The write may have completed despite a missing acknowledgement. Never replay it.
+                boolean applied = !(error instanceof RemoteApi.ApiException) && readBack();
+                runOnUiThread(() -> finish(applied ? null : error));
+            }
+        }
+
+        void finish(Exception error) {
+            if (modelChanges.get(chat) != this) return;
+            renderHandler.removeCallbacks(delayedCheck);
+            modelChanges.remove(chat);
+            commands.finish(chat, id);
+            channel.retireReadChannel();
+            if (epoch != generation || owner != api) return;
+            if (error == null) {
+                if (chat.equals(selectedThreadId) && currentThread != null && chat.equals(currentThread.optString("id"))) {
+                    try {
+                        String tier = request.optString("serviceTier", currentThread.optString("serviceTier"));
+                        currentThread = MobileState.copyFields(currentThread).put("model", request.getString("model"))
+                            .put("reasoningEffort", request.getString("effort")).put("serviceTier", tier);
+                        ((PowerLabel) modelChoice).showModel(request.optString("model"), request.optString("effort"), "priority".equals(tier));
+                    } catch (Exception ignored) {}
+                }
+                modelPicker.onModelUpdated(owner, chat, request);
+                if (confirmed != null) confirmed.run();
+            } else {
+                if (failed != null) failed.run();
+                ui.toast((error instanceof RemoteApi.ApiException ? "模型切换失败：" : "未能确认模型设置：") + ui.error(error));
+            }
+            setButtons(currentThread != null && currentThread.optBoolean("ready"));
+        }
+    }
+
+    private void changeModel(JSONObject payload, Runnable confirmed, Runnable failed) {
+        if (currentThread == null || api == null || isSending() || !selectedThreadId.equals(currentThread.optString("id"))) {
+            if (failed != null) failed.run();
+            return;
+        }
+        try {
+            payload.put("threadId", selectedThreadId);
+        } catch (Exception invalid) {
+            if (failed != null) failed.run();
+            return;
+        }
+        ModelChange change = new ModelChange(payload, confirmed, failed);
+        if (!commands.begin(change.chat, change.id)) return;
+        modelChanges.put(change.chat, change);
+        setButtons(false);
+        renderHandler.postDelayed(change.delayedCheck, 1800);
+        submissions.execute(change::submit);
+    }
+
     private void command(JSONObject payload, boolean clearComposer, Runnable confirmed, Runnable failed) {
         if (currentThread == null || api == null || isSending()) return;
         try {
@@ -988,8 +1084,8 @@ public final class MainActivity extends Activity {
         final Set<String> before;
         final JSONArray sentFiles;
         try {
-            sentFiles = attachments.sentFiles(payload.optJSONArray("attachments"));
-            before = new HashSet<>(SentMessages.users(currentThread).keySet());
+            sentFiles = clearComposer ? attachments.sentFiles(payload.optJSONArray("attachments")) : null;
+            before = clearComposer ? new HashSet<>(SentMessages.users(currentThread).keySet()) : null;
         } catch (Exception e) {
             return;
         }
@@ -1020,9 +1116,6 @@ public final class MainActivity extends Activity {
                         if (clearComposer && payload.optString("threadId").equals(selectedThreadId) && composer.getText().toString().equals(textBefore)) {
                             composer.setText("");
                             drafts.remove(selectedThreadId);
-                        }
-                        if ("model".equals(payload.optString("op"))) {
-                            modelPicker.onModelUpdated(client, payload.optString("threadId"), payload);
                         }
                         if (confirmed != null) confirmed.run();
                     }
@@ -1107,12 +1200,20 @@ public final class MainActivity extends Activity {
         if (sendStatus != null) {
             if (currentState == null || !currentState.optBoolean("online")) {
                 sendStatus.setStatusText(SessionService.message);
+            } else if (creationChoice == chatChoice) {
+                sendStatus.setStatusText("正在创建新会话…");
+            } else if (modelChanges.containsKey(selectedThreadId)) {
+                sendStatus.setStatusText("正在更新模型设置…");
+            } else if (bridgeUnavailable(currentThread)) {
+                sendStatus.setStatusText("请在电脑的 Codex++ 中热重载拓展 · 点此重试");
+            } else if (!openingChat.isEmpty() && openingChat.equals(selectedThreadId)) {
+                sendStatus.setStatusText("正在同步新会话…");
             } else if (currentThread != null && currentThread.optBoolean("ready") && (active || currentThread.optJSONObject("requestStatus") != null)) {
                 sendStatus.showGeneration(currentThread);
             } else {
                 sendStatus.setStatusText(
                     dictating && !voiceStatus.isEmpty() ? voiceStatus
-                        : reason.isEmpty()
+                        : isSending() ? reason : reason.isEmpty()
                         ? ("queue".equals(action) ? "消息将加入现有队列，按顺序发送" : "消息发送至电脑上的 Codex")
                         : reason + " · 点此重新同步"
                 );
@@ -1348,8 +1449,14 @@ public final class MainActivity extends Activity {
         if (thread.optJSONArray("approvals") != null && thread.optJSONArray("approvals").length() > 0) return "等待审批";
         if (thread.optJSONArray("questions") != null && thread.optJSONArray("questions").length() > 0) return "等待回复";
         if (!MobileState.activeTurnId(thread).isEmpty()) return "正在处理";
+        if (!MobileState.terminalStatusReady(thread)) return "正在同步聊天状态…";
         if (!stopSummary.isEmpty()) return stopSummary;
         return "已连接电脑";
+    }
+
+    private boolean bridgeUnavailable(JSONObject thread) {
+        return thread != null && selectedThreadId.equals(thread.optString("id"))
+            && MobileState.bridgeUnavailable(thread);
     }
 
     private void render(JSONObject state) throws Exception {
@@ -1381,7 +1488,8 @@ public final class MainActivity extends Activity {
             }
         }
         if (currentThread != null) {
-            JSONObject visibleThread = MobileState.copyFields(currentThread);
+            JSONObject visibleThread = MobileState.forDisplay(currentThread, state.optString("selectedThreadId", selectedThreadId),
+                SessionService.phase == SessionService.ConnectionPhase.CONNECTING);
             JSONArray questions = visibleThread.optJSONArray("questions");
             JSONArray shown = new JSONArray();
             Set<String> hidden = getSharedPreferences("dismissedQuestions", MODE_PRIVATE)
@@ -1394,6 +1502,13 @@ public final class MainActivity extends Activity {
             }
             visibleThread.put("questions", shown);
             currentThread = visibleThread;
+            if (currentThread.optBoolean("ready")) openingChat = "";
+            ModelChange change = modelChanges.get(selectedThreadId);
+            if (change != null && change.owner == api && change.epoch == generation
+                    && state.optBoolean("online") && api.fingerprint.equals(state.optString("computer"))
+                    && ModelPresentation.appliedToThread(change.request, currentThread)) {
+                change.finish(null);
+            }
         }
         renderGate.selectChat(currentThread == null ? "" : currentThread.optString("id"));
         String diagnosticChat = currentThread == null ? "" : currentThread.optString("id");
@@ -2008,10 +2123,8 @@ public final class MainActivity extends Activity {
         long applyStarted = SystemClock.elapsedRealtime();
         try {
             if (chatAdapter == null || currentThread == null) return;
-            List<ChatRows.Row> transcript = new ArrayList<>();
-            for (ChatRows.Row row : rows) {
-                if (!"question".equals(row.type)) transcript.add(row);
-            }
+            chatAdapter.allRows = rows;
+            List<ChatRows.Row> transcript = ProcessRows.visible(rows, processChoices);
             String chat = currentThread.optString("id");
             boolean switched = !chat.equals(displayedChat);
             if (!switched && chatAdapter.matches(transcript)) return;
@@ -2208,13 +2321,14 @@ public final class MainActivity extends Activity {
 
     private final class ChatAdapter extends android.widget.BaseAdapter {
         private final class Binding {
-            final String key, signature, files, delivery;
+            final String key, signature, files, delivery, choiceKey;
 
             Binding(ChatRows.Row row, String signature) {
                 this.key = row.key;
                 this.signature = signature;
                 this.files = fileSignature(row.data);
                 this.delivery = row.data.optString("delivery");
+                this.choiceKey = row.data.optString("choiceKey");
             }
         }
 
@@ -2223,6 +2337,42 @@ public final class MainActivity extends Activity {
         }
 
         private List<ChatRows.Row> rows = Collections.emptyList();
+        private List<ChatRows.Row> allRows = Collections.emptyList();
+
+        private View processToggle(ChatRows.Row row, int position) {
+            boolean footer = "processEnd".equals(row.type);
+            int headerPosition = footer ? position - row.data.optInt("count") - 1 : position;
+            ChatRows.Row header = getItem(headerPosition);
+            boolean open = ProcessRows.expanded(header, processChoices);
+            int failed = header.data.optInt("failed");
+            String label = (header.data.optBoolean("thinking") ? "思考与操作" : "操作记录")
+                + " · " + header.data.optInt("tools") + " 次工具调用";
+            if (failed > 0) label += " · " + failed + " 次失败";
+            LinearLayout line = new LinearLayout(MainActivity.this);
+            line.setMinimumHeight(ui.dp(42));
+            line.setGravity(Gravity.CENTER_VERTICAL);
+            line.setPadding(ui.dp(8), 0, ui.dp(8), 0);
+            line.setBackground(ui.pressable(ui.rounded(Color.TRANSPARENT, 10), 10, false));
+            TextView title = ui.text(footer ? "收起操作记录" : label, 13, ui.muted);
+            title.setTextIsSelectable(false);
+            line.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+            ImageView arrow = new ImageView(MainActivity.this);
+            arrow.setImageDrawable(new UiIcon("chevron", ui.muted));
+            arrow.setRotation(footer ? -90 : open ? 90 : 0);
+            line.addView(arrow, new LinearLayout.LayoutParams(ui.dp(16), ui.dp(16)));
+            line.setContentDescription((open ? "收起" : "展开") + label);
+            line.setOnClickListener(v -> {
+                int index = scroll.getPositionForView(v);
+                if (index < 0 || index >= rows.size() || !row.key.equals(getItem(index).key)) return;
+                int target = footer ? index - row.data.optInt("count") - 1 : index;
+                int offset = footer ? 0 : ((View) v.getParent()).getTop() - scroll.getPaddingTop();
+                processChoices.put(header.key, !open);
+                replace(ProcessRows.visible(allRows, processChoices));
+                updateJumpRail();
+                scroll.showPosition(target, offset);
+            });
+            return line;
+        }
         private final Map<String, Long> ids = new HashMap<>();
         private final Map<String, RichMessageView> richCache = new java.util.LinkedHashMap<String, RichMessageView>(24, .75f, true) {
             @Override protected boolean removeEldestEntry(Map.Entry<String, RichMessageView> eldest) {
@@ -2293,12 +2443,14 @@ public final class MainActivity extends Activity {
             ChatRows.Row row = getItem(position);
             LinearLayout wrapper = recycled instanceof LinearLayout ? (LinearLayout) recycled : ui.vertical();
             String bound = row.key + ":" + row.signature + ":" + expandedTools.contains(row.key) + ":" + (api != null ? api.fingerprint : "");
+            if ("process".equals(row.type)) bound += ":" + ProcessRows.expanded(row, processChoices);
             Binding previous = wrapper.getTag() instanceof Binding ? (Binding) wrapper.getTag() : null;
             if (previous != null && bound.equals(previous.signature)) return wrapper;
 
             if ("summaries".equals(row.type) && previous != null && row.key.equals(previous.key)
+                && previous.choiceKey.equals(row.data.optString("choiceKey"))
                 && wrapper.getChildAt(0) instanceof InlineSummaryView) {
-                ((InlineSummaryView) wrapper.getChildAt(0)).bind(row.data, summaryChoices.get(row.key), row.key);
+                ((InlineSummaryView) wrapper.getChildAt(0)).bind(row.data, summaryChoices.get(row.data.optString("choiceKey", row.key)), row.key);
                 wrapper.setTag(new Binding(row, bound));
                 return wrapper;
             }
@@ -2329,7 +2481,10 @@ public final class MainActivity extends Activity {
             wrapper.setTag(new Binding(row, bound));
             wrapper.setPadding(0, 0, 0, ui.dp(6));
 
-            if ("tool".equals(row.type)) {
+            if ("process".equals(row.type) || "processEnd".equals(row.type)) {
+                wrapper.setPadding(0, 0, 0, 0);
+                wrapper.addView(processToggle(row, position));
+            } else if ("tool".equals(row.type)) {
                 wrapper.setPadding(0, 0, 0, 0);
                 wrapper.addView(toolCard(row.data, row.key));
             } else if ("contextCompaction".equals(row.type)) {
@@ -2349,11 +2504,11 @@ public final class MainActivity extends Activity {
                 wrapper.addView(bubble(isUser ? "" : row.key, bodyText, isUser, row.data));
             } else if ("summaries".equals(row.type)) {
                 String key = row.key;
-                InlineSummaryView summary = new InlineSummaryView(ui, open -> {
+                InlineSummaryView summary = new InlineSummaryView(ui, revealed, open -> {
                     scroll.keepRowInPlace(wrapper);
-                    summaryChoices.put(key, open);
+                    summaryChoices.put(row.data.optString("choiceKey", key), open);
                 });
-                summary.bind(row.data, summaryChoices.get(key), key);
+                summary.bind(row.data, summaryChoices.get(row.data.optString("choiceKey", key)), key);
                 wrapper.addView(summary);
             } else if ("activity".equals(row.type)) {
                 LinearLayout activity = ui.vertical();
@@ -2442,6 +2597,9 @@ public final class MainActivity extends Activity {
             else {
                 RichMessageView reusable = key.isEmpty() || chatAdapter == null ? null : chatAdapter.richCache.get(key);
                 RichMessageView created = MessageBody.add(this, card, content, ui.foreground, ui.muted, streaming, reusable);
+                if (!key.isEmpty() && revealed.put("reply:" + key, 1) != null && reusable == null && created != null) {
+                    created.restoreFirstRender();
+                }
                 if (created != null) created.bindFiles(currentThread.optString("id"), ChatRows.linkFiles(data));
                 if (created != null && !key.isEmpty() && chatAdapter != null && chatAdapter.richCache.get(key) != created) {
                     chatAdapter.richCache.put(key, created);
@@ -2631,10 +2789,15 @@ public final class MainActivity extends Activity {
     }
 
     private void beginPolling(boolean refresh) {
+        beginPolling(refresh, false);
+    }
+
+    private void beginPolling(boolean refresh, boolean resume) {
         if (api == null) return;
         try {
             Intent intent = new Intent(this, SessionService.class);
             if (refresh) intent.setAction("refresh");
+            else if (resume) intent.setAction(SessionService.ACTION_FOREGROUND);
             if (!selectedThreadId.isEmpty()) intent.putExtra("threadId", selectedThreadId);
             startForegroundService(intent);
             if (SessionService.latest != null && api.fingerprint.equals(SessionService.latest.optString("computer"))) {
@@ -2652,6 +2815,7 @@ public final class MainActivity extends Activity {
     }
 
     private void chooseChat() {
+        if (conversationDrawer != null && conversationDrawer.isShowing()) return;
         if (currentState == null) {
             ui.toast("尚无聊天列表，请先连接电脑");
             return;
@@ -2660,7 +2824,10 @@ public final class MainActivity extends Activity {
         try {
             List<JSONObject> rows = ChatCatalog.rows(currentState);
             Dialog drawer = ui.fullscreenDialog();
-            LinearLayout panel = ui.panel(drawer, "会话");
+            TextView archiving = ui.text("", 13, ui.accent);
+            archiving.setTextIsSelectable(false);
+            archiving.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            LinearLayout panel = ui.panel(drawer, "会话", drawer::dismiss, archiving);
 
             LinearLayout searchBar = new LinearLayout(this);
             searchBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -2693,9 +2860,12 @@ public final class MainActivity extends Activity {
             ChatFolders folders = new ChatFolders(
                 this,
                 rows,
+                archiving,
+                worker, () -> visible && currentState != null && currentState.optBoolean("online") ? api : null,
                 api == null ? "" : api.fingerprint,
                 selectedThreadId,
                 id -> {
+                    chatChoice++;
                     drafts.put(selectedThreadId, composer.getText().toString());
                     selectedThreadId = id;
                     composer.setText(drafts.containsKey(id) ? drafts.get(id) : "");
@@ -2744,62 +2914,60 @@ public final class MainActivity extends Activity {
             });
             drawerFooter.addView(settingsBtn);
             panel.addView(drawerFooter, footerParams);
-            if (panel.getParent() instanceof ViewGroup) {
-                ((ViewGroup) panel.getParent()).removeView(panel);
-            }
-            LinearLayout shell = new LinearLayout(this);
-            shell.setOrientation(LinearLayout.HORIZONTAL);
-            shell.setBackgroundColor(Color.TRANSPARENT);
             int drawerWidth = Math.min(getResources().getDisplayMetrics().widthPixels - ui.dp(52), ui.dp(380));
-            panel.setClickable(true);
-            shell.addView(panel, new LinearLayout.LayoutParams(drawerWidth, -1));
-            View outside = new View(this);
-            outside.setBackgroundColor(Color.argb(96, 0, 0, 0));
-            outside.setContentDescription("关闭会话侧边栏");
-            outside.setOnClickListener(v -> drawer.dismiss());
-            shell.addView(outside, new LinearLayout.LayoutParams(0, -1, 1f));
-            drawer.setContentView(shell);
             drawer.setCanceledOnTouchOutside(true);
-            drawer.show();
-            if (drawer.getWindow() != null) {
-                Window drawerWindow = drawer.getWindow();
-                drawerWindow.setBackgroundDrawableResource(android.R.color.transparent);
-                // The right side already has an explicit scrim. Disable the
-                // Dialog's default dim layer so the content is not doubled to black.
-                drawerWindow.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-                drawerWindow.setDimAmount(0f);
-                drawerWindow.setLayout(-1, -1);
+            Window drawerWindow = drawer.getWindow();
+            if (drawerWindow != null) {
+                drawerWindow.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+                drawerWindow.setDimAmount(.36f);
+                drawerWindow.setLayout(drawerWidth, -1);
                 drawerWindow.setGravity(Gravity.START);
             }
+            conversationDrawer = drawer;
+            drawer.setOnDismissListener(d -> {
+                if (conversationDrawer == drawer) conversationDrawer = null;
+            });
+            drawer.show();
         } catch (Exception error) {
             ui.toast("聊天列表读取失败");
         }
     }
 
     private void createProjectChat(String base) {
-        if (creatingChat) return;
+        if (creationChoice >= 0) {
+            ui.toast("正在创建新会话…");
+            return;
+        }
         if (api == null || currentState == null || !currentState.optBoolean("online")) {
             ui.toast("请先连接电脑");
             return;
         }
-        creatingChat = true;
+        creationChoice = chatChoice;
+        String previousChat = selectedThreadId;
+        setButtons(false);
         Diagnostics.recordState("chat_create", "started");
         RemoteApi original = api;
         String operation = UUID.randomUUID().toString();
-        ui.toast("正在创建新聊天…");
-        worker.execute(() -> {
+        submissions.execute(() -> {
             long requestStarted = SystemClock.elapsedRealtime();
             RemoteApi channel = null;
             try {
                 channel = original.readChannel();
-                JSONObject response = channel.call("POST", "/v1/threads/new", new JSONObject().put("baseThreadId", base), operation);
+                JSONObject response = channel.call("POST", "/v1/threads/new", new JSONObject().put("baseThreadId", base), operation, 4500, 20000);
+                if (response.optString("id").isEmpty()) throw new java.io.IOException("电脑没有返回会话编号");
                 Diagnostics.recordState("chat_create", "confirmed");
                 runOnUiThread(() -> {
                     long applyStarted = SystemClock.elapsedRealtime();
                     try {
                         if (api != original || isDestroyed()) return;
+                        if (creationChoice != chatChoice || !previousChat.equals(selectedThreadId) || !visible) {
+                            if (visible) ui.toast("新会话已创建，可在侧栏查看");
+                            checkSelectionAfterCreate();
+                            return;
+                        }
                         drafts.put(selectedThreadId, composer == null ? "" : composer.getText().toString());
                         selectedThreadId = response.optString("id");
+                        openingChat = selectedThreadId;
                         String createdName = response.optString("name", "新聊天");
                         if (composer != null) composer.setText("");
                         try {
@@ -2810,7 +2978,7 @@ public final class MainActivity extends Activity {
                                     .putExtra("name", createdName)
                                     .putExtra("baseThreadId", base)
                             );
-                        } catch (Exception ignored) {}
+                        } catch (Exception unavailable) { beginPolling(true); }
                         try {
                             render(MobileState.addCreatedThread(currentState, selectedThreadId, createdName, base));
                         } catch (Exception ignored) {}
@@ -2823,15 +2991,30 @@ public final class MainActivity extends Activity {
                 Diagnostics.recordState("chat_create", "failed");
                 runOnUiThread(() -> {
                     if (api == original && !isDestroyed()) {
-                        ui.toast("创建未确认，请先检查会话列表，避免重复创建：" + ui.error(e));
+                        checkSelectionAfterCreate();
+                        if (visible) ui.toast("创建未确认，已请求刷新会话列表，请先检查是否已创建：" + ui.error(e));
                     }
                 });
             } finally {
                 if (channel != null) channel.cancel();
                 Diagnostics.recordPhase("chat.create.request", SystemClock.elapsedRealtime() - requestStarted);
-                runOnUiThread(() -> creatingChat = false);
+                runOnUiThread(() -> {
+                    creationChoice = -1;
+                    if (!isDestroyed()) setButtons(currentThread != null && currentThread.optBoolean("ready"));
+                });
             }
         });
+    }
+
+    private void checkSelectionAfterCreate() {
+        // A late create can change the gateway's selection after the user has moved on.
+        pendingSelectionCheck = !visible;
+        if (!visible || api == null) return;
+        try {
+            startForegroundService(new Intent(this, SessionService.class)
+                .setAction(SessionService.ACTION_RECHECK_SELECTION)
+                .putExtra("threadId", selectedThreadId));
+        } catch (Exception unavailable) { refreshCatalogNow(); }
     }
 
     private void showChatActions(JSONObject row, View anchor) {
@@ -2848,7 +3031,11 @@ public final class MainActivity extends Activity {
         addChatMenuItem(panel, popup, "归档", ui.foreground, () -> confirmArchiveChat(row));
         addChatMenuItem(panel, popup, "删除", palette.dark ? 0xffff8a80 : 0xffc62828, () -> confirmDeleteChat(row));
 
-        popup[0] = AnchoredMenu.below(this, anchor, panel, ui.dp(196));
+        ScrollView menu = new ScrollView(this);
+        menu.setBackground(ui.cardSurface(43, 43, 43, 18));
+        menu.setClipToOutline(true);
+        menu.addView(panel);
+        popup[0] = AnchoredMenu.show(this, anchor, menu, ui.dp(196), false);
     }
 
     private void addChatMenuItem(LinearLayout panel, PopupWindow[] popup, String label, int color, Runnable action) {
@@ -2900,7 +3087,7 @@ public final class MainActivity extends Activity {
         input.setSelection(input.getText().length());
         container.addView(input);
 
-        new AlertDialog.Builder(this)
+        ui.showChatDialog(new AlertDialog.Builder(this)
             .setTitle("重命名会话")
             .setView(container)
             .setNegativeButton("取消", null)
@@ -2920,8 +3107,7 @@ public final class MainActivity extends Activity {
                 } catch (Exception e) {
                     ui.toast(ui.error(e));
                 }
-            })
-            .show();
+            }));
     }
 
     private void pinChat(JSONObject row, boolean pinned) {
@@ -2940,29 +3126,30 @@ public final class MainActivity extends Activity {
     private void confirmArchiveChat(JSONObject row) {
         String id = row.optString("id");
         String title = row.optString("name", "该会话");
-        new AlertDialog.Builder(this)
+        String computer = api == null ? "" : api.fingerprint;
+        ui.showChatDialog(new AlertDialog.Builder(this)
             .setTitle("归档会话")
-            .setMessage("确定归档“" + title + "”吗？归档后可在电脑 Codex 的已归档列表中查看。")
+            .setMessage("将“" + title + "”归档？\n归档后可在电脑 Codex 的已归档列表中查看。")
             .setNegativeButton("取消", null)
             .setPositiveButton("归档", (dialog, which) -> {
+                if (api == null || !computer.equals(api.fingerprint) || currentState == null || !currentState.optBoolean("online")) {
+                    ui.toast("请先连接电脑");
+                    return;
+                }
                 try {
-                    manageThread(
-                        "/v1/threads/archive",
-                        new JSONObject().put("threadId", id),
-                        "已归档",
-                        () -> handleThreadRemoved(id)
-                    );
+                    startForegroundService(new Intent(this, SessionService.class)
+                        .setAction(SessionService.ACTION_ARCHIVE)
+                        .putExtra("computer", computer).putExtra("archiveId", id));
                 } catch (Exception e) {
                     ui.toast(ui.error(e));
                 }
-            })
-            .show();
+            }));
     }
 
     private void confirmDeleteChat(JSONObject row) {
         String id = row.optString("id");
         String title = row.optString("name", "该会话");
-        new AlertDialog.Builder(this)
+        ui.showChatDialog(new AlertDialog.Builder(this)
             .setTitle("删除会话")
             .setMessage("确定永久删除“" + title + "”吗？删除后无法恢复。")
             .setNegativeButton("取消", null)
@@ -2977,8 +3164,7 @@ public final class MainActivity extends Activity {
                 } catch (Exception e) {
                     ui.toast(ui.error(e));
                 }
-            })
-            .show();
+            }));
     }
 
     private void handleThreadRemoved(String id) {
@@ -3166,6 +3352,7 @@ public final class MainActivity extends Activity {
         connection.refreshPairingUi();
         String id = intent.getStringExtra("threadId");
         if (id != null && !id.isEmpty() && !id.equals(selectedThreadId)) {
+            chatChoice++;
             if (composer != null) drafts.put(selectedThreadId, composer.getText().toString());
             selectedThreadId = id;
             if (composer != null) composer.setText(drafts.containsKey(id) ? drafts.get(id) : "");
@@ -3220,8 +3407,8 @@ public final class MainActivity extends Activity {
         connection.refreshPairingUi();
         if (api != null) {
             restoreSavedNetwork();
-            // Reattach to the running poll. A forced refresh would invalidate a usable conversation.
-            beginPolling();
+            beginPolling(false, true);
+            if (pendingSelectionCheck) checkSelectionAfterCreate();
         }
         renderHandler.post(themeClock);
     }
@@ -3246,6 +3433,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onPostResume() {
         super.onPostResume();
+        if (settingsDialogs != null) settingsDialogs.refresh();
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         if (root != null) root.requestFocus();
     }
@@ -3267,7 +3455,12 @@ public final class MainActivity extends Activity {
             api.cancel();
         }
         commands.clear();
-        for (RemoteApi channel : commandChannels.values()) channel.cancel();
+        for (ModelChange change : modelChanges.values()) {
+            renderHandler.removeCallbacks(change.delayedCheck);
+            change.channel.retireReadChannel();
+        }
+        modelChanges.clear();
+        for (RemoteApi channel : commandChannels.values()) channel.retireReadChannel();
         commandChannels.clear();
         dismissRailPreview();
         modelPicker.onStop();
@@ -3299,6 +3492,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        if (conversationDrawer != null) conversationDrawer.dismiss();
         if (attachments != null) attachments.close();
         RichMessageView.release(this);
         VisualWidgetView.release(this);
@@ -3318,6 +3512,7 @@ public final class MainActivity extends Activity {
         if (appUpdates != null) appUpdates.close();
         if (api != null) api.cancel();
         worker.shutdownNow();
+        submissions.shutdownNow();
         UiPalette.release(this);
         super.onDestroy();
     }

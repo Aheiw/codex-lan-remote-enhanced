@@ -376,6 +376,32 @@ test('an edit retains its timeline position, filename and full diff counts after
   assert.deepEqual([many.changeCount, many.added, many.removed], [2, 2, 1]);
 });
 
+test('sidebar reads release their own legacy watch on errors without resuming or taking control',async t=>{
+  const client=new ModernDesktopClient();
+  client.initialized=true;
+  t.after(()=>client.close());
+  const calls=[];
+  client.http=async (route,body)=>{
+    calls.push({route,body});
+    if(route==='/rpc')throw Error('timeout');
+  };
+  await assert.rejects(client.threadStatus('other'),/timeout/);
+  assert.deepEqual(calls.map(c=>c.body.following??c.body.method),[true,'thread/read',false]);
+  assert.notEqual(calls[0].body.clientId,client.clientId);
+  assert.equal(calls[0].body.clientId,calls[2].body.clientId);
+  assert.deepEqual(calls[1].body.params,{threadId:'other',includeTurns:false});
+  assert.equal(client.watching.size,0);
+  client.statusOnlyAvailable=true;
+  for (const [type,expected] of [['active',true],['idle',false],['notLoaded',false],['unsupported',undefined]]) {
+    client.http=async (route,body)=>{
+      assert.equal(route,'/rpc');
+      assert.deepEqual(body,{method:'thread/read',params:{threadId:'other',includeTurns:false},statusOnly:true});
+      return {result:{thread:{id:'other',status:{type}}}};
+    };
+    assert.equal(await client.threadStatus('other'),expected);
+  }
+});
+
 test('sidebar archive uses the desktop owner and only removes the chat after acknowledgement',async t=>{
   const client=new ModernDesktopClient({descriptorPath:'unused'});
   client.initialized=true;

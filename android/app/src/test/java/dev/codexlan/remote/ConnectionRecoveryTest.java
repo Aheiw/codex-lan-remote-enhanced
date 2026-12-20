@@ -6,6 +6,102 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class ConnectionRecoveryTest {
+    @Test public void orderedStreamSeparatesHeartbeatsAndRejectsTruncatedFrames() throws Exception {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.GZIPOutputStream gzip = new java.util.zip.GZIPOutputStream(bytes)) {
+            gzip.write("{\"version\":42}".getBytes("UTF-8"));
+        }
+        java.io.ByteArrayOutputStream wire = new java.io.ByteArrayOutputStream();
+        java.io.DataOutputStream out = new java.io.DataOutputStream(wire);
+        out.writeInt(0);
+        out.writeInt(bytes.size());
+        out.write(bytes.toByteArray());
+        out.writeInt(Integer.MAX_VALUE);
+        out.writeInt(100);
+        java.io.DataInputStream input = new java.io.DataInputStream(new java.io.ByteArrayInputStream(wire.toByteArray()));
+        assertNull(RemoteApi.readFrame(input));
+        assertEquals(42, RemoteApi.readFrame(input).getInt("version"));
+        try { RemoteApi.readFrame(input); fail(); } catch (java.io.IOException expected) {}
+        try { RemoteApi.readFrame(input); fail(); } catch (java.io.EOFException expected) {}
+    }
+    @Test public void onlyFirstTransientFailureCanKeepVerifiedState() {
+        Exception timeout = new java.net.SocketTimeoutException();
+        assertTrue(ReconnectPolicy.confirmSilently(timeout, 1, true));
+        assertTrue(ReconnectPolicy.confirmSilently(new RemoteApi.ApiException(503, "busy"), 1, true));
+        assertFalse(ReconnectPolicy.confirmSilently(timeout, 2, true));
+        assertFalse(ReconnectPolicy.confirmSilently(timeout, 1, false));
+        assertFalse(ReconnectPolicy.confirmSilently(new RemoteApi.ApiException(401, "denied"), 1, true));
+        assertFalse(ReconnectPolicy.confirmSilently(new javax.net.ssl.SSLPeerUnverifiedException("wrong host"), 1, true));
+    }
+
+    @Test public void foregroundRetryIsImmediateThenBacksOffAndHonorsRateLimits() {
+        long[] delays = {0, 1000, 3000, 8000, 15000, 30000, 30000};
+        for (int i = 0; i < delays.length; i++) {
+            assertEquals(delays[i], ReconnectPolicy.syncDelay(i+1, true, false));
+        }
+        assertTrue(ReconnectPolicy.syncDelay(1, true, true) >= 3000);
+        assertTrue(ReconnectPolicy.syncDelay(1, false, false) >= 2000);
+    }
+
+    @Test public void foregroundWakeSkipsFreshDataButRouteChangesWakeImmediately() {
+        assertFalse(ReconnectPolicy.shouldWakePoll(false, 3999, 1000));
+        assertTrue(ReconnectPolicy.shouldWakePoll(false, 4000, 1000));
+        assertTrue(ReconnectPolicy.shouldWakePoll(true, 1001, 1000));
+    }
+
+    @Test public void tunnelRequiresTwoFailuresOnTheSameRoute() {
+        int[] attempts = {0};
+        ReconnectPolicy.GatewayCheck failed = () -> {
+            attempts[0]++;
+            throw new java.net.SocketTimeoutException();
+        };
+        assertTrue(ReconnectPolicy.confirmedRouteLoss(failed, () -> true));
+        assertEquals(2, attempts[0]);
+        attempts[0] = 0;
+        assertFalse(ReconnectPolicy.confirmedRouteLoss(failed, () -> attempts[0] == 0));
+        assertEquals(1, attempts[0]);
+        attempts[0] = 0;
+        assertFalse(ReconnectPolicy.confirmedRouteLoss(() -> {
+            if (attempts[0]++ == 0) throw new java.net.ConnectException();
+        }, () -> true));
+        assertEquals(2, attempts[0]);
+        assertFalse(ReconnectPolicy.confirmedRouteLoss(() -> { throw new RemoteApi.ApiException(503,"busy"); }, () -> true));
+        assertFalse(ReconnectPolicy.confirmedRouteLoss(() -> { throw new java.security.cert.CertificateException(); }, () -> true));
+    }
+
+    @Test(expected = MobileState.SnapshotRequired.class)
+    public void mismatchedBaselineRequestsFreshData() throws Exception {
+        MobileState.merge(new JSONObject().put("version", 5), new JSONObject().put("sync","delta").put("baseVersion", 2));
+    }
+
+    @Test(expected = MobileState.SnapshotRequired.class)
+    public void missingTurnRequestsFreshData() throws Exception {
+        JSONObject thread = new JSONObject().put("id","a").put("ready",true).put("turnOrder",new JSONArray().put("missing"));
+        MobileState.merge(new JSONObject().put("version", 5),
+            new JSONObject().put("sync","delta").put("baseVersion",5).put("threads",new JSONArray().put(thread)));
+    }
+
+    @Test public void onlyTransientFailuresRetryWithoutUserIntervention() {
+        assertTrue(ReconnectPolicy.retryAfterCooldown(new java.net.ConnectException()));
+        assertTrue(ReconnectPolicy.retryAfterCooldown(new RemoteApi.ApiException(503, "offline")));
+        assertTrue(ReconnectPolicy.retryAfterCooldown(new RemoteApi.ApiException(429, "busy")));
+        assertFalse(ReconnectPolicy.retryAfterCooldown(new RemoteApi.ApiException(401, "denied")));
+        assertFalse(ReconnectPolicy.retryAfterCooldown(new javax.net.ssl.SSLHandshakeException("invalid certificate")));
+    }
+    @Test public void savedEasyTierRouteUsesConfiguredComputerAndPreservesCustomPort() throws Exception {
+        JSONObject vpn = new JSONObject().put("dhcp", true).put("networkCidr", "192.168.101.1/24");
+        assertEquals("https://192.168.101.1:9443", NetworkSettings.easyTierTarget(vpn, ""));
+        assertEquals("https://192.168.101.1:19473", NetworkSettings.easyTierTarget(vpn, "192.168.101.1:19473"));
+        vpn.put("computer", "192.168.101.3:19474");
+        assertEquals("https://192.168.101.3:19474", NetworkSettings.easyTierTarget(vpn, "192.168.101.1:19473"));
+    }
+    @Test public void onlyFailedBridgeInitializationShowsDesktopRecoveryHint() throws Exception {
+        JSONObject chat = new JSONObject().put("liveSyncStage", "bridge").put("liveSyncStatus", "connecting");
+        assertFalse(MobileState.bridgeUnavailable(chat));
+        assertTrue(MobileState.bridgeUnavailable(chat.put("liveSyncStatus", "retrying")));
+        assertFalse(MobileState.bridgeUnavailable(chat.put("ready", true)));
+        assertFalse(MobileState.bridgeUnavailable(chat.put("ready", false).put("liveSyncStage", "snapshot")));
+    }
     @Test public void automaticTunnelStartsAreSerializedAndBackOffUntilVerified() {
         ReconnectPolicy recovery = new ReconnectPolicy();
         long now = 100;

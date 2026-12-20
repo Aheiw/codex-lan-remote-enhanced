@@ -30,7 +30,7 @@ export default async function createBridge({root:overrideRoot}={}) {
       const supplied = Buffer.from(request.headers.authorization || '');
       if (request.headers.origin || supplied.length !== authorization.length || !timingSafeEqual(supplied, authorization)) return reply(403, {error:'本机桥接未授权'});
       const url = new URL(request.url, 'http://127.0.0.1');
-      if (request.method === 'GET' && url.pathname === '/health') return reply(200, {ready:Date.now()-heartbeat<5000,transport:'codexpp-native',reason,methods:[...allowedMethods].filter(name => historyEdit || name !== 'lan/history-edit')});
+      if (request.method === 'GET' && url.pathname === '/health') return reply(200, {ready:Date.now()-heartbeat<5000,transport:'codexpp-native',statusOnly:true,reason,methods:[...allowedMethods].filter(name => historyEdit || name !== 'lan/history-edit')});
       if (request.method === 'GET' && url.pathname === '/events') {
         const after = Number(url.searchParams.get('after') || 0);
         return reply(200, {events:events.filter(event => event.sequence>after),cursor:sequence,gap:events.length>0 && after>0 && after<events[0].sequence-1});
@@ -51,7 +51,9 @@ export default async function createBridge({root:overrideRoot}={}) {
       }
       if (request.method !== 'POST' || url.pathname !== '/rpc' || !allowedMethods.has(body.method)) return reply(400,{error:'不支持的桥接操作'});
       authorizeThread(body.params?.threadId);
-      if (!watched.has(body.params.threadId)) throw Error('请先跟随已授权聊天');
+      const statusOnly = body.statusOnly === true && body.method === 'thread/read';
+      if (!statusOnly && !watched.has(body.params.threadId)) throw Error('请先跟随已授权聊天');
+      if (statusOnly) body.params = {threadId:body.params.threadId,includeTurns:false};
       if (Date.now()-heartbeat>=5000) throw Error('Codex 实时接口尚未就绪');
       // A late reply from a restarted extension must never acknowledge a new command.
       const id = randomBytes(16).toString('hex');
@@ -59,6 +61,10 @@ export default async function createBridge({root:overrideRoot}={}) {
         const timer = setTimeout(() => { pending.delete(id); reject(Error('桌面操作超时；请确认结果后再重试')); },30000);
         pending.set(id,{id,method:body.method,params:body.params,resolve,reject,timer,delivered:false});
       });
+      if (statusOnly) {
+        const {id,status} = result.thread;
+        return reply(200,{result:{thread:{id,status:{type:status?.type}}}});
+      }
       reply(200,{result});
     } catch (error) { if (!response.headersSent) reply(409,{error:error.message}); }
   });

@@ -5,6 +5,30 @@ import android.app.NotificationManager;
 
 /** Shared labels for the notification settings screen and its system-channel links. */
 final class NotificationPresentation {
+    enum Reminder {
+        COMPLETED("任务完成", "completed"),
+        FAILED("任务失败", "failed"),
+        APPROVAL("需要审批", "approval"),
+        CONNECTED("连接成功", "connected");
+
+        final String title;
+        final String key;
+        Reminder(String title, String key) {
+            this.title = title;
+            this.key = key;
+        }
+
+        String channel(String resultChannel) {
+            if (this == APPROVAL) return "chat_approval";
+            if (this == CONNECTED) return "chat_connected";
+            return resultChannel;
+        }
+
+        static Reminder result(String status) {
+            return "completed".equals(status) ? COMPLETED : FAILED;
+        }
+    }
+
     static final class ChannelSpec {
         final String id;
         final String title;

@@ -9,7 +9,7 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 public class ConversationStatusTest {
-    @Test public void catalogRowsRetainLiveActivityMetadata() throws Exception {
+    @Test public void aCachedTurnCannotKeepTheSpinnerRunning() throws Exception {
         JSONObject state = new JSONObject()
             .put("catalog", new JSONArray().put(new JSONObject().put("id", "chat").put("name", "Chat")))
             .put("threads", new JSONArray().put(new JSONObject()
@@ -18,7 +18,19 @@ public class ConversationStatusTest {
 
         JSONObject row = ChatCatalog.rows(state).get(0);
         assertEquals("turn-1", row.getString("activeTurnId"));
-        assertTrue(ConversationStatus.working(row));
+        assertFalse(ConversationStatus.working(row));
+        assertTrue(ConversationStatus.working(row, "other", java.util.Map.of("chat", true)));
+    }
+
+    @Test public void sidebarReadOverridesBothStaleBusyAndStaleIdleWithoutChangingSelection() throws Exception {
+        JSONObject row = new JSONObject().put("id", "chat").put("ready", true).put("activeTurnId","old");
+        assertFalse(ConversationStatus.working(row, "other", java.util.Map.of()));
+        assertFalse(ConversationStatus.working(row, "other", java.util.Map.of("chat", false)));
+        assertTrue(ConversationStatus.working(row, "chat", java.util.Map.of("chat", false)));
+        row.put("activeTurnId","");
+        assertTrue(ConversationStatus.working(row, "other", java.util.Map.of("chat", true)));
+        assertFalse(ConversationStatus.working(row, "other", java.util.Map.of()));
+        assertTrue(ConversationStatus.working(new JSONObject().put("id","new"), "chat", java.util.Map.of("new", true)));
     }
 
     @Test public void explicitIdleTurnOverridesStaleRuntimeStatus() throws Exception {

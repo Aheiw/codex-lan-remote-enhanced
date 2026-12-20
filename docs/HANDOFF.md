@@ -6,11 +6,13 @@
 
 | 产品 | 版本 | 身份与来源 |
 | --- | --- | --- |
-| Codex 桌面插件 | `0.5.0-render.40` | manifest 名 `codex-lan-desktop`。已安装包的 45 个运行时源码文件与对账前本地工作树相符，但包内没有源码 SHA，因此不能归到旧提交 `339440c`；本分支保留其可审阅源码。 |
-| Android 测试版 | `0.5.0-render.38` | 包名 `dev.codexlan.remote.render`，versionCode `70`。本分支当前 APK 对应源码 `f7d1d016a13e9ae4f8c0496be0989b921ce59dc2`，Actions artifact 内含 APK SHA-256。 |
+| Codex 桌面插件 | `0.5.0-render.46` | `codex-lan-desktop`。每个配对会话保留一路 HTTPS 推送，慢读端合并待发更新。保留 `.42` 的 `/v1/thread-status`。 |
+| Android 测试版 | `0.5.0-render.46` | `dev.codexlan.remote.render`，versionCode `78`。保留 `.45` 的工作状态、模型确认和新建会话优化。下文 `.38` 的构建与设备验证记录仅对应旧版。 |
 | 先前公开 Android 版 | `0.5.0-render.25` | 同包名，versionCode `57`；基线提交 `4de011f7a0b086e163a7ba2774348dee55d70201`，APK SHA-256 `4e097307b5d5fd46187e12e891077af2f6077a6387e673e3d318a4e448b2ee3a`。 |
 
-插件与 APK 是两条独立版本线，数字不可互比。公开 `.25` APK 不是 `.40` 插件，也不含当前 `.38` Android 改动。
+两端 `.46` 使用 `/v1/state?delta=1&stream=1` 协商。旧桥直接返回 JSON。新桥返回 `application/x-codex-state-v1`，每帧以 4 字节大端长度开头，后跟独立 gzip JSON，解压上限 8 MiB。首帧全量，其后按前一帧版本推送增量，每 10 秒发零长度心跳。断流后先用长轮询补读，30 秒后在下一轮尝试恢复推送。诊断事件为 `sync.stream_open` 和 `sync.stream_fallback`。写操作仍独立发送，不随断流重放。传输沿用原网络与证书固定，不接入外部中继。
+
+插件与 APK 是两条独立版本线，数字不可互比。旧版自动重试失败和手动暂停共用标记。升级后若显示已暂停，点一次对话页连接即可恢复自动重连。若提示桌面实时桥未就绪，检查电脑端 Codex++ 扩展是否加载，必要时热重载，手机将继续等待同步。
 
 ## 当前修复与验证
 

@@ -1,6 +1,7 @@
 package dev.codexlan.remote;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
@@ -162,11 +163,29 @@ final class UiKit {
         return new Dialog(activity, palette.dark ? R.style.AppTheme : R.style.AppThemeLight);
     }
 
+    void showChatDialog(AlertDialog.Builder builder) {
+        AlertDialog dialog = builder.create();
+        android.view.Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(rounded(palette.dark ? Color.rgb(38, 38, 38) : Color.WHITE, 24));
+            window.getDecorView().setClipToOutline(true);
+        }
+        dialog.show();
+        if (window != null) {
+            int width = activity.getResources().getDisplayMetrics().widthPixels;
+            window.setLayout(Math.min(dp(420), width - dp(48)), WindowManager.LayoutParams.WRAP_CONTENT);
+        }
+    }
+
     LinearLayout panel(Dialog dialog, String title) {
         return panel(dialog, title, dialog::dismiss);
     }
 
     LinearLayout panel(Dialog dialog, String title, Runnable back) {
+        return panel(dialog, title, back, null);
+    }
+
+    LinearLayout panel(Dialog dialog, String title, Runnable back, View accessory) {
         LinearLayout page = vertical();
         page.setPadding(dp(16), dp(16), dp(16), dp(12));
         page.setBackgroundColor(background);
@@ -178,7 +197,9 @@ final class UiKit {
             }
             return insets;
         });
-        page.addView(toolbar(title, back));
+        LinearLayout bar = toolbar(title, back);
+        if (accessory != null) bar.addView(accessory);
+        page.addView(bar);
         dialog.setContentView(page);
         if (dialog.getWindow() != null) {
             dialog.getWindow().setStatusBarColor(background);

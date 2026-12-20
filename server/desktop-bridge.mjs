@@ -194,6 +194,30 @@ export class DesktopBridge extends EventEmitter {
     }
     return [...rows.values()];
   }
+  async sidebarStatus(ids) {
+    const client = this.client;
+    if (!client?.initialized || this.closed) return {};
+    const known = new Set(this.catalogRows.map(row => row.id));
+    const pending = ids.filter(id => this.entries.has(id) || (this.allowSelectedChats && known.has(id)));
+    const working = Object.create(null);
+    const deadline = Date.now() + 3500;
+    const read = async () => {
+      while (pending.length && Date.now() < deadline && client === this.client && client.initialized && !this.closed) {
+        const id = pending.shift();
+        const entry = this.entries.get(id);
+        try {
+          if (client.threadStatus) {
+            const active = await client.threadStatus(id);
+            if (typeof active === 'boolean') working[id] = active;
+          } else if (entry?.ready) {
+            working[id] = !!activeTurn(entry.store.state);
+          }
+        } catch { /* A missing or inaccessible chat has no confirmed status. */ }
+      }
+    };
+    await Promise.all(Array.from({length:Math.min(4,pending.length)}, read));
+    return client === this.client && client.initialized && !this.closed ? working : {};
+  }
   async toolDetail(threadId, turnId, itemId) {
     const entry = this.entries.get(threadId);
     const live = getTurns(entry?.store.state).find(turn => turn.turnId === turnId);

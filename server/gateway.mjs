@@ -6,6 +6,7 @@ import { fileReference, findChatFile, openChatFile } from './chat-files.mjs';
 import { ComputerFiles } from './computer-files.mjs';
 import { pipeline } from 'node:stream/promises';
 import { lanPeer } from './lan-access.mjs';
+import { streamState } from './state-stream.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 function fail(status, message) { return Object.assign(new Error(message), { status }); }
@@ -39,7 +40,17 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
   const allowsDirect = request => lanNoPair && [lanHost,...directHosts].some(host => lanPeer(request.socket.remoteAddress,request.socket.localAddress,host));
   const sessions = new Map(devices.map(device => [device.tokenHash, device]));
   const syncWindows = new Map();
+  const streams = new Map();
+  function manageStreams(listener) {
+    const close = listener.close;
+    listener.close = function (...args) {
+      for (const stream of streams.values()) if (stream.listener === listener || listener === server) stream.stop();
+      return close.apply(this, args);
+    };
+    return listener;
+  }
   const selections=new Map();
+  const sidebarReads = new Set();
   let pairingUntil = now() + pairingTtlMs;
   const attempts = new Map(); const idempotency = new Map(); const locks = new Map();
   const pruneIdempotency = current => {
@@ -101,6 +112,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
     publishTimer = setTimeout(() => {
       publishTimer = null; pendingUrgent = false; version++;
       for (const wake of [...waiters]) wake();
+      for (const stream of streams.values()) stream.send();
     }, urgent === true ? 0 : 250);
     publishTimer.unref();
   };
@@ -207,7 +219,23 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       if (request.method === 'DELETE' && url.pathname === '/v1/session') {
         try { await mutateSessions(() => sessions.delete(sessionHash)); } catch { throw fail(500, '撤销失败'); }
         syncWindows.delete(sessionHash);selections.delete(sessionHash);
+        streams.get(sessionHash)?.stop();
         changed(); reply(response, 200, { revoked: true }); return;
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/thread-status') {
+        const {ids} = await body(request, 8192);
+        if (!Array.isArray(ids) || !ids.length || ids.length > 32 ||
+            ids.some(id => typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(id))) {
+          throw fail(400,'无效的会话列表');
+        }
+        if (sidebarReads.size >= 2 || sidebarReads.has(sessionHash)) throw fail(429,'正在查询会话状态');
+        sidebarReads.add(sessionHash);
+        try {
+          const working = await bridge.sidebarStatus([...new Set(ids)]);
+          if (!sessions.has(sessionHash)) throw fail(401,'设备授权已撤销');
+          reply(response,200,{working});
+        } finally { sidebarReads.delete(sessionHash); }
+        return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/threads') {
         reply(response, 200, { threads: await bridge.catalog(),canCreateThreads:!!bridge.allowSelectedChats&&!!bridge.chatCreator,canManageThreads:!!bridge.allowSelectedChats&&!!bridge.chatCreator }); return;
@@ -341,6 +369,23 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         changed(); reply(response, 200, { selected: input.threadId }); return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/state') {
+        if (url.searchParams.get('stream') === '1' && url.searchParams.get('delta') === '1') {
+          streams.get(sessionHash)?.stop();
+          const stream = streamState(response, previous => {
+            const threads = prioritizeThreads(bridge.snapshot(), selections.get(sessionHash));
+            const result = mobileStateWindow(threads, previous, version, String(previous?.version));
+            return { baseline: result.baseline, payload: { version, desktopVersion, deviceId, connectionAddresses, ...result.payload } };
+          }, () => {
+            const device = sessions.get(sessionHash);
+            if (!device) return false;
+            device.lastSeen = now();
+            return true;
+          }, () => streams.delete(sessionHash));
+          stream.listener = request.socket.server;
+          streams.set(sessionHash, stream);
+          stream.send();
+          return;
+        }
         if (url.searchParams.get('after') === String(version) && (url.searchParams.get('delta') !== '1' || syncWindows.has(sessionHash))) {
           if (waiters.size >= 32) throw fail(429, '连接过多');
           await new Promise(resolve => {
@@ -402,10 +447,11 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       throw fail(404, '接口不存在');
     } catch (error) { if(response.headersSent){response.destroy(error);return;}reply(response, error.status || 500, { error: error.status ? error.message : '服务请求失败' }); }
   });
+  manageStreams(server);
   server.requestTimeout = 0; server.headersTimeout = 10000; server.maxConnections = 40;
   server.on('close', () => { clearTimeout(publishTimer); bridge.off('changed', changed); for (const wake of [...waiters]) wake(); });
   return {
-    createListener() { const listener=https.createServer({ ...tls, minVersion: 'TLSv1.2', maxHeaderSize: 8192 }, server.listeners('request')[0]);listener.requestTimeout=0;listener.headersTimeout=10000;listener.maxConnections=40;return listener; },
+    createListener() { const listener=https.createServer({ ...tls, minVersion: 'TLSv1.2', maxHeaderSize: 8192 }, server.listeners('request')[0]);listener.requestTimeout=0;listener.headersTimeout=10000;listener.maxConnections=40;return manageStreams(listener); },
     server,
     get pairingCode() { return pairingCode; },
     get pairingUntil() { return pairingUntil; },
@@ -414,7 +460,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
     async revokeDevice(id) {
       const key = [...sessions.keys()].find(key => key.slice(0, 24) === id);
       if (!key) throw fail(404, '设备不存在');
-      await mutateSessions(() => sessions.delete(key)); syncWindows.delete(key);selections.delete(key); changed(); return { revoked: true };
+      await mutateSessions(() => sessions.delete(key)); streams.get(key)?.stop(); syncWindows.delete(key);selections.delete(key); changed(); return { revoked: true };
     },
   };
 }

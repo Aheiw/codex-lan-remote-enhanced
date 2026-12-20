@@ -26,6 +26,13 @@ final class DiagnosticLogStore {
         "diagnostics.started",
         "main_thread.recovered",
         "chat.selected",
+        "sync.route_changed",
+        "sync.foreground",
+        "sync.confirm",
+        "sync.stream_open",
+        "sync.stream_fallback",
+        "sync.snapshot_required",
+        "sync.tunnel_kept",
         "activity.created",
         "activity.started",
         "activity.resumed",
@@ -36,6 +43,8 @@ final class DiagnosticLogStore {
     private static final Set<String> PHASES = new HashSet<>(Arrays.asList(
         "chat.create.request",
         "chat.create.apply",
+        "chat.create.sync",
+        "sync.restore_history",
         "sync.await_desktop_ready",
         "sync.select_chat",
         "sync.state_poll",
@@ -52,6 +61,7 @@ final class DiagnosticLogStore {
     ));
     private static final Set<String> REQUEST_PATHS = new HashSet<>(Arrays.asList(
         "/v1/threads",
+        "/v1/thread-status",
         "/v1/history",
         "/v1/state",
         "/v1/select",
@@ -222,6 +232,11 @@ final class DiagnosticLogStore {
         appendWithRecent(entry.toString(), recent);
     }
 
+    void appendSystemAnrWithoutTrace(long timestampMillis) throws IOException {
+        appendWithRecent("SYSTEM_ANR_EXIT\nexit_timestamp_ms=" + Math.max(0, timestampMillis)
+            + "\nmain_trace=unavailable\n", recentEventsAtOrBefore(timestampMillis));
+    }
+
     boolean appendSystemAnrTrace(InputStream trace, long timestampMillis) throws IOException {
         if (trace == null) return false;
         StringBuilder entry = new StringBuilder("SYSTEM_ANR_TRACE\n")
@@ -242,7 +257,7 @@ final class DiagnosticLogStore {
                     continue;
                 }
                 if (trimmed.startsWith("\"") && (trimmed.contains(" prio=") || trimmed.contains(" tid="))) break;
-                if (line.matches("^\\s+at [A-Za-z0-9_.$<>]+\\([^\\r\\n]{0,160}\\)$")) {
+                if (line.matches("^\\s+at [A-Za-z0-9_.$<>]+\\((?:[A-Za-z0-9_.$:-]{1,160}|Native method|Native Method|Unknown Source)\\)$")) {
                     entry.append(line.trim()).append('\n');
                     if (++frames >= MAX_STACK_FRAMES) break;
                 }
@@ -418,7 +433,7 @@ final class DiagnosticLogStore {
             case "sync":
                 return Arrays.asList(
                     "waiting_catalog", "waiting_chat", "locating_chat", "subscribing",
-                    "waiting_snapshot", "syncing_history", "waiting_live", "retrying",
+                    "waiting_snapshot", "syncing_history", "waiting_live", "retrying", "bridge_retry",
                     "disconnected", "ready", "offline", "failed"
                 ).contains(state);
             case "task":

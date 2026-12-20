@@ -6,10 +6,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
-import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Paint;
-import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -19,6 +16,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -31,8 +29,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executor;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Virtualized sidebar folders; expansion is remembered independently per computer. */
@@ -41,7 +42,15 @@ final class ChatFolders extends ListView {
     private static final int TYPE_CHAT = 1;
 
     private final Activity activity;
+    private final TextView archiving;
     private final String computer;
+    private final Executor worker;
+    private final Supplier<RemoteApi> onlineApi;
+    private final SidebarStatus statuses = new SidebarStatus();
+    private final Map<String, List<JSONObject>> groups = new LinkedHashMap<>();
+    private RemoteApi statusChannel;
+    private boolean legacyGateway;
+    private final Runnable refreshStatus = this::readCatalogStatus;
     private String selected;
     private final Consumer<String> open;
     private final Consumer<String> create;
@@ -85,49 +94,18 @@ final class ChatFolders extends ListView {
         final LinearLayout box;
         final GradientDrawable background;
         final TextView title;
-        final TextView subtitle;
-        final SyncedSpinner working;
+        final View working;
         final View unread;
         final ImageView more;
 
-        ChatHolder(LinearLayout box, GradientDrawable background, TextView title, TextView subtitle,
-                SyncedSpinner working, View unread, ImageView more) {
+        ChatHolder(LinearLayout box, GradientDrawable background, TextView title,
+                View working, View unread, ImageView more) {
             this.box = box;
             this.background = background;
             this.title = title;
-            this.subtitle = subtitle;
             this.working = working;
             this.unread = unread;
             this.more = more;
-        }
-    }
-
-    private static final class SyncedSpinner extends View {
-        private static final long ROTATION_PERIOD_MS = 900;
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final RectF arc = new RectF();
-
-        SyncedSpinner(Context context, float density, int color) {
-            super(context);
-            paint.setColor(color);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(Math.max(1f, 2f * density));
-            paint.setStrokeCap(Paint.Cap.ROUND);
-            setContentDescription("正在工作");
-            setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            setFocusable(false);
-            setWillNotDraw(false);
-        }
-
-        @Override protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
-            if (!isShown()) return;
-            float inset = paint.getStrokeWidth() / 2f;
-            arc.set(inset, inset, getWidth() - inset, getHeight() - inset);
-            float rotation = (SystemClock.uptimeMillis() % ROTATION_PERIOD_MS)
-                * 360f / ROTATION_PERIOD_MS;
-            canvas.drawArc(arc, -90f + rotation, 280f, false, paint);
-            postInvalidateOnAnimation();
         }
     }
 
@@ -230,7 +208,10 @@ final class ChatFolders extends ListView {
         }
 
         holder.count.setVisibility(View.VISIBLE);
-        holder.count.setText(String.valueOf(row.optInt("count")));
+        int running = 0;
+        for (JSONObject chat : groups.get(group)) if (working(chat)) running++;
+        holder.count.setText(running > 0 ? running + " 工作中" : String.valueOf(row.optInt("count")));
+        holder.count.setTextColor(running > 0 ? workingColor() : palette.muted);
         boolean expanded = expanded(group);
         holder.arrow.setVisibility(View.VISIBLE);
         holder.arrow.animate().cancel();
@@ -247,7 +228,8 @@ final class ChatFolders extends ListView {
             holder.add.setOnClickListener(null);
         }
 
-        holder.box.setContentDescription(groupName + "，" + (expanded ? "收起" : "展开") + "，" + row.optInt("count") + " 个会话");
+        holder.box.setContentDescription(groupName + "，" + (expanded ? "收起" : "展开") + "，" + row.optInt("count") + " 个会话"
+            + (running > 0 ? "，" + running + " 个工作中" : ""));
         holder.box.setClickable(true);
         holder.box.setOnClickListener(v -> {
             if (!query.isEmpty()) return;
@@ -269,51 +251,51 @@ final class ChatFolders extends ListView {
         box.setOrientation(LinearLayout.HORIZONTAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
         box.setPadding(dp(38), dp(8), dp(10), dp(8));
-        box.setMinimumHeight(dp(66));
+        box.setMinimumHeight(dp(56));
         GradientDrawable background = new GradientDrawable();
         background.setCornerRadius(dp(14));
         box.setBackground(background);
 
-        LinearLayout labels = new LinearLayout(activity);
-        labels.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams space = new LinearLayout.LayoutParams(0, -2, 1);
         space.rightMargin = dp(6);
-        box.addView(labels, space);
 
         TextView title = text("", 15, palette.foreground);
         title.setMaxLines(2);
         title.setEllipsize(TextUtils.TruncateAt.END);
-        labels.addView(title);
+        box.addView(title, space);
 
-        TextView subtitle = text("", 11, palette.muted);
-        subtitle.setPadding(0, dp(3), 0, 0);
-        labels.addView(subtitle);
-
-        SyncedSpinner working = new SyncedSpinner(activity, density, palette.accent);
+        FrameLayout indicator = new FrameLayout(activity);
+        box.addView(indicator, new LinearLayout.LayoutParams(dp(20), dp(20)));
+        View working = ComposerStatusView.pulseDot(activity, workingColor());
+        working.setContentDescription("正在工作");
+        working.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         working.setVisibility(View.GONE);
-        LinearLayout.LayoutParams workingSpace = new LinearLayout.LayoutParams(dp(20), dp(20));
-        workingSpace.rightMargin = dp(8);
-        box.addView(working, workingSpace);
+        indicator.addView(working, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
 
         View unread = new View(activity);
         GradientDrawable dot = new GradientDrawable();
         dot.setShape(GradientDrawable.OVAL);
-        dot.setColor(0xff0a84ff);
+        dot.setColor(palette.dark ? 0xff34d177 : 0xff15964e);
         unread.setBackground(dot);
         unread.setContentDescription("有未读回复");
         unread.setVisibility(View.GONE);
-        LinearLayout.LayoutParams unreadSpace = new LinearLayout.LayoutParams(dp(8), dp(8));
-        unreadSpace.rightMargin = dp(8);
-        box.addView(unread, unreadSpace);
+        indicator.addView(unread, new FrameLayout.LayoutParams(dp(8), dp(8), Gravity.CENTER));
 
         ImageView more = new ImageView(activity);
         more.setImageDrawable(icon("more", palette.muted));
         more.setPadding(dp(9), dp(9), dp(9), dp(9));
         box.addView(more, new LinearLayout.LayoutParams(dp(36), dp(36)));
 
-        ChatHolder holder = new ChatHolder(box, background, title, subtitle, working, unread, more);
+        ChatHolder holder = new ChatHolder(box, background, title, working, unread, more);
         box.setTag(holder);
         return holder;
+    }
+
+    private int workingColor() { return palette.dark ? 0xff60a5ff : 0xff1266d6; }
+
+    private boolean working(JSONObject row) {
+        return legacyGateway ? ConversationStatus.working(row)
+            : ConversationStatus.working(row, selected, statuses.working);
     }
 
     private void bindChat(ChatHolder holder, JSONObject row) {
@@ -322,16 +304,11 @@ final class ChatFolders extends ListView {
         holder.background.setColor(isSelected ? (palette.dark ? 0xff232724 : 0xfff0f4f1) : Color.TRANSPARENT);
         String name = row.optString("name", "桌面聊天");
         holder.title.setText(name);
-        String detail = isSelected ? "当前会话"
-            : row.optBoolean("ready") ? "实时已连接"
-            : row.optBoolean("historyReady") ? "历史已同步"
-            : "正在同步历史";
-        holder.subtitle.setText(detail);
-        boolean isWorking = ConversationStatus.working(row);
+        boolean isWorking = working(row);
         boolean unread = !isWorking && ConversationUnread.isUnread(activity, computer, id);
         holder.working.setVisibility(isWorking ? View.VISIBLE : View.GONE);
         holder.unread.setVisibility(unread ? View.VISIBLE : View.GONE);
-        holder.box.setContentDescription(name + "，" + detail
+        holder.box.setContentDescription(name + (isSelected ? "，当前会话" : "")
             + (isWorking ? "，Codex 正在工作" : unread ? "，有未读回复" : ""));
         holder.box.setOnClickListener(v -> {
             ConversationUnread.markRead(activity, computer, id);
@@ -364,6 +341,11 @@ final class ChatFolders extends ListView {
             JSONObject state = SessionService.latest;
             if (state == null || !computer.equals(state.optString("computer"))) return;
             try {
+                if (!state.optBoolean("online") && (statusChannel != null || !statuses.working.isEmpty())) {
+                    stopStatus();
+                    scheduleStatus(1000);
+                    signature = "";
+                }
                 rows = ChatCatalog.rows(state);
                 String active = state.optString("selectedThreadId");
                 if (!active.isEmpty() || rows.isEmpty()) selected = active;
@@ -372,10 +354,14 @@ final class ChatFolders extends ListView {
         }
     };
 
-    ChatFolders(Activity activity, List<JSONObject> rows, String computer, String selected,
+    ChatFolders(Activity activity, List<JSONObject> rows, TextView archiving, Executor worker, Supplier<RemoteApi> onlineApi,
+            String computer, String selected,
             Consumer<String> open, Consumer<String> create, BiConsumer<JSONObject, View> manage) {
         super(activity);
         this.activity = activity;
+        this.archiving = archiving;
+        this.worker = worker;
+        this.onlineApi = onlineApi;
         this.rows = rows;
         this.computer = computer;
         this.selected = selected;
@@ -390,7 +376,101 @@ final class ChatFolders extends ListView {
         setPadding(0, dp(2), 0, dp(8));
         setClipToPadding(false);
         setAdapter(adapter);
+        setOnScrollListener(new OnScrollListener() {
+            private int first = -1, count;
+            @Override public void onScrollStateChanged(android.widget.AbsListView view, int state) {}
+            @Override public void onScroll(android.widget.AbsListView view, int start, int size, int total) {
+                if (start == first && size == count) return;
+                first = start;
+                count = size;
+                scheduleStatus(180);
+            }
+        });
         rebuild(true);
+    }
+
+    private void scheduleStatus(long delay) {
+        removeCallbacks(refreshStatus);
+        if (!legacyGateway && isAttachedToWindow() && getWindowVisibility() == VISIBLE && statusChannel == null) {
+            postDelayed(refreshStatus, delay);
+        }
+    }
+
+    private List<String> visibleIds() {
+        List<String> ids = new ArrayList<>();
+        int last = Math.min(getLastVisiblePosition(), visible.size() - 1);
+        for (int i = Math.max(0, getFirstVisiblePosition()); i <= last && ids.size() < 32; i++) {
+            String id = visible.get(i).optString("id");
+            if (!headers.contains(id) && !id.isEmpty()) ids.add(id);
+        }
+        return ids;
+    }
+
+    private void readCatalogStatus() {
+        RemoteApi owner = onlineApi.get();
+        List<String> catalog = new ArrayList<>();
+        for (JSONObject row : rows) {
+            String id = row.optString("id");
+            if (!id.isEmpty() && !SessionService.archives.hides(computer, id)) catalog.add(id);
+        }
+        List<String> ids = statuses.next(catalog, visibleIds());
+        if (owner == null || !computer.equals(owner.fingerprint) || ids.isEmpty()) {
+            boolean changed = !statuses.working.isEmpty();
+            statuses.clear();
+            if (changed) adapter.notifyDataSetChanged();
+            scheduleStatus(1000);
+            return;
+        }
+        RemoteApi channel = owner.readChannel();
+        statusChannel = channel;
+        worker.execute(() -> {
+            Map<String,Boolean> result = new HashMap<>();
+            boolean unsupported = false;
+            try {
+                JSONObject request = new JSONObject().put("ids", new JSONArray(ids));
+                JSONObject working = channel.call("POST", "/v1/thread-status", request, null, 3000, 6000)
+                    .getJSONObject("working");
+                for (String id : ids) {
+                    Object value = working.opt(id);
+                    if (value instanceof Boolean) result.put(id, (Boolean) value);
+                }
+            } catch (RemoteApi.ApiException error) {
+                unsupported = error.status == 404 || error.status == 501;
+            } catch (Exception ignored) {
+                // A partial or failed read is not an idle signal.
+            } finally {
+                channel.cancel();
+            }
+            boolean legacy = unsupported;
+            activity.runOnUiThread(() -> {
+                if (statusChannel != channel) return;
+                statusChannel = null;
+                boolean current = owner == onlineApi.get();
+                legacyGateway = current && legacy;
+                if (!current || legacyGateway) {
+                    statuses.clear();
+                    adapter.notifyDataSetChanged();
+                } else if (statuses.merge(result, SystemClock.elapsedRealtime())) {
+                    adapter.notifyDataSetChanged();
+                }
+                scheduleStatus(result.isEmpty() ? 1000 : statuses.more() ? 80 : 1500);
+            });
+        });
+    }
+
+    private void stopStatus() {
+        removeCallbacks(refreshStatus);
+        if (statusChannel != null) statusChannel.retireReadChannel();
+        statusChannel = null;
+        statuses.clear();
+    }
+
+    @Override protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (visibility == VISIBLE) {
+            adapter.notifyDataSetChanged();
+            scheduleStatus(0);
+        } else stopStatus();
     }
 
     private int dp(int value) {
@@ -432,8 +512,11 @@ final class ChatFolders extends ListView {
     }
 
     private void rebuild(boolean force) {
-        StringBuilder next = new StringBuilder(query).append('|').append(selected);
+        PendingArchives archives = SessionService.archives;
+        String progress = archives.label(computer);
+        StringBuilder next = new StringBuilder(query).append('|').append(selected).append('|').append(progress);
         for (JSONObject row : rows) {
+            if (archives.hides(computer, row.optString("id"))) continue;
             next.append(row.optString("id"))
                 .append(row.optString("name"))
                 .append(row.optString("groupId"))
@@ -443,7 +526,6 @@ final class ChatFolders extends ListView {
                 .append(row.optInt("groupOrder"))
                 .append(row.optInt("order"))
                 .append(row.optBoolean("ready"))
-                .append(row.optBoolean("historyReady"))
                 .append(row.optString("activeTurnId"))
                 .append(row.optString("runtimeStatus"))
                 .append(ConversationUnread.turnId(activity, computer, row.optString("id")));
@@ -451,13 +533,15 @@ final class ChatFolders extends ListView {
         String nextSignature = next.toString();
         if (!force && nextSignature.equals(signature)) return;
         signature = nextSignature;
+        if (!progress.contentEquals(archiving.getText())) archiving.setText(progress);
 
         int first = getFirstVisiblePosition();
         int offset = getChildCount() == 0 ? 0 : getChildAt(0).getTop();
         visible.clear();
         headers.clear();
-        LinkedHashMap<String, List<JSONObject>> groups = new LinkedHashMap<>();
+        groups.clear();
         for (JSONObject row : rows) {
+            if (archives.hides(computer, row.optString("id"))) continue;
             if (!query.isEmpty()
                 && !row.optString("name").toLowerCase(Locale.ROOT).contains(query)
                 && !row.optString("groupName").toLowerCase(Locale.ROOT).contains(query)) {
@@ -486,7 +570,7 @@ final class ChatFolders extends ListView {
                 JSONObject empty = new JSONObject()
                     .put("id", "folder:empty")
                     .put("groupId", "empty")
-                    .put("groupName", "没有找到匹配的会话")
+                    .put("groupName", query.isEmpty() ? "暂无会话" : "没有找到匹配的会话")
                     .put("count", 0);
                 headers.add("folder:empty");
                 visible.add(empty);
@@ -494,6 +578,7 @@ final class ChatFolders extends ListView {
         }
         adapter.notifyDataSetChanged();
         if (!force) setSelectionFromTop(first, offset);
+        if (force) scheduleStatus(150);
     }
 
     @Override protected void onAttachedToWindow() {
@@ -504,9 +589,11 @@ final class ChatFolders extends ListView {
         } else {
             activity.registerReceiver(receiver, filter);
         }
+        scheduleStatus(0);
     }
 
     @Override protected void onDetachedFromWindow() {
+        stopStatus();
         activity.unregisterReceiver(receiver);
         super.onDetachedFromWindow();
     }

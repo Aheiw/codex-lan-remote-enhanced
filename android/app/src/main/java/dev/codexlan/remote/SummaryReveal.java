@@ -5,6 +5,10 @@ final class SummaryReveal {
 
     private SummaryReveal() {}
 
+    static int speed(int remaining) {
+        return Math.max(55, Math.min(600, remaining / 2));
+    }
+
     static int retainVisible(CharSequence previous, CharSequence next, int visible) {
         if (next == null) return 0;
         int oldLength = previous == null ? 0 : previous.length();

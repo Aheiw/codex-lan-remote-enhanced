@@ -134,6 +134,7 @@ export class ModernDesktopClient extends EventEmitter {
     if(!/^http:\/\/127\.0\.0\.1:\d+$/.test(this.endpoint.origin)||typeof this.endpoint.token!=='string')throw Error('本机实时桥地址无效');
     const health=await this.http('/health',undefined,{timeoutMs:Math.min(this.timeoutMs,3000),extraTimeoutMs:0});if(!health.ready)throw Error('Codex++ 实时聊天兼容桥尚未就绪');
     this.archiveAvailable=health.methods?.includes('thread/archive')===true;
+    this.statusOnlyAvailable=health.statusOnly===true;
     this.historyEditAvailable=health.methods?.includes('lan/history-edit')===true;
     this.queueResumeAvailable=Array.isArray(health.methods)&&health.methods.includes('thread/queue/start');
     this.initialized=true;this.closed=false;void this.poll();
@@ -202,6 +203,27 @@ export class ModernDesktopClient extends EventEmitter {
     return result;
   }
   async rpc(method,params,timeout={}){if(this.closed||!this.initialized)throw Error('桌面实时接口已断开');return(await this.http('/rpc',{method,params},timeout)).result;}
+  async threadStatus(threadId) {
+    if (!this.initialized || this.closed) return;
+    const timeout = {timeoutMs:1800,extraTimeoutMs:0};
+    const params = {threadId,includeTurns:false};
+    // Older extensions require a watch even for a read. Its owner must never
+    // overlap a real subscription started while this request is in flight.
+    const watch = !this.statusOnlyAvailable && !this.watching.has(threadId)
+      ? {threadId,clientId:randomUUID()} : null;
+    try {
+      if (watch) await this.http('/watch',{...watch,following:true},timeout);
+      const result = this.statusOnlyAvailable
+        ? (await this.http('/rpc',{method:'thread/read',params,statusOnly:true},timeout)).result
+        : await this.rpc('thread/read',params,timeout);
+      if (result?.thread?.id !== threadId) return;
+      const type = result.thread.status?.type;
+      if (type === 'active') return true;
+      if (['idle','notLoaded','unloaded','systemError'].includes(type)) return false;
+    } finally {
+      if (watch) await this.http('/watch',{...watch,following:false},timeout).catch(()=>{});
+    }
+  }
   async discoverOwner(id){if(!this.initialized)throw Error('桌面实时接口未初始化');return 'codexpp-native-local';}
   enableThreadControl(id){this.controls.add(id);}
   guard(id){if(!this.controls.has(id))throw Error('此聊天未授权手机控制');}

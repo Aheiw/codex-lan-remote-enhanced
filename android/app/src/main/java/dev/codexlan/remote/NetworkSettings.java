@@ -42,6 +42,12 @@ final class NetworkSettings {
     static boolean shouldOfferEasyTierReconnect(String mode, boolean canRestore, boolean configured) {
         return "easytier".equals(mode) && !canRestore && configured;
     }
+    static String easyTierTarget(JSONObject vpn, String previous) throws Exception {
+        String target = vpn.optString("computer").trim();
+        if (target.isEmpty()) target = previous;
+        if (target.isEmpty() && vpn.optBoolean("dhcp")) target = vpn.optString("networkCidr").split("/", 2)[0];
+        return target.isEmpty() ? "" : MobileState.connectionAddress(target);
+    }
     static boolean canRestore(Context context, String mode) {
         SharedPreferences prefs = preferences(context);
         return mode.equals(prefs.getString("networkMode", "lan")) && !prefs.getBoolean("paused." + mode, false)

@@ -5,12 +5,27 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
+import dev.codexlan.remote.NotificationPresentation.Reminder;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.HashSet;
 import java.util.Set;
 
 final class ChatNotifications {
+    static boolean enabled(Context context, Reminder reminder) {
+        return context.getSharedPreferences("reminders", Context.MODE_PRIVATE).getBoolean(reminder.key, true);
+    }
+
+    static void setEnabled(Context context, Reminder reminder, boolean enabled) {
+        context.getSharedPreferences("reminders", Context.MODE_PRIVATE).edit().putBoolean(reminder.key, enabled).apply();
+        if (enabled) return;
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        for (android.service.notification.StatusBarNotification active : manager.getActiveNotifications()) {
+            String tag = active.getTag();
+            if (tag != null && tag.startsWith(reminder.key + ":")) manager.cancel(tag, active.getId());
+        }
+    }
+
     static String resultChannel(Context context) {
         NotificationChannel old = context.getSystemService(NotificationManager.class).getNotificationChannel("chat_result");
         // Preserve an explicit user choice; only migrate the former default.
@@ -24,6 +39,12 @@ final class ChatNotifications {
     private final Set<String> posted = new HashSet<>(), approvalTags = new HashSet<>();
     ChatNotifications(Context context, String fingerprint) {
         this.context = context; computer = fingerprint; manager = context.getSystemService(NotificationManager.class);
+        ensureChannels(context);
+        for (android.service.notification.StatusBarNotification notification : manager.getActiveNotifications())
+            if (notification.getTag() != null && notification.getTag().startsWith("approval:")) manager.cancel(notification.getTag(), 1);
+    }
+    static void ensureChannels(Context context) {
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
         NotificationChannel background = new NotificationChannel("chat_connection", "后台同步运行提示（可关闭）", NotificationManager.IMPORTANCE_LOW);
         background.setDescription("可单独关闭此类别，保留连接成功、审批和任务完成提醒。");
         background.setShowBadge(false);
@@ -37,8 +58,6 @@ final class ChatNotifications {
         NotificationChannel results = new NotificationChannel(resultChannel(context), "任务完成或失败（横幅提醒）", NotificationManager.IMPORTANCE_HIGH);
         results.setDescription("任务结束时提醒。小米手机请同时开启应用和此类别的悬浮通知、锁屏通知。");
         manager.createNotificationChannel(results);
-        for (android.service.notification.StatusBarNotification notification : manager.getActiveNotifications())
-            if (notification.getTag() != null && notification.getTag().startsWith("approval:")) manager.cancel(notification.getTag(), 1);
     }
     private PendingIntent open(String threadId) {
         Intent intent = new Intent(context, MainActivity.class).putExtra("threadId", threadId)
@@ -53,6 +72,7 @@ final class ChatNotifications {
             .addAction(new Notification.Action.Builder(null, "停止同步", stop).build()).build();
     }
     void connected() {
+        if (!enabled(context, Reminder.CONNECTED) || !manager.areNotificationsEnabled()) return;
         manager.notify("connected:" + computer, 1, new Notification.Builder(context, "chat_connected")
             .setSmallIcon(android.R.drawable.stat_notify_chat).setContentTitle("已连接电脑")
             .setContentText("可以继续聊天，并接收任务和审批提醒").setContentIntent(open(""))
@@ -77,8 +97,10 @@ final class ChatNotifications {
         for (int i = 0; i < alerts.length(); i++) {
             JSONObject alert = alerts.getJSONObject(i); String thread = alert.getString("threadId");
             if (alert.getString("kind").equals("result")) {
-                String tag = "result:" + computer + ":" + thread + ":" + alert.getString("turnId"); if (!posted.add(tag)) continue;
-                boolean completed = "completed".equals(alert.optString("status"));
+                Reminder reminder = Reminder.result(alert.optString("status"));
+                if (!enabled(context, reminder)) continue;
+                String tag = reminder.key + ":" + computer + ":" + thread + ":" + alert.getString("turnId"); if (!posted.add(tag)) continue;
+                boolean completed = reminder == Reminder.COMPLETED;
                 String reason = alert.optString("failureReason");
                 if (reason.isEmpty() && "failed".equals(alert.optString("status"))) reason = "failed";
                 String title = completed ? "Codex 任务已完成" : "Codex 任务已停止";
@@ -92,6 +114,7 @@ final class ChatNotifications {
                     .setContentTitle(title).setContentText(text).setStyle(new Notification.BigTextStyle().bigText(text))
                     .setContentIntent(open(thread)).setAutoCancel(true).setVisibility(Notification.VISIBILITY_PRIVATE).build());
             } else {
+                if (!enabled(context, Reminder.APPROVAL)) continue;
                 JSONObject request = alert.getJSONObject("request"); String tag = "approval:" + computer + ":" + thread + ":" + request.optString("turnId") + ":" + request.get("id"); active.add(tag);
                 if (!posted.add(tag)) continue;
                 String details = request.optString("command", "");
@@ -120,7 +143,10 @@ final class ChatNotifications {
                 manager.notify(tag, 1, builder.build());
             }
         }
-        for (String tag : approvalTags) if (!active.contains(tag)) manager.cancel(tag, 1);
+        for (String tag : approvalTags) if (!active.contains(tag)) {
+            manager.cancel(tag, 1);
+            posted.remove(tag);
+        }
         approvalTags.clear(); approvalTags.addAll(active);
         if (posted.size() > 2000) { posted.clear(); posted.addAll(approvalTags); }
     }

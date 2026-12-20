@@ -1017,6 +1017,49 @@ public class MobileStateTest {
             new JSONArray().put(MobileState.copyFields(failedThread).put("historyReady", false)));
         assertEquals(0, MobileState.alerts(prev, currPartiallySynced).length());
     }
+    @Test public void selectionAndReconnectCannotExposeOldStopUntilServiceCatchesUp() throws Exception {
+        JSONObject thread = state("interrupted", "old", true).getJSONArray("threads").getJSONObject(0);
+        thread.put("historyReady", true);
+        assertEquals("", MobileState.turnStopSummary(MobileState.forDisplay(thread, "other", false)));
+        assertEquals("", MobileState.turnStopSummary(MobileState.forDisplay(thread, "chat-a", true)));
+        assertEquals("任务已停止", MobileState.turnStopSummary(MobileState.forDisplay(thread, "chat-a", false)));
+        assertFalse(thread.has("historyPending"));
+    }
+
+    @Test public void oldReplyDoesNotReplayWhileAToolOrAnotherTurnIsActive() throws Exception {
+        JSONObject thread = state("inProgress", "answer", true).getJSONArray("threads").getJSONObject(0);
+        JSONArray timeline = new JSONArray().put(new JSONObject().put("type", "message").put("text", "answer"));
+        thread.getJSONArray("turns").getJSONObject(0).put("input", "").put("timeline", timeline);
+        thread.put("activeTurnId", "turn-1");
+        assertEquals("message", ChatRows.build(thread).get(0).type);
+        assertTrue(ChatRows.build(thread).get(0).data.optBoolean("streaming"));
+        thread.put("ready", false);
+        assertFalse(ChatRows.build(thread).get(0).data.optBoolean("streaming"));
+        thread.put("ready", true).put("activeTurnId", "turn-2");
+        assertFalse(ChatRows.build(thread).get(0).data.optBoolean("streaming"));
+        thread.put("activeTurnId", "turn-1");
+        timeline.put(new JSONObject().put("type", "tool").put("status", "inProgress"));
+        assertFalse(ChatRows.build(thread).get(0).data.optBoolean("streaming"));
+    }
+
+    @Test public void retainedHistoryDoesNotConfirmAPartialLiveSnapshot() throws Exception {
+        JSONObject cached = state("interrupted", "old", false);
+        cached.getJSONArray("threads").getJSONObject(0).put("historyReady", true);
+        JSONObject incoming = new JSONObject("{\"threads\":[{\"id\":\"chat-a\",\"ready\":true,\"historyReady\":false,\"turns\":[]}]}");
+        JSONObject partial = MobileState.merge(cached, incoming);
+        JSONObject thread = partial.getJSONArray("threads").getJSONObject(0);
+        assertTrue(thread.getBoolean("historyReady"));
+        assertFalse(MobileState.terminalStatusReady(thread));
+        assertEquals("", MobileState.turnStopSummary(thread));
+        for (ChatRows.Row row : ChatRows.build(thread)) assertNotEquals("任务已停止", row.data.optString("title"));
+        JSONObject full = state("interrupted", "old", true);
+        full.getJSONArray("threads").getJSONObject(0).put("historyReady", true);
+        thread = MobileState.merge(partial, full).getJSONArray("threads").getJSONObject(0);
+        assertEquals("任务已停止", MobileState.turnStopSummary(thread));
+        thread.put("activeTurnId", thread.getJSONArray("turns").getJSONObject(0).getString("id"));
+        for (ChatRows.Row row : ChatRows.build(thread)) assertNotEquals("notice", row.type);
+    }
+
     @Test public void terminalStatusFromUnsyncedChatRemainsPendingUntilReady() throws Exception {
         JSONObject thread = new JSONObject()
             .put("id", "cached-chat")

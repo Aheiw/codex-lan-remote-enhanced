@@ -6,6 +6,18 @@ import org.junit.Test;
 import static org.junit.Assert.assertEquals;
 
 public class NotificationPresentationTest {
+    @Test public void resultPreferencesAreIndependentAndRespectTheExistingSystemChannel() {
+        NotificationPresentation.Reminder success = NotificationPresentation.Reminder.result("completed");
+        NotificationPresentation.Reminder failure = NotificationPresentation.Reminder.result("failed");
+        assertEquals("completed", success.key);
+        assertEquals("failed", failure.key);
+        assertEquals(failure, NotificationPresentation.Reminder.result("interrupted"));
+        assertEquals("chat_result", success.channel("chat_result"));
+        assertEquals("chat_result_alerts", failure.channel("chat_result_alerts"));
+        assertEquals("chat_approval", NotificationPresentation.Reminder.APPROVAL.channel("chat_result"));
+        assertEquals("chat_connected", NotificationPresentation.Reminder.CONNECTED.channel("chat_result"));
+    }
+
     @Test public void channelListIncludesEveryConnectionAndChatCategory() {
         NotificationPresentation.ChannelSpec[] channels =
             NotificationPresentation.channels("chat_result_alerts");

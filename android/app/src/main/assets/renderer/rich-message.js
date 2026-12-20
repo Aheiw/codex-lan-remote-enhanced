@@ -237,7 +237,7 @@
     root.CodexNative?.messageTapped?.(version);
   });
   function notifyHeight(){const el=document.getElementById('content');if(!el)return;const height=Math.max(1,Math.ceil(el.getBoundingClientRect().height));if(height===lastHeight&&version===lastVersion)return;lastHeight=height;lastVersion=version;root.CodexNative?.heightChanged(height,version);}
-  function renderUpdate(source,dark,revision,preview,streaming,fullscreen=false) {
+  function renderUpdate(source,dark,revision,preview,streaming,fullscreen=false,restored=false) {
     document.documentElement.dataset.fullscreen = String(fullscreen);
     version=revision||0;document.documentElement.dataset.theme=dark?'dark':'light';
     document.documentElement.dataset.preview=preview?'true':'false';
@@ -287,7 +287,7 @@
         tools.append(button('复制正文',()=>{flushPendingRender();root.CodexStream?.finish?.();return extractPlain(content);}),button('复制 Markdown',String(source)));
         content.append(tools);
       }
-      root.CodexStream?.update(content,String(source),!!streaming,notifyHeight);
+      root.CodexStream?.update(content,String(source),!!streaming,notifyHeight,restored);
     }catch {content.textContent=String(source);}
     notifyHeight();requestAnimationFrame(notifyHeight);document.fonts?.ready.then(notifyHeight);
   }
@@ -300,8 +300,8 @@
     renderUpdate(...args);
     return true;
   }
-  function update(source,dark,revision,preview,streaming,fullscreen=false) {
-    const args=[source,dark,revision,preview,streaming,fullscreen];
+  function update(source,dark,revision,preview,streaming,fullscreen=false,restored=false) {
+    const args=[source,dark,revision,preview,streaming,fullscreen,restored];
     if(!streaming) {
       if(renderTimer!==null)clearTimeout(renderTimer);
       renderTimer=null;pendingRender=null;
