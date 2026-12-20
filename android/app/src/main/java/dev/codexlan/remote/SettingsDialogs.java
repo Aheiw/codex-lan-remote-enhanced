@@ -44,6 +44,8 @@ final class SettingsDialogs {
     private Dialog detailDialog;
     private Runnable refreshDetail;
     private TextView connectionLabel;
+    private TextView syncLabel;
+    private boolean checkingSync;
 
     SettingsDialogs(Activity activity, UiKit ui, Host host) {
         this.activity = activity;
@@ -56,6 +58,7 @@ final class SettingsDialogs {
         detailDialog = null;
         refreshDetail = null;
         connectionLabel = null;
+        syncLabel = null;
         if (activeDialog != null && activeDialog.isShowing()) {
             activeDialog.dismiss();
         }
@@ -64,6 +67,7 @@ final class SettingsDialogs {
 
     void refresh() {
         if (connectionLabel != null) connectionLabel.setText(connectionSummary());
+        if (syncLabel != null && !checkingSync) syncLabel.setText(LiveSyncBridge.summary());
         if (refreshDetail != null && detailDialog != null && detailDialog.isShowing()) refreshDetail.run();
     }
 
@@ -138,16 +142,33 @@ final class SettingsDialogs {
             if(files!=null)for(java.io.File file:files)if(file.isFile()&&!file.getName().endsWith(".tmp")&&file.delete())count++;
             ui.toast("已清理 "+count+" 个缓存文件");
         });
-        ui.settingRow(items,"Obsidian 同步通道",LiveSyncBridge.summary(),()->ui.toast(LiveSyncBridge.summary()));
+        syncLabel=ui.settingRow(items,"检测 Obsidian 同步通道",checkingSync?"正在检测…":LiveSyncBridge.summary(),this::checkSync);
         ui.settingRow(items, "分享诊断日志", "分享、保存文件或复制摘要", host::onExportDiagnostics);
         ui.settingRow(items, "检测更新", "Codex LAN · " + appVersion(), host.appUpdates()::open);
         dialog.setOnDismissListener(d -> {
             if (activeDialog == dialog) {
                 activeDialog = null;
                 connectionLabel = null;
+                syncLabel = null;
             }
         });
         dialog.show();
+    }
+
+    private void checkSync(){
+        if(checkingSync)return;
+        checkingSync=true;
+        syncLabel.setText("正在检测…");
+        java.util.concurrent.CompletableFuture.supplyAsync(LiveSyncBridge::checkChannel)
+            .whenComplete((result,error)->activity.runOnUiThread(()->{
+                checkingSync=false;
+                if(syncLabel==null||activity.isDestroyed()||activity.isFinishing())return;
+                syncLabel.setText(LiveSyncBridge.summary());
+                new AlertDialog.Builder(activity).setTitle("Obsidian 同步通道")
+                    .setMessage((error==null?result:"检测失败")+"\n\nLiveSync 本机地址\nhttp://127.0.0.1:15984")
+                    .setPositiveButton("知道了",null)
+                    .setNeutralButton("诊断日志",(d,w)->host.onExportDiagnostics()).show();
+            }));
     }
 
     private void connections(LinearLayout items) {

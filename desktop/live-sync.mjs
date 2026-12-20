@@ -1,6 +1,27 @@
 import { createServer } from 'node:https';
 import { request } from 'node:http';
+import { pipeline } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import { lanPeer } from '../server/lan-access.mjs';
+
+// Keep short responses and change-feed heartbeats immediate. Limit bursts on
+// virtual adapters without buffering the whole database response.
+async function* syncChunks(source, {signal}) {
+  const chunkSize=16384;
+  let sent=0;
+  for await(const bytes of source){
+    for(let offset=0;offset<bytes.length;){
+      if(sent===chunkSize){
+        await delay(1,undefined,{signal});
+        sent=0;
+      }
+      const chunk=bytes.subarray(offset,offset+chunkSize-sent);
+      offset+=chunk.length;
+      sent+=chunk.length;
+      yield chunk;
+    }
+  }
+}
 
 // Only observe completed responses. Never retain URLs, credentials or document bodies.
 export function forwardSync(client, response, state, port=5984) {
@@ -18,9 +39,8 @@ export function forwardSync(client, response, state, port=5984) {
     delete outgoing.connection;
     delete outgoing['keep-alive'];
     response.writeHead(reply.statusCode,outgoing);
-    reply.once('error',()=>response.destroy());
-    reply.once('end',()=>{
-      if(!reply.complete)return;
+    pipeline(reply,syncChunks,response,error=>{
+      if(error||!reply.complete||!response.writableFinished)return;
       const status=reply.statusCode;
       if(probe){
         state.lastProbe={time:new Date().toISOString(),status};
@@ -32,7 +52,6 @@ export function forwardSync(client, response, state, port=5984) {
         state.error=null;
       }else if(status>=400&&status!==404)state.error='HTTP '+status;
     });
-    reply.pipe(response);
   });
   database.setTimeout(180000,()=>database.destroy(Error('timeout')));
   database.on('error',error=>{

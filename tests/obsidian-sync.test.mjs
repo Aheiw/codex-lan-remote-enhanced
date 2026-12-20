@@ -40,8 +40,15 @@ test('isolated vault serializes repeated edits, preserves competing drafts and d
   await assert.rejects(write('phone edit'),/冲突副本/);
   assert.equal(await readFile(file,'utf8'),'third');
   feed.emit('change',{doc:{path:'note.md',_conflicts:['2-test','2-test']}});
-  for(let i=0;i<100&&(await readdir(root)).length!==3;i++)await new Promise(resolve=>setTimeout(resolve,10));
-  const copies=(await readdir(root)).filter(name=>name.includes('冲突副本'));
+  // A staged .tmp can be the third entry before the conflict copy is published.
+  const deadline=Date.now()+4000;
+  let entries,copies;
+  do{
+    entries=await readdir(root);
+    copies=entries.filter(name=>name.includes('冲突副本')&&name.endsWith('.md'));
+    if(copies.length===2&&!entries.some(name=>name.endsWith('.tmp')))break;
+    await new Promise(resolve=>setTimeout(resolve,10));
+  }while(Date.now()<deadline);
   assert.equal(copies.length,2);
   assert.deepEqual((await Promise.all(copies.map(name=>readFile(join(root,name),'utf8')))).sort(),['offline phone edit','phone edit']);
   assert.equal((await readdir(root)).some(name=>name.endsWith('.tmp')),false);
@@ -112,6 +119,31 @@ test('LiveSync distinguishes denied requests, successful data transfers and comm
   assert.equal(state.lastResponse,last);
   assert.equal(state.error,null);
   assert.doesNotMatch(JSON.stringify(state),/private|notes|test/);
+});
+
+test('LiveSync streams large responses intact and does not confirm an interrupted checkpoint',async t=>{
+  const state={};
+  const data=Buffer.from('中文笔记测试'.repeat(37000));
+  const db=createServer((req,res)=>{
+    res.writeHead(200,{'content-length':data.length});
+    if(req.method==='GET')return res.end(data);
+    res.write(data.subarray(0,65536));
+    res.once('close',()=>{state.closed=true;});
+  });
+  const proxy=createServer((req,res)=>forwardSync(req,res,state,db.address().port));
+  for(const server of [db,proxy]){
+    server.listen(0,'127.0.0.1');
+    await once(server,'listening');
+    t.after(()=>{server.closeAllConnections();server.close();});
+  }
+  const url=`http://127.0.0.1:${proxy.address().port}/db/`;
+  const partial=await fetch(url+'_local/stop',{method:'PUT'});
+  await partial.body.cancel();
+  const full=await fetch(url+'doc');
+  assert.deepEqual(Buffer.from(await full.arrayBuffer()),data);
+  assert.ok(state.closed);
+  assert.ok(state.lastResponse);
+  assert.equal(state.lastCheckpoint,undefined);
 });
 
 test('LiveSync forwards only client credentials and never shares them between requests',async t=>{

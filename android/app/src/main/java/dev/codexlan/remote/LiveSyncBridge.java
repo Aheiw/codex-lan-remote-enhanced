@@ -6,6 +6,8 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -15,9 +17,56 @@ import java.util.function.Supplier;
 /** Local LiveSync endpoint for a single, explicitly pinned desktop. */
 final class LiveSyncBridge implements AutoCloseable {
     private static volatile String state="等待连接";
+    private static volatile LiveSyncBridge active;
     private static volatile long lastResponse;
     static String summary(){
-        return state+(lastResponse==0?"":" · 最近响应 "+java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(lastResponse)));
+        LiveSyncBridge bridge=active;
+        String check=bridge==null?"":bridge.lastCheck;
+        return state+(lastResponse==0?"":" · 最近通道响应 "+java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(lastResponse)))
+            +(check.isEmpty()?"":"\n上次检测 · "+check);
+    }
+    private volatile String lastCheck="";
+    private int generation;
+
+    static String checkChannel(){
+        LiveSyncBridge bridge=active;
+        if(bridge==null)return "本机通道未启动 · "+state;
+        return bridge.check();
+    }
+
+    // Exercise the same loopback listener and pinned TLS route as Obsidian.
+    // Do not send credentials, inspect notes or treat this as replication.
+    String check(){
+        int port=listeningPort();
+        if(port<0)return "本机通道未就绪 · "+state;
+        int start;
+        synchronized(this){start=generation;}
+        String result;
+        try(Socket socket=new Socket()){
+            socket.connect(new InetSocketAddress("127.0.0.1",port),1500);
+            socket.setSoTimeout(18000);
+            socket.getOutputStream().write(("HEAD / HTTP/1.1\r\nHost: 127.0.0.1:"+port+
+                "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            byte[] prefix=new byte[13];
+            new java.io.DataInputStream(socket.getInputStream()).readFully(prefix);
+            String line=new String(prefix,StandardCharsets.US_ASCII);
+            if(!line.matches("HTTP/1\\.[01] [1-5][0-9]{2} "))result="电脑返回的响应格式异常";
+            else{
+                int status=Integer.parseInt(line.substring(9,12));
+                if(status==401||status==200)result="数据库可达 · HTTP "+status+" · 未验证笔记同步";
+                else if(status==502)result="电脑已连接，无法访问 CouchDB";
+                else result="电脑已响应 · HTTP "+status;
+            }
+        }catch(java.net.SocketTimeoutException timeout){
+            result="检测超时，请检查当前线路";
+        }catch(IOException failure){
+            result="未收到完整响应 · "+state;
+        }
+        synchronized(this){
+            if(generation!=start||closed)return "线路已切换或暂停，请重新检测";
+            lastCheck=result;
+        }
+        return result;
     }
     static LiveSyncBridge startForSession(String pin, Supplier<RemoteApi> current) {
         lastResponse=0;
@@ -30,6 +79,7 @@ final class LiveSyncBridge implements AutoCloseable {
             return null;
         }
         LiveSyncBridge bridge=new LiveSyncBridge(pin,current);
+        active=bridge;
         bridge.start();
         return bridge;
     }
@@ -146,6 +196,9 @@ final class LiveSyncBridge implements AutoCloseable {
     }
 
     synchronized void routeChanged() {
+        generation++;
+        lastCheck="";
+        lastResponse=0;
         state=closed?"已暂停":"切换线路，等待重新连接";
         // Free all slots immediately. Closing TLS can block and must stay off the main thread.
         clients.forEach((client,desktop)->{
@@ -162,6 +215,7 @@ final class LiveSyncBridge implements AutoCloseable {
     @Override public synchronized void close() {
         if(closed)return;
         closed = true;
+        if(active==this)active=null;
         try { if (listener != null) listener.close(); } catch (IOException ignored) {}
         routeChanged();
         workers.shutdown();

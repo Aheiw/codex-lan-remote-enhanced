@@ -44,6 +44,38 @@ public class LiveSyncBridgeTest {
         assertTrue(LiveSyncBridge.summary().contains("电脑证书不匹配"));
         assertFalse(LiveSyncBridge.summary().contains(other));
         assertFalse(LiveSyncBridge.summary().contains(PIN));
+        assertTrue(LiveSyncBridge.checkChannel().contains("未启动"));
+    }
+
+    @Test public void anonymousCheckReportsDatabaseReachabilityAndRejectsStaleResponses() throws Exception {
+        RemoteApi api=route(PIN);
+        try(ServerSocket server=new ServerSocket(0,4,InetAddress.getByName(HOST));
+            LiveSyncBridge bridge=new LiveSyncBridge(PIN,()->api,0,route->new Socket(HOST,server.getLocalPort()))){
+            server.setSoTimeout(4000);
+            bridge.start();
+            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(4);
+            while(bridge.listeningPort()<0&&System.nanoTime()<deadline)Thread.sleep(10);
+            for(int status:new int[]{401,200,502,0}){
+                var check=java.util.concurrent.CompletableFuture.supplyAsync(bridge::check);
+                try(Socket desktop=server.accept()){
+                    desktop.setSoTimeout(4000);
+                    var input=new java.io.BufferedReader(new java.io.InputStreamReader(desktop.getInputStream()));
+                    assertEquals("HEAD / HTTP/1.1",input.readLine());
+                    assertEquals("Host: 127.0.0.1:"+bridge.listeningPort(),input.readLine());
+                    assertEquals("Connection: close",input.readLine());
+                    assertEquals("",input.readLine());
+                    if(status==0)bridge.routeChanged();
+                    else desktop.getOutputStream().write(("HTTP/1.1 "+status+" Test\r\n\r\n").getBytes());
+                }
+                String result=check.get(4,TimeUnit.SECONDS);
+                if(status==0)assertTrue(result.contains("线路已切换"));
+                else if(status==502)assertTrue(result.contains("无法访问 CouchDB"));
+                else{
+                    assertTrue(result.contains("数据库可达"));
+                    assertTrue(result.contains("未验证笔记同步"));
+                }
+            }
+        }
     }
 
     @Test public void finishingRequestDoesNotDiscardTheResponse() throws Exception {
