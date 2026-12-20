@@ -1,10 +1,10 @@
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mkdir, rm, rmdir, stat, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, rm, rmdir, writeFile } from 'node:fs/promises';
 import { createManager } from './manager.mjs';
 import { atomicJson, protectDirectory, readJson } from './config.mjs';
 import { dataRoot } from './client.mjs';
-import { configureAutoStart } from './autostart.mjs';
+import { configureAutoStart, managerLockBusy } from './autostart.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(process.argv.includes('--data') ? process.argv[process.argv.indexOf('--data') + 1] : dataRoot());
 await protectDirectory(root);
@@ -12,9 +12,7 @@ const lock = join(root, 'manager.lock');
 try { await mkdir(lock); }
 catch (error) {
   if (error.code !== 'EEXIST') throw error;
-  const owner = Number(await readFile(join(lock, 'pid'), 'utf8').catch(() => '0'));
-  if (!owner && Date.now() - (await stat(lock)).mtimeMs < 30000) process.exit(0);
-  if (owner > 0) { try { process.kill(owner, 0); process.exit(0); } catch (failed) { if (failed.code !== 'ESRCH') process.exit(0); } }
+  if (await managerLockBusy(lock)) process.exit(0);
   // Only this fixed lock directory, never a configurable recursive target.
   await rm(join(lock, 'pid'), { force: true }); await rmdir(lock); await mkdir(lock);
 }

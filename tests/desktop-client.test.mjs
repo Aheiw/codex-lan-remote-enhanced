@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdtemp, mkdir, rm, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, rm, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +8,10 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
-import { ensureManager, restoreAutoStart } from '../desktop/client.mjs';
+import { adminCall, ensureManager, restoreAutoStart } from '../desktop/client.mjs';
+import { createManager } from '../desktop/manager.mjs';
+import { atomicJson } from '../desktop/config.mjs';
+import { managerLockBusy, waitForFreshEndpoint } from '../desktop/autostart.mjs';
 import { desktopVersion } from '../desktop/version.mjs';
 
 test('Windows background entry does not launch a daemon when auto-start is disabled', async () => {
@@ -20,6 +23,55 @@ test('Windows background entry does not launch a daemon when auto-start is disab
   const status=JSON.parse(await readFile(join(root,'background-status.local.json'),'utf8'));
   assert.equal(status.enabled,false);
   await assert.rejects(readFile(join(root,'manager.local.json')),{code:'ENOENT'});
+});
+
+test('a starting or live owner blocks fallback while an abandoned lock permits recovery', async t => {
+  const root=await mkdtemp(join(tmpdir(),'codex-lan-lock-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const lock=join(root,'manager.lock');
+  assert.equal(await managerLockBusy(lock),false);
+  await mkdir(lock);
+  assert.equal(await managerLockBusy(lock),true);
+  await utimes(lock,new Date(0),new Date(0));
+  assert.equal(await managerLockBusy(lock),false);
+  await writeFile(join(lock,'pid'),String(process.pid));
+  assert.equal(await managerLockBusy(lock),true);
+  const child=spawn(process.execPath,['-e',''],{windowsHide:true});
+  await once(child,'exit');
+  await writeFile(join(lock,'pid'),String(child.pid));
+  assert.equal(await managerLockBusy(lock),false);
+});
+
+test('background task handover requires a fresh manager endpoint', async t => {
+  const root=await mkdtemp(join(tmpdir(),'codex-lan-autostart-fresh-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  await writeFile(join(root,'manager.local.json'),JSON.stringify({origin:'http://127.0.0.1:1',token:'old'}));
+  assert.equal(await waitForFreshEndpoint(root,'old',1),false);
+  const pending=waitForFreshEndpoint(root,'old');
+  await atomicJson(join(root,'manager.local.json'),{origin:'http://127.0.0.1:1',token:'new'});
+  assert.equal(await pending,true);
+});
+
+test('an immediate reconnect skips the retiring manager even at the same version', async t => {
+  const root=await mkdtemp(join(tmpdir(),'codex-lan-retiring-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const path=join(root,'manager.local.json');
+  const service={status:()=>({}),stop:async()=>{}};
+  const options={root,port:0,runtime:service,easytier:service};
+  const next=await createManager(options);
+  let shutdownCalls=0;
+  const old=await createManager({...options,onShutdown:()=>{shutdownCalls++;}});
+  t.after(()=>Promise.all([old.close(),next.close()]));
+  const endpoint=manager=>({origin:new URL(manager.url).origin,token:manager.token});
+  await atomicJson(path,endpoint(old));
+  await adminCall(endpoint(old),'/api/shutdown',{});
+  assert.equal((await adminCall(endpoint(old),'/api/status')).stopping,true);
+  await assert.rejects(adminCall(endpoint(old),'/api/start',{}),/正在退出/);
+  const connecting=ensureManager(root);
+  await new Promise(resolve=>setTimeout(resolve,175));
+  await atomicJson(path,endpoint(next));
+  assert.equal((await connecting).origin,endpoint(next).origin);
+  assert.equal(shutdownCalls,1);
 });
 
 async function fixture(t) {
@@ -113,6 +165,7 @@ test('MCP initialize restores an opted-in manager without requiring a tool call'
   const deadline=Date.now()+5000;
   while((!replies.length||!f.requests())&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,10));
   assert.equal(replies[0]?.result.serverInfo.name,'codex-lan-desktop'); assert.equal(f.requests(),1);
+  assert.equal(replies[0].result.serverInfo.version,desktopVersion);
   child.stdin.write('{"jsonrpc":"2.0","id":2,"method":"initialize"}\n');
   while(replies.length<2&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,10));
   assert.equal(replies.length,2);assert.equal(f.requests(),1);

@@ -35,7 +35,7 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
     events,
     };
   };
-  const status = async () => ({ kind: 'codex-lan-manager', version: desktopVersion, config: await store.public(), addresses: addresses(), gateway: runtime.status(), easytier: easytier.status(), recovery: { ...recovery }, diagnosticsAvailable: true, events });
+  const status = async () => ({ kind: 'codex-lan-manager', version: desktopVersion, config: await store.public(), stopping: closed, addresses: addresses(), gateway: runtime.status(), easytier: easytier.status(), recovery: { ...recovery }, diagnosticsAvailable: true, events });
   const startConfigured = async () => {
     const saved = await store.load(); if (!saved) throw Error('请先保存连接配置');
     const config = { ...validateConfig(saved, { allowOfflineLan: saved.mode === 'bundled' }), secretCipher: saved.secretCipher };
@@ -165,6 +165,17 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
       let input; try { input = JSON.parse(Buffer.concat(chunks)); } catch { throw fail(400, '配置格式无效'); }
       if (!input || typeof input !== 'object' || Array.isArray(input)) throw fail(400, '配置格式无效');
       const operation = mutation.catch(() => {}).then(async () => {
+        if (url.pathname === '/api/shutdown') {
+          // Publish the handover before acknowledging shutdown, while the HTTP server can still reply.
+          if (!closed) {
+            closed = true;
+            clearInterval(adapterTimer);
+            cancelRestore();
+            setTimeout(onShutdown, 100);
+          }
+          return { stopping: true };
+        }
+        if (closed) throw fail(503, '手机连接后台正在退出');
         if (url.pathname === '/api/config') { const value = await store.save(input); cancelRestore(); await syncAutoStart(root); record('连接配置已保存，点击应用并启动后生效'); return value; }
         if (url.pathname === '/api/start') {
           cancelRestore();
@@ -200,7 +211,6 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
         }
         if (url.pathname === '/api/revoke') { if (!runtime.active) throw Error('服务尚未运行'); const value = await runtime.active.gateway.revokeDevice(input.id); record('已撤销一台手机的授权'); return value; }
         if (url.pathname === '/api/easytier-stop') { cancelRestore(); if (runtime.active?.config.mode === 'bundled') await runtime.stop(); await easytier.stop(); record('受管 EasyTier 已停止'); return status(); }
-        if (url.pathname === '/api/shutdown') { cancelRestore(); setTimeout(onShutdown, 100); return { stopping: true }; }
         if (url.pathname === '/api/elevate') {
           const script = fileURLToPath(new URL('../scripts/start-desktop-plugin.ps1', import.meta.url));
           const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Administrator', '-DataDirectory', root], { windowsHide: true, stdio: 'ignore' });

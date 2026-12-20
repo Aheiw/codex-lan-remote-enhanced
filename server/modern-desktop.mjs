@@ -119,6 +119,7 @@ export class ModernDesktopClient extends EventEmitter {
     super();this.controls=new Set(controlThreadIds);this.states=new Map();this.revisions=new Map();this.loads=new Map();this.settings=new Map();this.dirty=new Set();this.timeoutMs=timeoutMs;this.readinessTimeoutMs=readinessTimeoutMs;this.requestLogs=[];this.metricsFetchedAt=0;
     this.historyReader=historyReader;
     this.watching=new Set();
+    this.statusReads=new Map();
     this.initializing=new Set();
     this.watchOperations=new Map();
     this.wantedWatches=new Set();
@@ -205,7 +206,40 @@ export class ModernDesktopClient extends EventEmitter {
   async rpc(method,params,timeout={}){if(this.closed||!this.initialized)throw Error('桌面实时接口已断开');return(await this.http('/rpc',{method,params},timeout)).result;}
   async threadStatus(threadId) {
     if (!this.initialized || this.closed) return;
-    const timeout = {timeoutMs:1800,extraTimeoutMs:0};
+    if (!this.statusOnlyAvailable) return this.readThreadStatus(threadId,1800);
+    // A throttled renderer can answer after the phone's sidebar request has ended.
+    // Keep one read per chat, with a bounded lifetime and no extra subscription.
+    const reads=this.statusReads;
+    for(const [id,row] of reads)if(row.expiresAt<=Date.now() && !row.waiters)reads.delete(id);
+    let row=reads.get(threadId);
+    if(!row){
+      if(reads.size>=32)return;
+      row={expiresAt:Infinity,waiters:0};
+      reads.set(threadId,row);
+      row.pending=this.readThreadStatus(threadId,10000).then(value=>{
+        row.expiresAt=Date.now()+3000;
+        return value;
+      }).catch(error=>{
+        if(reads.get(threadId)===row)reads.delete(threadId);
+        throw error;
+      });
+    }
+    row.waiters++;
+    let timer;
+    const timeout=Symbol();
+    try{
+      const value=await Promise.race([row.pending,new Promise(resolve=>{timer=setTimeout(resolve,1800,timeout);})]);
+      if(value===timeout || !this.initialized || this.closed || reads.get(threadId)!==row)return;
+      row.expiresAt=0;
+      return value;
+    }finally{
+      clearTimeout(timer);
+      row.waiters--;
+      if(row.waiters===0 && row.expiresAt===0 && reads.get(threadId)===row)reads.delete(threadId);
+    }
+  }
+  async readThreadStatus(threadId,timeoutMs) {
+    const timeout = {timeoutMs,extraTimeoutMs:0};
     const params = {threadId,includeTurns:false};
     // Older extensions require a watch even for a read. Its owner must never
     // overlap a real subscription started while this request is in flight.
@@ -394,6 +428,7 @@ export class ModernDesktopClient extends EventEmitter {
           this.lastEventSequence=sequence;
         }
         const id=event.params?.threadId,state=this.states.get(id);
+        if(['thread/status/changed','turn/started','turn/completed'].includes(event.method))this.statusReads.delete(id);
         if(!state){
           if(id&&(this.initializing.has(id)||this.watching.has(id)))this.bufferPendingEvent(id,event);
           continue;
@@ -419,7 +454,7 @@ export class ModernDesktopClient extends EventEmitter {
         this.metricsFetchedAt=Date.now();
         void this.http('/usage-metrics').then(res=>{if(Array.isArray(res?.requestLogs))this.requestLogs=res.requestLogs;}).catch(()=>{});
       }
-    }catch(error){if(!this.closed){this.initialized=false;this.emit('transportError',error);this.emit('disconnected');}return;}
+    }catch(error){if(!this.closed){this.statusReads.clear();this.initialized=false;this.emit('transportError',error);this.emit('disconnected');}return;}
     const active = [...this.states.values()].some(state => state.turns.at(-1)?.status === 'inProgress');
     this.pollTimer=setTimeout(()=>void this.poll(),active ? 60 : 180);this.pollTimer.unref();
   }
@@ -507,6 +542,7 @@ export class ModernDesktopClient extends EventEmitter {
   async replyUserInput(){throw Error('当前兼容模式请在电脑处理原生问题卡片');}
   recentRequests(){return this.requestLogs||[];}
   unfollowThread(id){
+    this.statusReads.delete(id);
     this.wantedWatches.delete(id);this.watchOperations.delete(id);this.watching.delete(id);
     this.initializing.delete(id);this.pendingEvents.delete(id);this.pendingEventOverflows.delete(id);
     this.states.delete(id);this.loads.delete(id);this.loadStates.delete(id);
@@ -516,6 +552,7 @@ export class ModernDesktopClient extends EventEmitter {
     if(this.closed)return;
     this.closed=true;
     this.initialized=false;
+    this.statusReads.clear();
     clearInterval(this.proxyTimer);
     clearTimeout(this.pollTimer);
     clearTimeout(this.flushTimer);

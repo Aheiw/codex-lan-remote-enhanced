@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { adminCall, dataRoot } from '../desktop/client.mjs';
@@ -32,10 +32,14 @@ try {
   const endpoint = { origin: url.origin, token: url.hash.slice(1) };
   const status = await adminCall(endpoint, '/api/status'); report.checks.managerIdentity = status.kind === 'codex-lan-manager';
   report.checks.noSecretInPublicConfig = !Object.hasOwn(status.config || {}, 'secretCipher') && !Object.hasOwn(status.config || {}, 'networkSecret');
-  report.checks.noExternalEasyTierOwnership = status.easytier.owned === false;
+  report.checks.version = manifest.version === initialized.serverInfo.version && status.version === manifest.version;
+  report.checks.noExternalEasyTierOwnership = status.gateway.mode === 'bundled' && status.gateway.running
+    ? status.easytier.owned === true && status.easytier.pid > 0 && status.easytier.rpcLoopbackOnly === true
+    : status.easytier.owned === false;
   const html = await fetch(url.origin); report.checks.settingsPage = html.status === 200 && (await html.text()).includes('手机连接');
   const qr = await fetch(url.origin + '/qrcode.js'); report.checks.qrAsset = qr.status === 200;
 } catch (error) { report.error = error.message; }
 finally { child.stdin.end(); lines.close(); child.kill(); for (const entry of pending.values()) clearTimeout(entry.timer); }
 report.passed = !report.error && Object.values(report.checks).every(Boolean);
+await mkdir('.local/verification',{recursive:true});
 await writeFile('.local/verification/desktop-plugin.local.json', JSON.stringify(report, null, 2)); console.log(JSON.stringify(report, null, 2)); if (!report.passed) process.exitCode = 1;

@@ -6,8 +6,8 @@
 
 | 产品 | 版本 | 身份与来源 |
 | --- | --- | --- |
-| Codex 桌面插件 | `0.5.0-render.46` | `codex-lan-desktop`。每个配对会话保留一路 HTTPS 推送，慢读端合并待发更新。保留 `.42` 的 `/v1/thread-status`。 |
-| Android 测试版 | `0.5.0-render.46` | `dev.codexlan.remote.render`，versionCode `78`。保留 `.45` 的工作状态、模型确认和新建会话优化。下文 `.38` 的构建与设备验证记录仅对应旧版。 |
+| Codex 桌面插件 | `0.5.0-render.52` | `codex-lan-desktop`。重启时等待旧后台退出，侧栏复用同一会话尚未返回的状态查询。 |
+| Android 测试版 | `0.5.0-render.50` | `dev.codexlan.remote.render`，versionCode `81`。支持后台同步通道恢复、断点传输、HTML 预览与诊断分享。下文 `.38` 的构建与设备验证记录仅对应旧版。 |
 | 先前公开 Android 版 | `0.5.0-render.25` | 同包名，versionCode `57`；基线提交 `4de011f7a0b086e163a7ba2774348dee55d70201`，APK SHA-256 `4e097307b5d5fd46187e12e891077af2f6077a6387e673e3d318a4e448b2ee3a`。 |
 
 两端 `.46` 使用 `/v1/state?delta=1&stream=1` 协商。旧桥直接返回 JSON。新桥返回 `application/x-codex-state-v1`，每帧以 4 字节大端长度开头，后跟独立 gzip JSON，解压上限 8 MiB。首帧全量，其后按前一帧版本推送增量，每 10 秒发零长度心跳。断流后先用长轮询补读，30 秒后在下一轮尝试恢复推送。诊断事件为 `sync.stream_open` 和 `sync.stream_fallback`。写操作仍独立发送，不随断流重放。传输沿用原网络与证书固定，不接入外部中继。
@@ -15,6 +15,8 @@
 插件与 APK 是两条独立版本线，数字不可互比。旧版自动重试失败和手动暂停共用标记。升级后若显示已暂停，点一次对话页连接即可恢复自动重连。若提示桌面实时桥未就绪，检查电脑端 Codex++ 扩展是否加载，必要时热重载，手机将继续等待同步。
 
 ## 当前修复与验证
+
+`fix/upload-connections-resumable` 的 [Obsidian 同步说明](CONFIGURATION.md#obsidian-同步) 区分通道探测、数据库响应和复制检查点。验收时在两端分别修改测试笔记，检查对端实际内容，并在切换线路后重复。匿名探测成功不能证明笔记已复制。
 
 已合入排查分支的相关修复：
 

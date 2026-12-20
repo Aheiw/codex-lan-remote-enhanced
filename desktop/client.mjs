@@ -32,8 +32,12 @@ async function managerStatus(endpoint) {
     return status.kind === 'codex-lan-manager' ? status : null;
   } catch { return null; }
 }
-async function waitForManagerExit(root, path, oldEndpoint) {
-  try { await adminCall(oldEndpoint, '/api/shutdown', {}, 5000); } catch {}
+const isCurrent = status => status?.kind === 'codex-lan-manager' && !status.stopping
+  && (!desktopVersion || status.version === desktopVersion);
+async function waitForManagerExit(root, path, oldEndpoint, stopping) {
+  if (!stopping) {
+    try { await adminCall(oldEndpoint, '/api/shutdown', {}, 5000); } catch {}
+  }
   const lock = join(root, 'manager.lock');
   let exitedAt = 0;
   for (let i = 0; i < 120; i++) {
@@ -43,7 +47,7 @@ async function waitForManagerExit(root, path, oldEndpoint) {
     ]);
     if (current && current.token !== oldEndpoint.token) {
       const replacement = await managerStatus(current);
-      if (replacement && (!desktopVersion || replacement.version === desktopVersion)) return current;
+      if (isCurrent(replacement)) return current;
     }
     if (!lockExists && (!current || current.token !== oldEndpoint.token)) {
       if (!exitedAt) exitedAt = Date.now();
@@ -57,9 +61,8 @@ async function findOrStartManager(root) {
   const path = join(root, 'manager.local.json');
   let endpoint = await readJson(path, null);
   const status = await managerStatus(endpoint);
-  const isCurrent = value => value?.kind === 'codex-lan-manager' && (!desktopVersion || value.version === desktopVersion);
-  if (status && isCurrent(status)) return endpoint;
-  if (status) endpoint = await waitForManagerExit(root, path, endpoint);
+  if (isCurrent(status)) return endpoint;
+  if (status) endpoint = await waitForManagerExit(root, path, endpoint, status.stopping);
   const available = async value => isCurrent(await managerStatus(value));
   if (await available(endpoint)) return endpoint;
   if (!await startBackgroundTask(root)) {
