@@ -69,6 +69,13 @@ public final class MainActivity extends Activity {
     private final ExecutorService submissions = Executors.newFixedThreadPool(2);
     private final ChatFiles chatFiles = new ChatFiles(this);
     void openCachedTransfer(File local,JSONArray source){chatFiles.openCached(local,source);}
+    void retryDownload(JSONObject row){
+        if(api==null||!DownloadRecord.matches(row,api.fingerprint)){
+            ui.toast("请先连接原来的电脑再重试");
+            return;
+        }
+        chatFiles.openLink(api,row.optString("chat"),row);
+    }
     void openUpload(String id){attachments.openUpload(id);}
     private AppUpdates appUpdates;
     private UiPalette palette;

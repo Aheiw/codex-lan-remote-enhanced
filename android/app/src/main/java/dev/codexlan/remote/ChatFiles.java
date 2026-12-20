@@ -45,10 +45,7 @@ final class ChatFiles {
         }
         void persist(){
             try{
-                JSONObject row=new JSONObject().put("chat",chat).put("fingerprint",original.fingerprint)
-                    .put("id",ref.optString("id")).put("name",ref.optString("name")).put("paused",notice.paused)
-                    .put("kind",ref.optString("kind")).put("computer",ref.optBoolean("computer"))
-                    .put("selection",ref.optJSONArray("selection"));
+                JSONObject row=DownloadRecord.source(original.fingerprint,chat,ref).put("paused",notice.paused);
                 queue.edit().putString(job,row.toString()).apply();
             }catch(JSONException ignored){}
         }
@@ -109,8 +106,13 @@ final class ChatFiles {
         void finish(File file,Exception failure){
             loading.remove(key,this);
             queue.edit().remove(job).apply();
-            JSONArray source=file!=null&&file.getName().matches("(?i).*\\.html?$")
+            Object source=file!=null&&file.getName().matches("(?i).*\\.html?$")
                 ?new JSONArray().put(original.fingerprint).put(chat).put(ref.optString("id")).put(ref.optBoolean("computer")):null;
+            if(failure!=null&&!canceled)try{
+                JSONObject retry=DownloadRecord.source(original.fingerprint,chat,ref);
+                // Keep the 25-entry history small even for very large selections.
+                if(retry.toString().length()<=32768)source=retry;
+            }catch(JSONException ignored){}
             notice.finish(canceled?"取消":failure==null?"完成":"失败",file,source);
             if(canceled||failure instanceof RemoteApi.ApiException){
                 temporary.delete();new File(temporary+".etag").delete();
@@ -156,6 +158,7 @@ final class ChatFiles {
                 JSONObject row=new JSONObject((String)entry.getValue());
                 if(!api.fingerprint.equals(row.getString("fingerprint")))continue;
                 String chat=row.getString("chat");
+                if(loading.containsKey(api.fingerprint+":"+chat+":"+row.getString("id")))continue;
                 Transfer task=transfer(api,chat,row);
                 task.result.whenComplete((file,failure)->ui(()->{
                     if(task.canceled)return;

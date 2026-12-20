@@ -6,7 +6,7 @@
 
 **[当前公开版 render.25](https://github.com/Aheiw/codex-lan-remote-enhanced/releases/tag/v0.5.0-render.25)** · [完整安装与配置](docs/CONFIGURATION.md) · [自行编译](docs/BUILD.md) · [版本与接手说明](docs/HANDOFF.md) · [来源与组件声明](NOTICE.md)
 
-> 当前分支的桌面插件和 Android 测试版均为 `0.5.0-render.55`。两端升级后通过原有 HTTPS 连接持续推送会话增量，断流后自动补读，兼容旧版长轮询。侧栏工作状态查询需要桌面端至少为 render.42。蓝色脉冲圆点表示工作中，绿色静态圆点表示有未读回复。版本来源、构建和取包方式见[接手说明](docs/HANDOFF.md)。
+> 当前分支的桌面插件为 `0.5.0-render.55`，Android 测试版为 `0.5.0-render.56`。两端升级后通过原有 HTTPS 连接持续推送会话增量，断流后自动补读，兼容旧版长轮询。侧栏工作状态查询需要桌面端至少为 render.42。蓝色脉冲圆点表示工作中，绿色静态圆点表示有未读回复。版本来源、构建和取包方式见[接手说明](docs/HANDOFF.md)。
 
 ## 下载什么
 

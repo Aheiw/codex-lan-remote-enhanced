@@ -66,8 +66,8 @@ public final class TransferActions extends BroadcastReceiver {
         }
         void finish(String state){finish(state,null,null);}
         void finishUpload(String state,File file){finish(state,file,null,id);}
-        void finish(String state,File file,JSONArray source){finish(state,file,source,"");}
-        private synchronized void finish(String state,File file,JSONArray source,String draftId){
+        void finish(String state,File file,Object source){finish(state,file,source,"");}
+        private synchronized void finish(String state,File file,Object source,String draftId){
             if(!tasks.remove(id,this))return;
             manager().cancel(id,1);
             if(state.isEmpty())return;
@@ -100,13 +100,23 @@ public final class TransferActions extends BroadcastReceiver {
         List<String> labels=new ArrayList<>();
         for(Task task:snapshot)labels.add(task.name+"\n"+task.label);
         JSONArray recent=history(activity.getSharedPreferences(CHANNEL,Context.MODE_PRIVATE));
-        for(int i=0;i<recent.length();i++)labels.add(recent.optJSONArray(i).optString(0));
+        for(int i=0;i<recent.length();i++){
+            JSONArray row=recent.optJSONArray(i);
+            labels.add(row.optString(0)+(row.optJSONObject(2)!=null?"\n点按重试":""));
+        }
         if(labels.isEmpty())labels.add("暂无传输任务");
         new AlertDialog.Builder(activity).setTitle("传输任务").setItems(labels.toArray(new String[0]),(d,i)->{
             if(i>=snapshot.size()){
                 JSONArray row=recent.optJSONArray(i-snapshot.size());
                 String file=row==null?"":row.optString(1);
                 if(row==null||!(activity instanceof MainActivity main))return;
+                if(row.optJSONObject(2)!=null){
+                    new AlertDialog.Builder(activity).setTitle("重新下载？")
+                        .setMessage(row.optJSONObject(2).optString("name"))
+                        .setPositiveButton("重试",(dialog,which)->main.retryDownload(row.optJSONObject(2)))
+                        .setNegativeButton("取消",null).show();
+                    return;
+                }
                 String draftId=row.optString(3);
                 if(file.matches("[a-f0-9]{64}-[^/\\\\]+")){
                     File local=new File(new File(activity.getCacheDir(),"previews"),file);
