@@ -2,7 +2,31 @@ import { createServer } from 'node:https';
 import { request } from 'node:http';
 import { pipeline } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
+import { readdir, readFile, lstat } from 'node:fs/promises';
+import { join } from 'node:path';
 import { lanPeer } from '../server/lan-access.mjs';
+
+// Note Guard runs separately from the phone gateway. Never export the vault identifier.
+export async function readNoteGuardStatus(root) {
+  const files=await readdir(root).catch(()=>[]);
+  const reports=files.filter(name=>/^obsidian-[a-f0-9]{64}\.local\.json\.status$/.test(name)).slice(0,16);
+  const rows=await Promise.all(reports.map(async name=>{
+    try{
+      const file=join(root,name);
+      const info=await lstat(file);
+      if(!info.isFile()||info.size>2048)return;
+      const row=JSON.parse(await readFile(file,'utf8'));
+      if(!Number.isSafeInteger(row.processId)||row.processId<1||row.processId>2147483647||
+        typeof row.version!=='string'||!/^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(row.version))return;
+      let active=Date.now()-info.mtimeMs<120000;
+      try{process.kill(row.processId,0);}catch{active=false;}
+      const last=typeof row.lastTransfer==='string'?Date.parse(row.lastTransfer):NaN;
+      return {version:row.version,active,watching:active&&row.watching===true,localRoute:active&&row.localRoute===true,
+        writeError:row.writeError===true,lastTransfer:Number.isFinite(last)?new Date(last).toISOString():null};
+    }catch{return;}
+  }));
+  return rows.filter(Boolean);
+}
 
 // Keep short responses and change-feed heartbeats immediate. Limit bursts on
 // virtual adapters without buffering the whole database response.

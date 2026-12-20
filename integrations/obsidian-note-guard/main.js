@@ -2,10 +2,20 @@ const {Plugin}=require('obsidian');
 const {createHash,randomUUID}=require('crypto');
 const fs=require('fs').promises;
 const path=require('path');
+const {isIPv4}=require('net');
 
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
 const note=name=>typeof name==='string'&&/\.md$/i.test(name)&&!/[\\:\x00-\x1f]/.test(name)
   &&!name.split('/').some(part=>!part||part.startsWith('.')||part==='node_modules');
+
+// This opt-in belongs to the Windows host. Never copy it with the synced vault.
+async function localRoute(root){
+  if(!process.env.LOCALAPPDATA)return;
+  const file=path.join(process.env.LOCALAPPDATA,'CodexLAN','obsidian-'+digest(root.toLowerCase())+'.local.json');
+  const {address}=JSON.parse(await fs.readFile(file,'utf8'));
+  if(!isIPv4(address)||!/^(?:10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.)/.test(address))return;
+  return {origin:`http://${address}:5984/`,statusPath:file+'.status'};
+}
 
 async function snapshot(target){
   try{
@@ -98,8 +108,12 @@ async function copyConflict(root,db,local,id,name,rev){
 class NoteGuard extends Plugin {
   async onload(){
     this.root=await fs.realpath(this.app.vault.adapter.getBasePath());
+    const route=await localRoute(this.root).catch(()=>undefined);
+    this.origin=route?.origin;
+    this.statusPath=route?.statusPath;
     this.label=this.addStatusBarItem();
     this.label.setText('等待 LiveSync');
+    this.tick();
     this.app.workspace.onLayoutReady(()=>{
       if(this.unloaded)return;
       this.registerInterval(window.setInterval(()=>this.tick(),3000));
@@ -114,10 +128,24 @@ class NoteGuard extends Plugin {
       this.detach();
       this.label.setText('等待 LiveSync 初始化，稍后重试');
     }
+    this.report();
+  }
+  report(){
+    if(!this.statusPath||this.reporting)return;
+    const summary=JSON.stringify({version:this.manifest.version,processId:process.pid,
+      watching:!!this.db,localRoute:!!this.localUsed,writeError:!!this.failure,
+      lastTransfer:this.lastTransfer??null});
+    if(summary===this.reported&&Date.now()-this.reportedAt<45000)return;
+    this.reporting=true;
+    const tmp=this.statusPath+'.'+randomUUID()+'.tmp';
+    fs.writeFile(tmp,summary,{flag:'wx',mode:0o600})
+      .then(()=>fs.rename(tmp,this.statusPath)).then(()=>{this.reported=summary;this.reportedAt=Date.now();})
+      .catch(()=>fs.unlink(tmp).catch(()=>{})).finally(()=>{this.reporting=false;});
   }
   refresh(){
     const plugin=this.app.plugins.plugins['obsidian-livesync'];
     const core=plugin?.core;
+    this.attachRoute(this.origin&&plugin?.manifest.version==='1.0.53'?core?.services?.remote:null);
     const storage=core?.storageAccess;
     if(!storage||plugin.manifest.version!=='1.0.53'||typeof storage.vaultAccess?._writeOp!=='function'
        ||typeof storage.writeFileAuto!=='function'){
@@ -173,9 +201,37 @@ class NoteGuard extends Plugin {
     }
     const stats=core.services?.replicator?.replicationStatics?.value;
     const count=(stats?.sent||0)+(stats?.arrived||0);
-    if(count>0&&count>this.count)this.last=new Date().toLocaleTimeString();
+    if(count>0&&count>(this.count??0)){
+      this.lastTransfer=new Date().toISOString();
+      this.last=new Date(this.lastTransfer).toLocaleTimeString();
+    }
     this.count=count;
-    this.label.setText(this.failure||`LiveSync · ${stats?.syncStatus||'等待连接'}${this.last?' · 最近同步 '+this.last:''}`);
+    this.label.setText(this.failure||`LiveSync${this.localUsed?' · 本机数据库':''} · ${stats?.syncStatus||'等待连接'}${this.last?' · 最近同步 '+this.last:''}`);
+  }
+  attachRoute(remote){
+    if(this.remote===remote)return;
+    this.detachRoute();
+    if(typeof remote?.openCouchDBConnection!=='function')return;
+    const open=remote.openCouchDBConnection;
+    const guard=this;
+    // Preserve LiveSync's authentication, database path and replication identity.
+    const routed=function(url,...args){
+      if(typeof url==='string'&&url.startsWith(guard.origin)){
+        url='http://127.0.0.1:5984/'+url.slice(guard.origin.length);
+        guard.localUsed=true;
+      }else guard.localUsed=false;
+      return open.call(this,url,...args);
+    };
+    remote.openCouchDBConnection=routed;
+    this.remote=remote;
+    this.restoreRoute=()=>{
+      if(remote.openCouchDBConnection===routed)remote.openCouchDBConnection=open;
+    };
+  }
+  detachRoute(){
+    this.restoreRoute?.();
+    this.remote=this.restoreRoute=null;
+    this.localUsed=false;
   }
   stopFeed(){
     const feed=this.feed;
@@ -187,6 +243,6 @@ class NoteGuard extends Plugin {
     this.storage=null;
     this.stopFeed();
   }
-  onunload(){this.unloaded=true;this.detach();}
+  onunload(){this.unloaded=true;this.detachRoute();this.detach();}
 }
 module.exports=NoteGuard;

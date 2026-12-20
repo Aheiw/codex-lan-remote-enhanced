@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, writeFile, readFile, rm, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import http from 'node:http';
@@ -219,6 +219,29 @@ test('bundled pairing remains available while its optional LAN adapter is offlin
   assert.equal(runtimeStarts, 1);
   assert.equal(easytierStarts, 1);
   assert.equal((await store.load()).lanHost, offlineLanHost);
+});
+
+test('manager reports fresh Note Guard activity separately from mobile checkpoints and drops unknown fields',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'lan-guard-report-'));
+  const path=join(root,'obsidian-'+'a'.repeat(64)+'.local.json.status');
+  const lastTransfer=new Date().toISOString();
+  await writeFile(path,JSON.stringify({version:'0.2.0',processId:process.pid,watching:true,localRoute:true,
+    writeError:false,lastTransfer,unknown:'private-data'}));
+  const runtime={status:()=>({running:true,obsidian:{lastCheckpoint:null}}),stop:async()=>{}};
+  const easytier={status:()=>({}),stop:async()=>{}};
+  const manager=await createManager({root,port:0,runtime,easytier});
+  t.after(async()=>{await manager.close();await rm(root,{recursive:true,force:true});});
+  const report=await fetch(new URL('/api/diagnostics',manager.url),{headers:{authorization:'Bearer '+manager.token}});
+  const data=await report.json();
+  assert.deepEqual(data.noteGuards,[{version:'0.2.0',active:true,watching:true,localRoute:true,writeError:false,lastTransfer}]);
+  assert.equal(data.gateway.obsidian.lastCheckpoint,null);
+  assert.ok(data.startup.systemUptimeSeconds>=0);
+  assert.ok(Date.parse(data.startup.startedAt)<=Date.now());
+  assert.doesNotMatch(JSON.stringify(data),/private-data|a{64}/);
+  await utimes(path,new Date(0),new Date(0));
+  assert.equal((await manager.status()).noteGuards[0].active,false);
+  await writeFile(path,'{');
+  assert.deepEqual((await manager.status()).noteGuards,[]);
 });
 
 test('local admin rejects missing token, hostile origin, rebinding and oversized mutation', async t => {

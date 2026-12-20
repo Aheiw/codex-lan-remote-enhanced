@@ -71,13 +71,8 @@ function renderStatus(status) {
     $('desktopStatus').textContent = '正在自动恢复已保存的连接，第 ' + latest.recovery.attempts + ' 次尝试；网络就绪后会自动重试，也可点击停止取消。';
   }
   const sync=latest.gateway.obsidian;
-  $('syncStatus').hidden=!sync;
-  if(sync)$('syncStatus').textContent=[
-    `Obsidian · ${sync.listeners.length} 条同步线路`,
-    ...(sync.lastProbe?[`最近连通测试 ${new Date(sync.lastProbe.time).toLocaleString()} · HTTP ${sync.lastProbe.status}`]:[]),
-    sync.error?`请求失败 ${sync.error}`:sync.lastResponse?`最近响应 ${new Date(sync.lastResponse).toLocaleString()}`:'等待数据库请求',
-    sync.lastCheckpoint?`最近同步检查点 ${new Date(sync.lastCheckpoint).toLocaleString()}`:'尚未收到同步检查点'
-  ].join(' ｜ ');
+  $('syncStatus').hidden=!sync&&!latest.noteGuards?.length;
+  $('syncStatus').textContent=syncSummary(latest).join(' ｜ ');
   const et=latest.easytier;
   const peerPaths=(et.paths||[]).map(p=>`${p.ipv4||'公共节点'} ${p.route} ${p.transport} ${p.latencyMs??'?'} ms · 丢包 ${p.lossRate??'?'}%`);
   const probes=(et.probes||[]).map(p=>`${p.peer} ${et.connectedPeers?(et.connectedPeers.includes(p.peer)?'已连接':'未连接'):''} ${p.reachable===null?'未测试':p.reachable?`${p.latencyMs} ms`:'不可达'}${p.tcpFailurePercent!=null?` · TCP 失败 ${p.tcpFailurePercent}%`:''}`);
@@ -189,6 +184,22 @@ $('addPeer').onclick = () => {
 $('start').onclick = () => $('settings').requestSubmit();
 $('stop').onclick = () => { if (confirm('停止手机连接？手机将暂时无法远控电脑。')) action(() => call('stop', {}), '连接已停止'); };
 $('stopEt').onclick = () => { if (confirm('停止插件拥有的 EasyTier？使用该组网的手机连接也会断开。')) action(() => call('easytier-stop', {}), '受管 EasyTier 已停止'); };
+function syncSummary(report){
+  const sync=report.gateway.obsidian;
+  const lines=(report.noteGuards||[]).map((guard,index)=>{
+    const name=report.noteGuards.length===1?'电脑笔记库':`电脑笔记库 ${index+1}`;
+    const status=!guard.active?'未收到插件心跳':guard.writeError?'笔记写入或冲突处理失败':!guard.watching?'等待 LiveSync 初始化':
+      guard.localRoute?'使用本机数据库':'已启用笔记保护';
+    return `${name} · ${status}${guard.lastTransfer?' · 最近传输 '+new Date(guard.lastTransfer).toLocaleString():''}`;
+  });
+  if(sync){
+    lines.push(`手机同步 · ${sync.listeners.length} 条线路`);
+    if(sync.lastProbe)lines.push(`最近连通测试 ${new Date(sync.lastProbe.time).toLocaleString()} · HTTP ${sync.lastProbe.status}`);
+    lines.push(sync.error?`请求失败 ${sync.error}`:sync.lastResponse?`最近响应 ${new Date(sync.lastResponse).toLocaleString()}`:'等待手机数据库请求');
+    lines.push(sync.lastCheckpoint?`最近同步检查点 ${new Date(sync.lastCheckpoint).toLocaleString()}`:'尚未收到手机同步检查点');
+  }
+  return lines;
+}
 const summaryButton=document.createElement('button');
 summaryButton.type='button';
 summaryButton.className='secondary';
@@ -199,6 +210,7 @@ summaryButton.onclick=async()=>{
     const d=await call('diagnostics');
     await navigator.clipboard.writeText([`Codex LAN ${d.version}`,d.gateway.address||'未监听',
       `EasyTier ${d.easytier.state}`,d.easytier.lastError,`重试 ${d.recovery.attempts} 次`,
+      ...syncSummary(d),
       ...d.events.slice(-3).map(e=>e.message)].filter(Boolean).join('\n'));
     feedback('诊断摘要已复制');
   }catch(error){feedback(error.message,true);}

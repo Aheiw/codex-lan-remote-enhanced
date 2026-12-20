@@ -153,6 +153,8 @@ test('desktop device polling reuses rows and keeps keyboard focus on the revoke 
     status([{ id: 'phone-1', name: '测试手机', recentlyOnline: true }]),
     status([{ id: 'phone-1', name: '测试手机', recentlyOnline: false }]),
   ];
+  responses[0].noteGuards=[{active:true,watching:true,localRoute:true,lastTransfer:new Date().toISOString()}];
+  responses[0].gateway.obsidian={listeners:['127.0.0.1'],lastCheckpoint:null};
   let requests = 0;
   let poll;
   const window = {
@@ -178,6 +180,9 @@ test('desktop device polling reuses rows and keeps keyboard focus on the revoke 
   while (requests < 1) await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
   const container = document.getElementById('devices');
+  const sync=document.getElementById('syncStatus');
+  assert.match(sync.textContent,/电脑笔记库 · 使用本机数据库 · 最近传输/);
+  assert.match(sync.textContent,/尚未收到手机同步检查点/);
   const row = container.children[0];
   const revokeButton = row.children[1];
   revokeButton.focus();
@@ -187,6 +192,7 @@ test('desktop device polling reuses rows and keeps keyboard focus on the revoke 
   await new Promise(resolve => setImmediate(resolve));
 
   assert.equal(container.children[0], row);
+  assert.equal(sync.hidden,true);
   assert.equal(row.children[1], revokeButton);
   assert.equal(document.activeElement, revokeButton);
   assert.equal(row.children[0].children[1].textContent, '已授权');

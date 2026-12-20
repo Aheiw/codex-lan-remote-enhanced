@@ -1,15 +1,57 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,writeFile,readFile,rm,readdir} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,rm,readdir,realpath} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {configureVault,liveSyncOptions} from '../scripts/configure-obsidian-sync.mjs';
+import {configureVault,configureLocalRoute,liveSyncOptions} from '../scripts/configure-obsidian-sync.mjs';
+import {createHash} from 'node:crypto';
 import {forwardSync} from '../desktop/live-sync.mjs';
 import {createServer} from 'node:http';
 import {once} from 'node:events';
 import {EventEmitter} from 'node:events';
 import {createRequire} from 'node:module';
 import {runInNewContext} from 'node:vm';
+
+test('desktop loopback is vault-specific and only substitutes the exact configured origin',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'lan-obsidian-local-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const source=await readFile(new URL('../integrations/obsidian-note-guard/main.js',import.meta.url),'utf8');
+  const require=createRequire(import.meta.url),module={};
+  const calls=[];
+  const open=function(...args){assert.equal(this,remote);calls.push(args);return true;};
+  const remote={openCouchDBConnection:open};
+  const plugin={manifest:{version:'1.0.53'},core:{services:{remote}}};
+  const base=join(root,'CodexLAN');
+  await mkdir(base);
+  const vault=await realpath(root);
+  const file=join(base,'obsidian-'+createHash('sha256').update(vault.toLowerCase()).digest('hex')+'.local.json');
+  const processStub={pid:123,env:{LOCALAPPDATA:root}};
+  runInNewContext(source,{module,Buffer,process:processStub,require:name=>name==='obsidian'?{Plugin:class{}}:require(name)});
+  async function start(){
+    const guard=new module.exports();
+    guard.app={plugins:{plugins:{'obsidian-livesync':plugin}},vault:{adapter:{getBasePath:()=>vault}},workspace:{onLayoutReady(){}}};
+    guard.addStatusBarItem=()=>({setText(){}});
+    guard.manifest={version:'test'};
+    await guard.onload();
+    return guard;
+  }
+  const inactive=await start();
+  assert.equal(remote.openCouchDBConnection,open);
+  inactive.onunload();
+  await writeFile(file,JSON.stringify({address:'10.5.6.7'}));
+  const guard=await start();
+  const options={private:'demo-only'};
+  const urls=['http://10.5.6.7:5984/db%2Fnotes','http://10.5.6.7:59840/db','https://10.5.6.7:5984/db','http://10.5.6.7:5984@example.com/db','http://10.5.6.8:5984/db'];
+  for(const url of urls)assert.equal(remote.openCouchDBConnection(url,options,false),true);
+  assert.deepEqual(calls.map(row=>row[0]),['http://127.0.0.1:5984/db%2Fnotes',...urls.slice(1)]);
+  assert.ok(calls.every(row=>row[1]===options&&row[2]===false));
+  guard.onunload();
+  assert.equal(remote.openCouchDBConnection,open);
+  const deadline=Date.now()+2000;
+  while(guard.reporting&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,10));
+  assert.doesNotMatch(await readFile(file+'.status','utf8'),/demo-only|notes|10\.5/);
+  if(process.env.LOCALAPPDATA)await assert.rejects(configureLocalRoute(root,'127.0.0.1'),/内网/);
+});
 
 test('isolated vault serializes repeated edits, preserves competing drafts and deduplicates conflict copies',async t=>{
   const root=await mkdtemp(join(tmpdir(),'lan-note-guard-'));

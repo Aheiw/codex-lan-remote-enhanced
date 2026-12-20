@@ -9,10 +9,13 @@ import { GatewayRuntime } from './runtime.mjs';
 import { EasyTierManager } from './easytier.mjs';
 import { pairingInfo } from './pairing.mjs';
 import { desktopVersion } from './version.mjs';
+import { readNoteGuardStatus } from './live-sync.mjs';
+import { uptime } from 'node:os';
 const fail = (status, message) => Object.assign(Error(message), { status });
 const safeEqual = (a, b) => typeof a === 'string' && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 export async function createManager({ root, assets, binDir, port = 19547, runtime = new GatewayRuntime(root), easytier = new EasyTierManager(binDir, { dataDir: join(root, 'easytier') }), store = new ConfigStore(root), token = randomBytes(32).toString('hex'), onShutdown = () => {}, syncAutoStart = async () => {}, restoreDelays = [1000, 3000, 10000, 30000] }) {
   let mutation = Promise.resolve(); const events = [];
+  const startedAt=new Date().toISOString();
   let restoreTimer, restoreGeneration = 0, closed = false;
   let recovery = { state: 'idle', attempts: 0, nextRetryAt: null };
   const cancelRestore = () => { ++restoreGeneration; clearTimeout(restoreTimer); restoreTimer = null; recovery = { state: 'idle', attempts: 0, nextRetryAt: null }; };
@@ -24,6 +27,8 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
     const {cidr,listenPort,rpcPort,devName,peers}=config?.easytier||{};
     return {
     generatedAt: new Date().toISOString(),
+    startup:{startedAt,systemUptimeSeconds:Math.floor(uptime()),source:process.argv[1]?.endsWith('background.mjs')?'background':'direct'},
+    noteGuards:await readNoteGuardStatus(root),
     version: desktopVersion,
     config:{mode:config?.mode,port:config?.port,autoStart:config?.autoStart,easytier:{cidr,listenPort,rpcPort,devName,peers}},
     addresses: addresses(),
@@ -35,7 +40,7 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
     events,
     };
   };
-  const status = async () => ({ kind: 'codex-lan-manager', version: desktopVersion, config: await store.public(), stopping: closed, addresses: addresses(), gateway: runtime.status(), easytier: easytier.status(), recovery: { ...recovery }, diagnosticsAvailable: true, events });
+  const status = async () => ({ kind: 'codex-lan-manager', version: desktopVersion, config: await store.public(), stopping: closed, addresses: addresses(), gateway: runtime.status(), noteGuards:await readNoteGuardStatus(root), easytier: easytier.status(), recovery: { ...recovery }, diagnosticsAvailable: true, events });
   const startConfigured = async () => {
     const saved = await store.load(); if (!saved) throw Error('请先保存连接配置');
     const config = { ...validateConfig(saved, { allowOfflineLan: saved.mode === 'bundled' }), secretCipher: saved.secretCipher };

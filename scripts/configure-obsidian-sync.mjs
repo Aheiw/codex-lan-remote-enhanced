@@ -1,10 +1,36 @@
 import { createHash,randomUUID } from 'node:crypto';
-import { readFile,writeFile,rename,unlink,mkdir } from 'node:fs/promises';
+import { readFile,writeFile,rename,unlink,mkdir,realpath } from 'node:fs/promises';
+import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const ignore=String.raw`(?:^|/)(?:\.cache|\.trash|node_modules|\.obsidian/cache)(?:/|$)|(?:^|/)\.obsidian/workspace(?:-mobile)?\.json$|(?:\.tmp|\.swp|~)$`;
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
+
+export async function configureLocalRoute(vault,address){
+  if(!process.env.LOCALAPPDATA)throw Error('需要 Windows 用户目录');
+  const root=await realpath(vault);
+  const directory=join(process.env.LOCALAPPDATA,'CodexLAN');
+  const file=join(directory,'obsidian-'+digest(root.toLowerCase())+'.local.json');
+  if(address==='off'){
+    for(const target of [file,file+'.status'])await unlink(target).catch(error=>{if(error.code!=='ENOENT')throw error;});
+    return;
+  }
+  if(!/^(?:10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.)/.test(address)||
+      !Object.values(networkInterfaces()).flat().some(item=>item.family==='IPv4'&&item.address===address)){
+    throw Error('请输入这台电脑网卡上的内网 IPv4 地址');
+  }
+  for(const host of ['127.0.0.1',address]){
+    const response=await fetch(`http://${host}:5984/`,{method:'HEAD',redirect:'error',signal:AbortSignal.timeout(3000)});
+    if(![200,401].includes(response.status)||!/^CouchDB\//i.test(response.headers.get('server')))throw Error('本机 CouchDB 未就绪');
+  }
+  await mkdir(directory,{recursive:true});
+  const tmp=file+'.'+randomUUID()+'.tmp';
+  try{
+    await writeFile(tmp,JSON.stringify({address}),{flag:'wx',mode:0o600});
+    await rename(tmp,file);
+  }finally{await unlink(tmp).catch(()=>{});}
+}
 
 // LiveSync retains ownership of replication, batching and pending writes.
 export function liveSyncOptions(config){
@@ -59,5 +85,9 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   if(process.argv[3]==='--stage-guard'){
     await stageNoteGuard(process.argv[2]);
     console.log('笔记保护插件文件已校验。可在 Obsidian 第三方插件中启用 Codex LAN Note Guard。');
-  }else console.log(await configureVault(process.argv[2])?'LiveSync 设置已更新，重新加载插件后生效':'LiveSync 设置已是目标值');
+  }else if(process.argv[3]==='--local-couchdb'){
+    await configureLocalRoute(process.argv[2],process.argv[4]);
+    console.log('本机转发设置已更新，重新加载笔记保护插件后对新连接生效');
+  }else if(process.argv[3])throw Error('未知的笔记库配置选项');
+  else console.log(await configureVault(process.argv[2])?'LiveSync 设置已更新，重新加载插件后生效':'LiveSync 设置已是目标值');
 }

@@ -29,6 +29,10 @@
 
 可选的桌面插件 Codex LAN Note Guard 仅适配 Self-hosted LiveSync 1.0.53。追加 `--stage-guard` 参数可单独安装插件文件，仍需在 Obsidian 的「第三方插件」里启用。它使用 LiveSync 内部接口，对收到的 Markdown 内容先写临时文件再替换，并在检测到未保存的本地编辑或冲突版本时保留副本。建议先用测试库确认插件兼容性，停用插件即可恢复 LiveSync 原有的写入流程。
 
+如果 CouchDB 就在这台 Windows 电脑上，且电脑的 LiveSync 使用这台电脑的虚拟网卡地址，可在该网卡连接时运行 `node scripts/configure-obsidian-sync.mjs "笔记库路径" --local-couchdb 你的本机虚拟IPv4地址`，然后重启 Obsidian。请先确认该地址和 `127.0.0.1` 的 5984 端口属于同一个 CouchDB 实例。数据库位于其他电脑时请勿开启。
+
+Note Guard 0.2.0 只对指定库、指定地址的 HTTP 5984 端口使用本机回环连接，保留 LiveSync 原有的认证、加密配置和数据库路径。手机仍通过 Codex LAN 转发。设置和状态仅保存在本机的 `%LOCALAPPDATA%\CodexLAN` 目录，状态中的 `localRoute` 仅表示使用了本机线路。要恢复原线路，将命令中的 IPv4 地址改成 `off` 后执行并重启 Obsidian。
+
 ## 三种连接同时启用
 
 1. 电脑插件选择「内置 EasyTier」，填写自定义网络名称、密钥和独立的电脑虚拟地址，例如 `192.168.101.1/24`。点击「添加 EasyTier 公共节点」填入 `tcp://dreamlife.indevs.in:11010`。修改运行中的节点前先停止受管 EasyTier。
