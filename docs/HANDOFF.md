@@ -20,6 +20,10 @@ Windows 重启验收时，先用 `node -p "new Date().toISOString()"` 记下测�
 
 `rebootObserved` 根据系统运行时长判断是否跨越重启，`autoRestoreReady` 检查后台恢复状态。手动触发计划任务也能启动后台，验收期间应避免手动启动。`replicationCheckpoint` 只表示此后台收到了复制检查点。真机双向内容一致性仍需对照两端的测试笔记。
 
+`connectionLimit` 核对运行中的网关上限是否为 128。`noteGuard` 单独列出电脑端笔记保护的监测数量、写入错误数量和本次测试期间是否有传输。没有启用本机线路的笔记库可能不提供这些数据。
+
+在手机上安装 `.54` 或更新版后，记录测试起点，再上传一个有代表性的文件。导出诊断文本后运行 `node scripts/verify-recovery.mjs <测试起点> "codex-lan-diagnostics.txt"`。`phoneUpload` 仅列出测试时段里最近一次有效上传的字节数、耗时、平均速度、重试次数及续传标记。`atLeastOneMBps` 对照每秒 1,000,000 字节，不能据此判断网络类型或长期带宽。测试时请记录手机实际使用的网络。手机与电脑的系统时间应一致。
+
 `fix/upload-connections-resumable` 的 [Obsidian 同步说明](CONFIGURATION.md#obsidian-同步) 区分通道探测、数据库响应和复制检查点。验收时在两端分别修改测试笔记，检查对端实际内容，并在切换线路后重复。匿名探测成功不能证明笔记已复制。
 
 已合入排查分支的相关修复：
