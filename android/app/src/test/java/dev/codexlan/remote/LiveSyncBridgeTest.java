@@ -35,6 +35,37 @@ public class LiveSyncBridgeTest {
         catch(SocketException reset){ /* A reset is also a closed tunnel. */ }
     }
 
+    @Test public void unavailableBridgeExplainsMissingOrMismatchedBuildWithoutExposingPins() throws Exception {
+        RemoteApi api=route(PIN);
+        assertNull(LiveSyncBridge.startForSession("",()->api));
+        assertTrue(LiveSyncBridge.summary().contains("同步版 APK"));
+        String other="b".repeat(64);
+        assertNull(LiveSyncBridge.startForSession(other,()->api));
+        assertTrue(LiveSyncBridge.summary().contains("电脑证书不匹配"));
+        assertFalse(LiveSyncBridge.summary().contains(other));
+        assertFalse(LiveSyncBridge.summary().contains(PIN));
+    }
+
+    @Test public void finishingRequestDoesNotDiscardTheResponse() throws Exception {
+        RemoteApi api=route(PIN);
+        try(ServerSocket server=new ServerSocket(0,4,InetAddress.getByName(HOST));
+            LiveSyncBridge bridge=new LiveSyncBridge(PIN,()->api,0,route->new Socket(HOST,server.getLocalPort()))){
+            server.setSoTimeout(4000);
+            bridge.start();
+            try(Socket client=connect(bridge);Socket desktop=server.accept()){
+                desktop.setSoTimeout(4000);
+                client.getOutputStream().write(99);
+                client.shutdownOutput();
+                assertEquals(99,desktop.getInputStream().read());
+                assertEquals(-1,desktop.getInputStream().read());
+                desktop.getOutputStream().write(42);
+                desktop.shutdownOutput();
+                assertEquals(42,client.getInputStream().read());
+                assertClosed(client);
+            }
+        }
+    }
+
     @Test public void handoverFreesSlotsBeforeOldHandshakesReturn() throws Exception {
         RemoteApi api=route(PIN);
         CountDownLatch pending=new CountDownLatch(16),release=new CountDownLatch(1);

@@ -74,7 +74,8 @@ function renderStatus(status) {
   $('syncStatus').hidden=!sync;
   if(sync)$('syncStatus').textContent=[
     `Obsidian · ${sync.listeners.length} 条同步线路`,
-    sync.error?`请求失败 ${sync.error}`:sync.lastResponse?`最近响应 ${new Date(sync.lastResponse).toLocaleString()}`:'等待手机请求',
+    ...(sync.lastProbe?[`最近连通测试 ${new Date(sync.lastProbe.time).toLocaleString()} · HTTP ${sync.lastProbe.status}`]:[]),
+    sync.error?`请求失败 ${sync.error}`:sync.lastResponse?`最近响应 ${new Date(sync.lastResponse).toLocaleString()}`:'等待数据库请求',
     sync.lastCheckpoint?`最近同步检查点 ${new Date(sync.lastCheckpoint).toLocaleString()}`:'尚未收到同步检查点'
   ].join(' ｜ ');
   const et=latest.easytier;

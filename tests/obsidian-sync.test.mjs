@@ -95,6 +95,9 @@ test('LiveSync distinguishes denied requests, successful data transfers and comm
   const put={method:'PUT',body:'private-data'.repeat(50000),headers:{authorization:'private-value'}};
   assert.equal((await fetch(url+'_local/test',{method:'PUT'})).status,401);
   assert.equal(state.error,'HTTP 401');
+  assert.equal((await fetch(url,{method:'OPTIONS',headers:put.headers})).status,201);
+  assert.equal(state.lastProbe.status,201);
+  assert.equal(state.error,'HTTP 401');
   assert.equal(state.lastResponse,undefined);
   assert.equal(await (await fetch(url+'doc',put)).text(),put.body);
   assert.ok(state.lastResponse);
@@ -103,7 +106,31 @@ test('LiveSync distinguishes denied requests, successful data transfers and comm
   assert.equal(await (await fetch(url+'_local/test',put)).text(),put.body);
   assert.ok(state.lastCheckpoint);
   assert.equal(state.error,null);
+  const last=state.lastResponse;
+  assert.equal((await fetch(new URL('/',url))).status,401);
+  assert.equal(state.lastProbe.status,401);
+  assert.equal(state.lastResponse,last);
+  assert.equal(state.error,null);
   assert.doesNotMatch(JSON.stringify(state),/private|notes|test/);
+});
+
+test('LiveSync forwards only client credentials and never shares them between requests',async t=>{
+  const state={};
+  async function listen(handler){
+    const server=createServer(handler);
+    server.listen(0,'127.0.0.1');
+    await once(server,'listening');
+    t.after(()=>{server.closeAllConnections();server.close();});
+    return server.address().port;
+  }
+  const db=await listen((req,res)=>{
+    res.writeHead(req.headers.authorization==='Bearer test-only'?200:401).end();
+  });
+  const port=await listen((req,res)=>forwardSync(req,res,state,db));
+  const url=`http://127.0.0.1:${port}/db/`;
+  assert.equal((await fetch(url,{headers:{authorization:'Bearer test-only'}})).status,200);
+  assert.equal((await fetch(url)).status,401);
+  assert.doesNotMatch(JSON.stringify(state),/test-only/);
 });
 
 test('LiveSync tuning retains existing profiles, queues edits and preserves conflict revisions',async t=>{

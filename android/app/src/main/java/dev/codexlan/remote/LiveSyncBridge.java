@@ -19,6 +19,20 @@ final class LiveSyncBridge implements AutoCloseable {
     static String summary(){
         return state+(lastResponse==0?"":" · 最近响应 "+java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(lastResponse)));
     }
+    static LiveSyncBridge startForSession(String pin, Supplier<RemoteApi> current) {
+        lastResponse=0;
+        if(pin.isEmpty()){
+            state="同步未启动 · 请安装为这台电脑构建的同步版 APK";
+            return null;
+        }
+        if(!pin.equals(current.get().fingerprint)){
+            state="同步未启动 · 电脑证书不匹配，请连接原电脑或更新同步版 APK";
+            return null;
+        }
+        LiveSyncBridge bridge=new LiveSyncBridge(pin,current);
+        bridge.start();
+        return bridge;
+    }
     private final String pin;
     private final Supplier<RemoteApi> current;
     interface Connector { Socket open(RemoteApi route) throws Exception; }
@@ -46,6 +60,7 @@ final class LiveSyncBridge implements AutoCloseable {
     }
 
     void start() {
+        state="正在启动同步通道";
         workers.execute(() -> {
             while(!closed)try (ServerSocket server = new ServerSocket(port, 16, InetAddress.getByName("127.0.0.1"))) {
                 synchronized(this){
@@ -56,7 +71,7 @@ final class LiveSyncBridge implements AutoCloseable {
                 while (!closed) accept(server.accept());
             } catch (IOException error) {
                 if(!closed){
-                    state="本机同步端口被占用，正在重试";
+                    state=error instanceof java.net.BindException?"本机同步端口被占用，正在重试":"本机同步监听失败，正在重试";
                     try{Thread.sleep(5000);}catch(InterruptedException stop){return;}
                 }
             }
@@ -87,7 +102,13 @@ final class LiveSyncBridge implements AutoCloseable {
             copy(desktop, client,true);
         } catch (Exception error) {
             synchronized(this){
-                if(clients.containsKey(client))state="同步连接失败 · "+error.getClass().getSimpleName();
+                if(clients.containsKey(client)){
+                    Diagnostics.recordEvent("obsidian.connect_failed");
+                    if(error instanceof javax.net.ssl.SSLException)state="同步连接失败 · 电脑证书或 TLS 握手异常";
+                    else if(error instanceof java.net.SocketTimeoutException)state="同步连接超时 · 请检查当前网络";
+                    else if(error instanceof java.net.ConnectException)state="电脑同步端口 15984 无法连接";
+                    else state="同步连接失败 · "+error.getClass().getSimpleName();
+                }
             }
         } finally {
             synchronized(this){
@@ -96,8 +117,8 @@ final class LiveSyncBridge implements AutoCloseable {
         }
     }
 
-    private static void copy(Socket source, Socket destination,boolean response) {
-        try (source; destination) {
+    private void copy(Socket source, Socket destination,boolean response) {
+        try {
             InputStream input = source.getInputStream();
             OutputStream output = destination.getOutputStream();
             byte[] buffer = new byte[32768];
@@ -106,8 +127,21 @@ final class LiveSyncBridge implements AutoCloseable {
                 output.write(buffer,0,length);
                 if(response)lastResponse=System.currentTimeMillis();
             }
-        } catch (IOException ignored) {
-            // Either side can finish a long poll or disconnect.
+            // A client may finish sending while it is still waiting for the reply.
+            // TLS close_notify can also end reads, so leave that socket to serve().
+            if(!response && !(destination instanceof javax.net.ssl.SSLSocket))destination.shutdownOutput();
+        } catch (IOException interrupted) {
+            if(interrupted instanceof javax.net.ssl.SSLException){
+                synchronized(this){
+                    Socket client=response?destination:source;
+                    if(clients.containsKey(client)&&!client.isClosed()){
+                        state="同步传输中断 · TLS 连接异常，请检查网络或切换线路";
+                        Diagnostics.recordEvent("obsidian.tls_interrupted");
+                    }
+                }
+            }
+            closeSocket(source);
+            closeSocket(destination);
         }
     }
 

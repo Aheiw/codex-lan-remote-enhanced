@@ -5,6 +5,10 @@ import { lanPeer } from '../server/lan-access.mjs';
 // Only observe completed responses. Never retain URLs, credentials or document bodies.
 export function forwardSync(client, response, state, port=5984) {
   const checkpoint=client.method==='PUT' && /^\/[^/?]+\/_local(?:\/|%2f)[^/?]+/i.test(client.url);
+  const probe=client.method==='OPTIONS'||(
+    ['GET','HEAD'].includes(client.method)&&/^\/(?:\?|$)/.test(client.url)&&
+    !client.headers.authorization&&!client.headers.cookie
+  );
   state.lastConnection=new Date().toISOString();
   const headers={...client.headers};
   delete headers.connection;
@@ -18,6 +22,10 @@ export function forwardSync(client, response, state, port=5984) {
     reply.once('end',()=>{
       if(!reply.complete)return;
       const status=reply.statusCode;
+      if(probe){
+        state.lastProbe={time:new Date().toISOString(),status};
+        return;
+      }
       if(status>=200&&status<300){
         state.lastResponse=new Date().toISOString();
         if(checkpoint)state.lastCheckpoint=state.lastResponse;
@@ -29,7 +37,8 @@ export function forwardSync(client, response, state, port=5984) {
   database.setTimeout(180000,()=>database.destroy(Error('timeout')));
   database.on('error',error=>{
     if(response.destroyed)return;
-    state.error=error.code||'CouchDB unavailable';
+    if(probe)state.lastProbe={time:new Date().toISOString(),status:502};
+    else state.error=error.code||'CouchDB unavailable';
     if(response.headersSent)response.destroy();
     else response.writeHead(502).end();
   });
@@ -55,7 +64,7 @@ function listen(host, tls, listeners,state) {
 
 export function startLiveSync(active, tls) {
   const listeners = new Map();
-  const state={lastConnection:null,lastResponse:null,lastCheckpoint:null,error:null};
+  const state={lastConnection:null,lastProbe:null,lastResponse:null,lastCheckpoint:null,error:null};
   function refresh() {
     const servers = [...active.servers, active.lanHost, active.natHost];
     const hosts = new Set(servers.filter(server => server?.listening).map(server => server.address().address));

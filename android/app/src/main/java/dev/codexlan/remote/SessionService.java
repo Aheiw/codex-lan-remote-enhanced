@@ -259,11 +259,8 @@ public final class SessionService extends Service {
                 if (Build.VERSION.SDK_INT >= 34) startForeground(8, notifications.background(), ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);
                 else startForeground(8, notifications.background());
                 started = true;
-                String pin = getString(R.string.live_sync_certificate);
-                if (!pin.isEmpty() && pin.equals(api.fingerprint)) {
-                    liveSync = new LiveSyncBridge(pin, () -> api);
-                    liveSync.start();
-                }
+                liveSync = LiveSyncBridge.startForSession(getString(R.string.live_sync_certificate), () -> api);
+                if(liveSync==null)Diagnostics.recordEvent("obsidian.bridge_unavailable");
                 phase = ConnectionPhase.CONNECTING;
                 message = "正在连接电脑…";
                 connectionAnnounced = false;

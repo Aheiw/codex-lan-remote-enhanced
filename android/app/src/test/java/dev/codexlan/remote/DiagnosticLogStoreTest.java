@@ -12,6 +12,17 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class DiagnosticLogStoreTest {
+    @Test public void obsidianLogsOnlyPredefinedFailureCodes() throws Exception {
+        File log=File.createTempFile("obsidian-diagnostics",".log");
+        try{
+            DiagnosticLogStore store=new DiagnosticLogStore(log);
+            for(String event:new String[]{"obsidian.bridge_unavailable","obsidian.connect_failed","obsidian.tls_interrupted"}){
+                assertNotNull(store.noteEvent(event));
+                assertNull(store.noteEvent(event+" private data"));
+            }
+        }finally{log.delete();}
+    }
+
     @Test public void exitWithoutTraceStillExportsPriorContextAfterRestart() throws Exception {
         File log = File.createTempFile("codex-diagnostics", ".log");
         DiagnosticLogStore first = new DiagnosticLogStore(log);
