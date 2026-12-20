@@ -6,12 +6,32 @@ import path from 'node:path';
 import {PassThrough,Readable} from 'node:stream';
 import {UploadStore,safeFilename} from '../server/upload-store.mjs';
 import {attachmentInput,attachmentText} from '../server/attachment-input.mjs';
-import {fileReference,readChatFile,messageFiles} from '../server/chat-files.mjs';
+import {fileReference,readChatFile,messageFiles,htmlAsset} from '../server/chat-files.mjs';
+import {createHash} from 'node:crypto';
 import {ModernDesktopClient} from '../server/modern-desktop.mjs';
 
 async function fixture(t,options={}){const root=await mkdtemp(path.join(tmpdir(),'codex-upload-'));t.after(()=>rm(root,{recursive:true,force:true}));const store=new UploadStore(root,options);await store.ready;return{root,store};}
 const options={session:'device-a',threadId:'chat-a',name:'sample.unknown-format',mime:'application/octet-stream',key:'test-upload-operation-001'};
 const content=Buffer.from([0,255,1,2,10,128,32]);
+test('invalid final digest resets a partial transfer and a replay cannot erase the finished upload',async t=>{
+ const {store}=await fixture(t);
+ const digest=createHash('sha256').update(content).digest('hex');
+ const data={...options,digest,total:content.length,length:content.length,offset:0};
+ await assert.rejects(store.chunk(Readable.from([Buffer.alloc(content.length)]),data),/校验/);
+ assert.equal((await store.chunk(null,options)).offset,0);
+ const {file}=await store.chunk(Readable.from([content]),data);
+ await assert.rejects(store.chunk(Readable.from([content]),{...data,digest:'1'.repeat(64)}),/另一文件/);
+ const [record]=await store.resolve([file.id],options.session,options.threadId);
+ assert.deepEqual(await readFile(record.path),content);
+});
+test('HTML can load adjacent CSS but not private or parent files',async t=>{
+ const {root}=await fixture(t);
+ await writeFile(path.join(root,'view.htm'),'<link rel="stylesheet" href="layout.css">');
+ await writeFile(path.join(root,'layout.css'),'body{}');
+ const ref=fileReference(path.join(root,'view.htm'));
+ assert.equal((await readChatFile(await htmlAsset(ref,root,'layout.css'))).toString(),'body{}');
+ for(const name of ['../other.css','.git/style.css','C:/app.js','config.json'])await assert.rejects(htmlAsset(ref,root,name),{status:403});
+});
 test('arbitrary binary uploads are exact, idempotent, scoped, and restorable',async t=>{
  const {root,store}=await fixture(t);const file=await store.receive(Readable.from([content]),options);
  assert.equal(file.kind,'document');assert.equal(file.size,content.length);assert.equal(file.path,undefined);

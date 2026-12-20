@@ -70,7 +70,14 @@ function renderStatus(status) {
     $('badge').textContent = latest.recovery.state === 'starting' ? '正在恢复连接' : '等待网络就绪';
     $('desktopStatus').textContent = '正在自动恢复已保存的连接，第 ' + latest.recovery.attempts + ' 次尝试；网络就绪后会自动重试，也可点击停止取消。';
   }
-  $('etStatus').textContent = `受管实例：${latest.easytier.state} · 版本 ${latest.easytier.version}`;
+  const et=latest.easytier;
+  const peerPaths=(et.paths||[]).map(p=>`${p.ipv4||'组网节点'} ${p.route} ${p.transport} ${p.latencyMs??'?'} ms · 丢包 ${p.lossRate??'?'}%`);
+  const probes=(et.probes||[]).map(p=>`${p.peer} ${p.reachable===null?'未测试':p.reachable?`${p.latencyMs} ms`:'不可达'}${p.tcpFailurePercent!=null?` · TCP 失败 ${p.tcpFailurePercent}%`:''}`);
+  $('etStatus').textContent=[`受管实例：${et.state} · 版本 ${et.version}`,et.lastError,...peerPaths,...probes].filter(Boolean).join(' ｜ ');
+  if(!running&&et.lastError){
+    $('badge').textContent=latest.recovery?.state==='waiting'?'重试中':'启动失败';
+    $('desktopStatus').textContent=et.lastError;
+  }
   if (!initialized) { populate(latest.config, latest); initialized = true; }
   $('lanAddresses').replaceChildren(...latest.addresses.map(row => { const option = document.createElement('option'); option.value = row.address; option.label = row.name; return option; }));
   const adapterOptions = [Object.assign(document.createElement('option'), {value:'',textContent:'手动填写地址'}), ...latest.addresses.map(row => Object.assign(document.createElement('option'), {value:row.address,textContent:row.name+' · '+row.address}))];
@@ -166,13 +173,42 @@ $('saveOnly').onclick = () => saveSettings(false);
 $('addPeer').onclick = () => {
   const peers = $('peers');
   const values = peers.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
-  peers.value = [...new Set([...values,'tcp://dreamlife.indevs.in:11010'])].join('\n');
+  peers.value = [...new Set([...values,'tcp://dreamlife.indevs.in:11010','tcp://us01.225284.xyz:11010'])].join('\n');
   peers.dispatchEvent(new Event('input'));
   peers.focus();
 };
 $('start').onclick = () => $('settings').requestSubmit();
 $('stop').onclick = () => { if (confirm('停止手机连接？手机将暂时无法远控电脑。')) action(() => call('stop', {}), '连接已停止'); };
 $('stopEt').onclick = () => { if (confirm('停止插件拥有的 EasyTier？使用该组网的手机连接也会断开。')) action(() => call('easytier-stop', {}), '受管 EasyTier 已停止'); };
+const summaryButton=document.createElement('button');
+summaryButton.type='button';
+summaryButton.className='secondary';
+summaryButton.textContent='复制诊断摘要';
+$('exportLogs').parentNode?.append(summaryButton);
+summaryButton.onclick=async()=>{
+  try{
+    const d=await call('diagnostics');
+    await navigator.clipboard.writeText([`Codex LAN ${d.version}`,d.gateway.address||'未监听',
+      `EasyTier ${d.easytier.state}`,d.easytier.lastError,`重试 ${d.recovery.attempts} 次`,
+      ...d.events.slice(-3).map(e=>e.message)].filter(Boolean).join('\n'));
+    feedback('诊断摘要已复制');
+  }catch(error){feedback(error.message,true);}
+};
+$('exportLogs').onclick = async () => {
+  try {
+    const response = await fetch('/api/diagnostics', { headers: { authorization: 'Bearer ' + token } });
+    if (!response.ok) throw Error('诊断日志导出失败');
+    const blob = await response.blob();
+    const disposition = response.headers.get('content-disposition') || '';
+    const filename = /filename="([^"]+)"/.exec(disposition)?.[1] || 'codex-lan-diagnostics.json';
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    feedback('诊断日志已导出，请把文件发给我');
+  } catch (error) { feedback(error.message, true); }
+};
 $('restartAdmin').onclick = () => { if (confirm('请求 Windows 管理员授权以创建内置虚拟网卡？确认 UAC 后会重启插件后台，并重新打开设置页；手机可能短暂断开。')) action(() => call('elevate', {}), '已请求 Windows 管理员授权；请处理系统 UAC 提示'); };
 function pairingNeedsApply() { return settingsDirty || !latest?.gateway.running || mode() !== latest?.gateway.mode || mode() !== latest?.config?.mode; }
 function updatePairButton() {

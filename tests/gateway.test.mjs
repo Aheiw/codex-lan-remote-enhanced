@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import { mkdir, mkdtemp, readFile, writeFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { X509Certificate } from 'node:crypto';
+import { X509Certificate,createHash } from 'node:crypto';
 import { createGateway } from '../server/gateway.mjs';
 import { streamState } from '../server/state-stream.mjs';
 import { DesktopBridge } from '../server/desktop-bridge.mjs';
@@ -22,7 +22,7 @@ import { ComputerFiles } from '../server/computer-files.mjs';
 
 const directory = await mkdtemp(join(tmpdir(), 'codex-lan-tls-'));
 const keytool = process.env.CODEX_LAN_TEST_KEYTOOL || (process.platform === 'win32'
-  ? 'C:\\Program Files\\Android\\Android Studio\\jbr\\bin\\keytool.exe' : 'keytool');
+  ? join(process.env.JAVA_HOME || 'C:\\Program Files\\Android\\Android Studio\\jbr', 'bin', 'keytool.exe') : 'keytool');
 const run = promisify(execFile);
 const pfxPath = join(directory, 'test.p12'), certPath = join(directory, 'test.crt');
 await run(keytool, ['-genkeypair', '-alias', 'test', '-keyalg', 'RSA', '-validity', '2', '-dname', 'CN=localhost', '-ext', 'SAN=ip:127.0.0.1', '-storetype', 'PKCS12', '-keystore', pfxPath, '-storepass', 'test-password'], { windowsHide: true });
@@ -245,6 +245,31 @@ test('negotiated compression and sparse snapshots retain order, repairs and sess
   await f.gateway.revokeDevice(f.gateway.listDevices()[0].id);assert.equal((await f.request('GET','/v1/state?delta=1&after=-1',undefined,headers)).status,401);
 });
 
+test('chunk status, retry after restart, out of order delivery and completion replay',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'gateway-chunks-'));t.after(()=>rm(root,{recursive:true,force:true}));
+  const store=new UploadStore(root);
+  const f=await fixture(t,{uploadStore:store});
+  assert.equal(f.gateway.server.maxConnections,128);
+  const route='/v1/upload/chunk?threadId=allowed-chat&name=chunks.bin&key=chunk-operation-001';
+  const auth={authorization:'Bearer '+await f.pair()};
+  const payload=Buffer.alloc(3*1048576+37,21);
+  const digest=createHash('sha256').update(payload).digest('hex');
+  const send=(offset)=>f.request('POST',route,payload.subarray(offset,offset+1048576),{...auth,
+    'content-type':'application/octet-stream','upload-offset':offset,'upload-length':payload.length,'upload-sha256':digest});
+  const status=async()=> (await f.request('GET',route,undefined,auth)).data;
+  assert.equal((await status()).offset,0);
+  await send(0);
+  assert.equal((await status()).offset,1048576);
+  const restarted=new UploadStore(root);await restarted.ready;
+  store.chunk=restarted.chunk.bind(restarted);
+  await Promise.all([send(2097152),send(1048576)]);
+  assert.equal((await status()).offset,3145728);
+  const result=await send(3145728);
+  assert.equal(result.data.done,true);
+  assert.deepEqual((await send(0)).data.file,result.data.file);
+  assert.deepEqual((await status()).file,result.data.file);
+  assert.deepEqual(await readFile(join(root,result.data.file.id,'chunks.bin')),payload);
+});
 test('uploads require session and chat authorization and resolve server-owned paths before commands',async t=>{
   const root=await mkdtemp(join(tmpdir(),'gateway-uploads-'));t.after(()=>rm(root,{recursive:true,force:true}));
   const uploadStore=new UploadStore(root);await uploadStore.ready;const f=await fixture(t,{uploadStore});
@@ -263,6 +288,10 @@ test('uploads require session and chat authorization and resolve server-owned pa
   assert.equal(received.attachments[0].name,'arbitrary.custom-binary');assert.deepEqual(await readFile(received.attachments[0].path),payload);
   const ref=fileReference(received.attachments[0].path);f.bridge.snapshot=()=>[{id:'allowed-chat',turns:[{timeline:[{files:[ref]}]}]}];
   const downloaded=await f.request('GET','/v1/file?threadId=allowed-chat&id='+ref.id,undefined,{authorization:'Bearer '+token});assert.equal(downloaded.status,200);assert.deepEqual(downloaded.data,payload);
+  const resume=await f.request('GET','/v1/file?threadId=allowed-chat&id='+ref.id,undefined,{authorization:'Bearer '+token,range:'bytes=2-'});
+  assert.equal(resume.status,206);assert.deepEqual(resume.data,payload.subarray(2));
+  const changed=await f.request('GET','/v1/file?threadId=allowed-chat&id='+ref.id,undefined,{authorization:'Bearer '+token,range:'bytes=2-','if-range':'"old"'});
+  assert.equal(changed.status,200);assert.deepEqual(changed.data,payload);
   assert.equal((await f.request('DELETE',route+'&id='+uploaded.data.file.id,undefined,{authorization:'Bearer '+token})).data.removed,false);
 });
 

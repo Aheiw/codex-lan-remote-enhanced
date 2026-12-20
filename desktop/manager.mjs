@@ -17,22 +17,47 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
   let recovery = { state: 'idle', attempts: 0, nextRetryAt: null };
   const cancelRestore = () => { ++restoreGeneration; clearTimeout(restoreTimer); restoreTimer = null; recovery = { state: 'idle', attempts: 0, nextRetryAt: null }; };
   const enqueue = operation => { const pending = mutation.catch(() => {}).then(operation); mutation = pending; return pending; };
-  const record = message => { events.push({ at: new Date().toISOString(), message }); if (events.length > 50) events.shift(); };
-  const status = async () => ({ kind: 'codex-lan-manager', version: desktopVersion, config: await store.public(), addresses: addresses(), gateway: runtime.status(), easytier: easytier.status(), recovery: { ...recovery }, events });
+  const record = message => { events.push({ at: new Date().toISOString(), message:message.slice(0,512) }); if (events.length > 50) events.shift(); };
+  const diagnostics = async () => {
+    const config=await store.public();
+    const {running,mode,address,lanAddress,listeners,maxConnections,obsidian}=runtime.status();
+    const {cidr,listenPort,rpcPort,devName,peers}=config?.easytier||{};
+    return {
+    generatedAt: new Date().toISOString(),
+    version: desktopVersion,
+    config:{mode:config?.mode,port:config?.port,autoStart:config?.autoStart,easytier:{cidr,listenPort,rpcPort,devName,peers}},
+    addresses: addresses(),
+    gateway: {running,mode,address,lanAddress,listeners,maxConnections,obsidian},
+    uploadFailures:runtime.uploadFailures||[],
+    easytier: easytier.diagnostics ? easytier.diagnostics() : easytier.status(),
+    easytierNode: easytier.node ? await easytier.node() : null,
+    recovery: { ...recovery },
+    events,
+    };
+  };
+  const status = async () => ({ kind: 'codex-lan-manager', version: desktopVersion, config: await store.public(), addresses: addresses(), gateway: runtime.status(), easytier: easytier.status(), recovery: { ...recovery }, diagnosticsAvailable: true, events });
   const startConfigured = async () => {
     const saved = await store.load(); if (!saved) throw Error('请先保存连接配置');
     const config = { ...validateConfig(saved, { allowOfflineLan: saved.mode === 'bundled' }), secretCipher: saved.secretCipher };
     if (config.mode === 'bundled') {
       const wasRunning = !!easytier.child;
-      await easytier.start(config);
+      await easytier.start(config,{gatewayAlreadyListening:runtime.active?.config?.port===config.port});
       try {
-        const deadline = Date.now() + 20000;
+        const deadline = Date.now() + 60000;
         while (!addresses().some(row => row.address === config.host)) {
-          if (!easytier.child || Date.now() > deadline) throw Error('内置 EasyTier 未创建虚拟网卡；首次使用可能需要管理员权限，请检查组网参数');
+          if (!easytier.child) {
+            const detail = easytier.status().lastError;
+            throw Error(detail ? `EasyTier 启动失败：${detail}` : '内置 EasyTier 进程已退出；请导出诊断日志查看原因');
+          }
+          if (Date.now() > deadline) throw Error('内置 EasyTier 未创建虚拟网卡；请导出诊断日志检查权限、网卡和节点状态');
           await new Promise(resolve => setTimeout(resolve, 500));
         }
-        await runtime.start(config); easytier.state = '虚拟网卡已建立';
-      } catch (error) { if (!wasRunning) await easytier.stop(); throw error; }
+        await runtime.start(config); easytier.state = '已连接';
+        void easytier.refreshPaths?.();
+      } catch (error) {
+        if(!wasRunning)await easytier.stop();
+        throw error;
+      }
     } else {
       if (easytier.child && runtime.active?.config.mode === 'bundled' && runtime.active.config.host === config.host) throw Error('已有网络不能使用即将停止的内置虚拟地址，请选择其他本机网卡');
       await runtime.start(config); await easytier.stop();
@@ -41,7 +66,10 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
   };
   const start = async () => {
     try { return await startConfigured(); }
-    catch (error) { record('连接启动失败：' + error.message); throw error; }
+    catch (error) {
+      if(!easytier.child){easytier.lastError=error.message;easytier.state='启动失败';}
+      record('连接启动失败：' + error.message); throw error;
+    }
   };
   const restoreAttempt = generation => enqueue(async () => {
     if (closed || generation !== restoreGeneration) return;
@@ -53,8 +81,11 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
       await start();
       if (closed || generation !== restoreGeneration) return;
       recovery = { ...recovery, state: 'ready', nextRetryAt: null };
-    } catch {
+    } catch (error) {
       if (closed || generation !== restoreGeneration) return;
+      if(/缺少 |子网与已有|请修改端口|权限不足|确认 UAC/.test(error.message)){
+        recovery={...recovery,state:'failed',nextRetryAt:null};return;
+      }
       const delay = restoreDelays[Math.min(recovery.attempts - 1, restoreDelays.length - 1)] ?? 30000;
       recovery = { ...recovery, state: 'waiting', nextRetryAt: new Date(Date.now() + delay).toISOString() };
       restoreTimer = setTimeout(() => { restoreTimer = null; void restoreAttempt(generation).catch(() => {}); }, delay);
@@ -62,17 +93,34 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
     }
   });
   const restore = () => { cancelRestore(); return restoreAttempt(restoreGeneration); };
-  // Recover only the managed adapter. Keep LAN and NatPierce clients connected.
-  const needsAdapter = () => !closed && !easytier.child &&
-    runtime.active?.config?.mode === 'bundled' && runtime.active.config.autoStart;
+  // A VPN can remove the virtual address while EasyTier's process remains alive.
+  // Treat that as a failed adapter and rebuild the managed connection.
+  let missingAdapterSince = 0;
+  let lastRoutes='';
+  const needsAdapter = () => {
+    if (closed || runtime.active?.config?.mode !== 'bundled' || runtime.active.config.autoStart !== true) {
+      missingAdapterSince = 0;
+      return false;
+    }
+    const present = addresses().some(row => row.address === runtime.active.config.host);
+    if (present) { missingAdapterSince = 0; return !easytier.child; }
+    if (!missingAdapterSince) missingAdapterSince = Date.now();
+    return Date.now() - missingAdapterSince >= 10000;
+  };
   const adapterTimer = setInterval(() => {
+    if(easytier.child&&easytier.refreshPaths)void easytier.refreshPaths().then(()=>{
+      const routes=(easytier.paths||[]).map(row=>`${row.ipv4||'组网节点'} ${row.route} ${row.transport}`).sort().join('、');
+      if(routes!==lastRoutes){record('组网路径：'+(routes||'等待节点'));lastRoutes=routes;}
+    });
     if (!needsAdapter()) return;
     void enqueue(async () => {
       if (!needsAdapter()) return;
       const saved = await store.load();
       if (!saved?.autoStart || saved.mode !== 'bundled') return;
-      await easytier.start(runtime.active.config);
-      record('已重新启动内置 EasyTier');
+      await runtime.stop();
+      await easytier.stop();
+      record('检测到虚拟网卡中断，正在重建手机连接');
+      void restore();
     }).catch(() => record('内置 EasyTier 恢复失败，稍后重试'));
   }, 15000);
   adapterTimer.unref();
@@ -92,6 +140,17 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
       }
       if (!safeEqual(request.headers.authorization || '', 'Bearer ' + token)) throw fail(401, '请通过插件入口重新打开设置页面');
       if (request.method === 'GET' && url.pathname === '/api/status') { reply(200, await status()); return; }
+      if (request.method === 'GET' && url.pathname === '/api/diagnostics') {
+        const value = JSON.stringify(await diagnostics(), null, 2);
+        response.writeHead(200, {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+          'content-disposition': `attachment; filename="codex-lan-diagnostics-${new Date().toISOString().replace(/[:.]/g, '-')}.json"`,
+          'x-content-type-options': 'nosniff',
+        });
+        response.end(value);
+        return;
+      }
       if (request.method !== 'POST') throw fail(404, '接口不存在');
       if (!request.headers['content-type']?.startsWith('application/json')) throw fail(415, '需要 JSON 请求');
       let size = 0; const chunks = [];
@@ -100,7 +159,14 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
       if (!input || typeof input !== 'object' || Array.isArray(input)) throw fail(400, '配置格式无效');
       const operation = mutation.catch(() => {}).then(async () => {
         if (url.pathname === '/api/config') { const value = await store.save(input); cancelRestore(); await syncAutoStart(root); record('连接配置已保存，点击应用并启动后生效'); return value; }
-        if (url.pathname === '/api/start') { cancelRestore(); return start(); }
+        if (url.pathname === '/api/start') {
+          cancelRestore();
+          try{return await start();}
+          catch(error){
+            if((await store.load())?.autoStart&&!runtime.status().running)void restore();
+            throw error;
+          }
+        }
         if (url.pathname === '/api/stop') { cancelRestore(); await runtime.stop(); await easytier.stop(); record('手机连接服务已停止'); return status(); }
         if (url.pathname === '/api/pairing') {
           if (input.apply === true) {

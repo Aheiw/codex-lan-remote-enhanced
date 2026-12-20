@@ -32,6 +32,7 @@
             <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false" />
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-initiated NatPierce VPN connection for remote access to the selected Codex computer" />
         </service>
+        <receiver android:name=".TransferActions" android:exported="false" />
         <service android:name=".SessionService" android:exported="false" android:foregroundServiceType="remoteMessaging" />
     </application>
 </manifest>

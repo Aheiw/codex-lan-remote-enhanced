@@ -547,7 +547,9 @@ public final class SessionService extends Service {
         String name = nat ? "皎月连" : "EasyTier";
         if (!NetworkSettings.canRestore(this,mode)) {
             owner.uploadNetworkReady();
-            setConnecting(name + " 已暂停 · 点此连接");
+            phase = ConnectionPhase.ERROR;
+            message = name + " 已暂停 · 点此连接";
+            if (!stopped) broadcast();
             return false;
         }
         if (nat ? NatPierceVpnService.releasing() : EasyTierVpnService.releasing()) {
@@ -586,7 +588,9 @@ public final class SessionService extends Service {
             return false;
         }
         if (!canRebuild(owner,epoch,mode)) {
-            setConnecting("等待" + name + "配置或 VPN 授权…");
+            phase = ConnectionPhase.ERROR;
+            message = "等待" + name + "配置或 VPN 授权…";
+            if (!stopped) broadcast();
             return false;
         }
         if (!recovery.claim(now)) {

@@ -529,15 +529,34 @@ final class RemoteApi {
         void update(long received, long total);
     }
     void downloadTo(java.io.File target, String threadId, String id, boolean draft, DownloadProgress progress) throws Exception {
-        String path="/v1/file?threadId="+java.net.URLEncoder.encode(threadId,"UTF-8")+"&id="+java.net.URLEncoder.encode(id,"UTF-8")+(draft?"&draft=1":"");
+        downloadTo(target,threadId,id,draft,progress,"");
+    }
+    void downloadTo(java.io.File target,String threadId,String id,boolean draft,DownloadProgress progress,String suffix)throws Exception{
+        String path="/v1/file?threadId="+java.net.URLEncoder.encode(threadId,"UTF-8")+"&id="+java.net.URLEncoder.encode(id,"UTF-8")+(draft?"&draft=1":"")+suffix;
+        java.io.File marker=new java.io.File(target.getPath()+".etag");
+        String tag=marker.isFile()?new String(java.nio.file.Files.readAllBytes(marker.toPath()),java.nio.charset.StandardCharsets.UTF_8):"";
+        long offset=tag.isEmpty()?0:target.length();
         HttpsURLConnection connection=(HttpsURLConnection)new URL(address+path).openConnection();connections.add(connection);
         try{
             connection.setSSLSocketFactory(socketFactory);connection.setHostnameVerifier(verifier);connection.setInstanceFollowRedirects(false);connection.setConnectTimeout(8000);connection.setReadTimeout(60000);connection.setRequestProperty("Authorization","Bearer "+token);
+            if(offset>0){
+                connection.setRequestProperty("Range","bytes="+offset+"-");
+                connection.setRequestProperty("If-Range",tag);
+            }
             int status=connection.getResponseCode();
-            if(status!=200){try(InputStream input=connection.getErrorStream()){ByteArrayOutputStream bytes=new ByteArrayOutputStream();if(input!=null){byte[] block=new byte[1024];int count;while(bytes.size()<4096&&(count=input.read(block,0,Math.min(block.length,4096-bytes.size())))!=-1)bytes.write(block,0,count);}throw new Exception(new JSONObject(bytes.toString("UTF-8")).optString("error","文件读取失败"));}}
-            long received=0,expected=connection.getContentLengthLong();
-            progress.update(0, expected);
-            try (InputStream input = connection.getInputStream(); java.io.OutputStream output = new java.io.FileOutputStream(target)) {
+            if(status==416){marker.delete();throw new java.io.IOException("下载断点已失效");}
+            if(status==429||status>=500)throw new java.io.IOException("文件服务忙，请稍后重试");
+            if(status!=200&&status!=206)throw new ApiException(status,"文件读取失败 ("+status+")");
+            String responseTag=connection.getHeaderField("ETag");
+            if(status==206&&(!tag.equals(responseTag)||!String.valueOf(connection.getHeaderField("Content-Range")).startsWith("bytes "+offset+"-"))){
+                marker.delete();throw new java.io.IOException("下载断点不匹配");
+            }
+            long received=status==206?offset:0,expected=connection.getContentLengthLong();
+            if(expected>=0)expected+=received;
+            progress.update(received, expected);
+            try (InputStream input = connection.getInputStream(); java.io.OutputStream output = new java.io.FileOutputStream(target,status==206)) {
+                if(responseTag!=null&&!draft)java.nio.file.Files.write(marker.toPath(),responseTag.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                else marker.delete();
                 byte[] block = new byte[65536];
                 int count;
                 while ((count = input.read(block)) != -1) {
@@ -547,7 +566,8 @@ final class RemoteApi {
                     progress.update(received, expected);
                 }
             }
-            if(expected>=0&&received!=expected)throw new Exception("文件下载不完整，请重试");
+            if(expected>=0&&received!=expected)throw new java.io.IOException("文件下载不完整，请重试");
+            marker.delete();
         }finally{connections.remove(connection);connection.disconnect();}
     }
     // Poll, catalog and usage channels are single-use. Retire synchronously so
@@ -653,5 +673,126 @@ final class RemoteApi {
             android.util.Log.w(UPLOAD_LOG_TAG, diagnostic.getMessage());
             throw diagnostic;
         }finally{if(stallWatch!=null)stallWatch.cancel(false);if(connection!=null){connections.remove(connection);connection.disconnect();}}
+    }
+    interface ChunkProgress { void update(long bytes,int retries); }
+    JSONObject uploadResumable(java.io.File file,String thread,String name,String mime,String uploadId,String knownDigest,
+                               long cancellationAtStart,ChunkProgress progress)throws Exception {
+        final int chunkSize=1048576;
+        final long total = file.length();
+        java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+        if(knownDigest.isEmpty())try (InputStream input = new java.io.FileInputStream(file)) {
+            byte[] block = new byte[65536]; int count;
+            while ((count = input.read(block)) != -1) {
+                if(cancellationToken()!=cancellationAtStart)throw new java.io.InterruptedIOException();
+                digest.update(block,0,count);
+            }
+        }
+        final String sha256 = knownDigest.isEmpty()?hexDigest(digest.digest()):knownDigest;
+        String path = "/v1/upload/chunk?threadId=" + java.net.URLEncoder.encode(thread,"UTF-8")
+                    + "&name=" + java.net.URLEncoder.encode(name,"UTF-8")
+                    + "&mime=" + java.net.URLEncoder.encode(mime,"UTF-8")
+                    + "&key=" + java.net.URLEncoder.encode(uploadId,"UTF-8");
+        long offset=0;
+        int retries=0,failures=0,width=1;
+        boolean query=true;
+        var pool=java.util.concurrent.Executors.newFixedThreadPool(2);
+        try(UploadLease ignored=beginUpload()){
+            while(true){
+                if(cancellationToken()!=cancellationAtStart)throw new java.io.InterruptedIOException();
+                try{
+                    if(query){
+                        JSONObject status=call("GET",path,null,null,8000,15000);
+                        if(status.has("digest")&&!sha256.equals(status.optString("digest")))throw new ApiException(409,"文件内容已变化，请重新选择");
+                        if(status.optBoolean("done"))return status.getJSONObject("file");
+                        offset=status.getLong("offset");
+                        if(offset<0||offset>total)throw new java.io.IOException("断点无效");
+                        progress.update(offset,retries);
+                        query=false;
+                    }
+                    long start=System.nanoTime(),before=offset;
+                    java.util.concurrent.atomic.AtomicLong sent=new java.util.concurrent.atomic.AtomicLong(offset);
+                    int retryCount=retries;
+                    java.util.List<java.util.concurrent.Callable<JSONObject>> parts=new java.util.ArrayList<>();
+                    for(int i=0;i<width;i++){
+                        long at=offset+(long)i*chunkSize;
+                        if(i>0&&at>=total)break;
+                        int length=(int)Math.min(chunkSize,total-at);
+                        parts.add(()->sendChunk(file,path,uploadId,sha256,total,at,length,cancellationAtStart,
+                            bytes->progress.update(sent.addAndGet(bytes),retryCount)));
+                    }
+                    for(var result:pool.invokeAll(parts)){
+                        JSONObject value;
+                        try{value=result.get();}catch(java.util.concurrent.ExecutionException error){
+                            if(error.getCause() instanceof Exception cause)throw cause;
+                            throw error;
+                        }
+                        if(value.optBoolean("done"))return value.getJSONObject("file");
+                        offset=Math.max(offset,value.getLong("offset"));
+                    }
+                    if(offset<=before||offset>=total)throw new java.io.IOException("电脑返回了无效上传偏移");
+                    long elapsedMs=Math.max(1,(System.nanoTime()-start)/1000000);
+                    width=(offset-before)*1000/elapsedMs>=128*1024?2:1;
+                    progress.update(offset,retries);
+                    failures=0;
+                }catch(Exception error){
+                    if(cancellationToken()!=cancellationAtStart||error instanceof InterruptedException)throw new java.io.InterruptedIOException();
+                    if(error instanceof ApiException http&&http.status<500&&http.status!=429){
+                        if(http.status==404)return upload(file,thread,name,mime,uploadId,cancellationAtStart,bytes->progress.update(bytes,0));
+                        throw error;
+                    }
+                    if(++failures>4)throw error;
+                    query=true;width=1;progress.update(offset,++retries);
+                    Thread.sleep(500L<< (failures-1));
+                }
+            }
+        }finally{pool.shutdownNow();}
+    }
+    private JSONObject sendChunk(java.io.File file,String path,String uploadId,String sha256,long total,long offset,
+                                 int length,long cancellationAtStart,java.util.function.LongConsumer progress)throws Exception{
+                long started=System.nanoTime();
+                int status=-1;
+                String stage="connect";
+                HttpsURLConnection connection = (HttpsURLConnection)new URL(address + path).openConnection();
+                registerUploadConnection(connection, cancellationAtStart);
+                ScheduledFuture<?> timeout=deadlines.schedule(connection::disconnect,100,java.util.concurrent.TimeUnit.SECONDS);
+                try {
+                    connection.setInstanceFollowRedirects(false);
+                    connection.setSSLSocketFactory(socketFactory); connection.setHostnameVerifier(verifier);
+                    connection.setConnectTimeout(8000); connection.setReadTimeout(90000);
+                    connection.setRequestMethod("POST"); connection.setDoOutput(true);
+                    connection.setFixedLengthStreamingMode(length);
+                    connection.setRequestProperty("Authorization","Bearer "+token);
+                    connection.setRequestProperty("Content-Type","application/octet-stream");
+                    connection.setRequestProperty("Idempotency-Key",uploadId);
+                    connection.setRequestProperty("Upload-Length",String.valueOf(total));
+                    connection.setRequestProperty("Upload-Offset",String.valueOf(offset));
+                    connection.setRequestProperty("Upload-SHA256",sha256);
+                    try (java.io.RandomAccessFile input = new java.io.RandomAccessFile(file,"r");
+                         java.io.OutputStream output = connection.getOutputStream()) {
+                        stage="write";input.seek(offset);
+                        byte[] block = new byte[65536]; int left=length;
+                        while(left>0){
+                            if(cancellationToken()!=cancellationAtStart)throw new java.io.InterruptedIOException();
+                            int count=input.read(block,0,Math.min(block.length,left));
+                            if(count<0)throw new java.io.EOFException();
+                            output.write(block,0,count);left-=count;progress.accept(count);
+                        }
+                    }
+                    stage="response";status=connection.getResponseCode();
+                    InputStream input=status>=400?connection.getErrorStream():connection.getInputStream();
+                    if(input==null)throw new ApiException(status,"电脑未返回上传结果");
+                    ByteArrayOutputStream bytes=new ByteArrayOutputStream();
+                    try(input){byte[] block=new byte[4096];int count;while((count=input.read(block))!=-1)bytes.write(block,0,count);}
+                    if(status!=200)throw uploadError(status,bytes.toString("UTF-8"));
+                    stage="parse";return new JSONObject(bytes.toString("UTF-8"));
+                }catch(Exception failure){
+                    Diagnostics.recordRequest("POST","/v1/upload/chunk",stage,status,requestOutcome(status,failure),(System.nanoTime()-started)/1000000);
+                    throw failure;
+                }finally{timeout.cancel(false);connections.remove(connection);connection.disconnect();}
+    }
+    static String hexDigest(byte[] bytes) {
+        StringBuilder result=new StringBuilder(bytes.length*2);
+        for(byte value:bytes)result.append(String.format(java.util.Locale.ROOT,"%02x",value&255));
+        return result.toString();
     }
 }

@@ -25,6 +25,100 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class RemoteApiUploadIntegrationTest {
+    @Test public void resumeAfterRetryWithParallelChunksAndRangeDownload() throws Exception {
+        Path root=Files.createTempDirectory("remote-transfer-");
+        ExecutorService workers=Executors.newFixedThreadPool(3);
+        SSLServerSocket server=null;
+        try {
+            Path keyPath=root.resolve("test.p12");
+            createKeyStore(keyPath);
+            KeyStore keys=KeyStore.getInstance("PKCS12");
+            char[] password="upload-test-password".toCharArray();
+            try(InputStream input=Files.newInputStream(keyPath)){keys.load(input,password);}
+            KeyManagerFactory manager=KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            manager.init(keys,password);
+            SSLContext tls=SSLContext.getInstance("TLS");
+            tls.init(manager.getKeyManagers(),null,null);
+            server=(SSLServerSocket)tls.getServerSocketFactory().createServerSocket(0,4,java.net.InetAddress.getByName("127.0.0.1"));
+            SSLServerSocket listener=server;
+            int chunk=1048576;
+            byte[] original=new byte[3*chunk+91];
+            new java.util.Random(37).nextBytes(original);
+            byte[] received=new byte[original.length];
+            System.arraycopy(original,0,received,0,chunk);
+            var failed=new java.util.concurrent.atomic.AtomicBoolean();
+            var offsets=java.util.concurrent.ConcurrentHashMap.<Integer>newKeySet();
+            var lastChunk=new java.util.concurrent.CountDownLatch(1);
+            Future<?> requests=workers.submit(()->{
+                for(int index=0;index<7;index++){
+                    SSLSocket client=(SSLSocket)listener.accept();
+                    workers.submit(()->{
+                try(client){
+                    client.setSoTimeout(10000);
+                    InputStream input=client.getInputStream();
+                    OutputStream output=client.getOutputStream();
+                    String request=readHttpLine(input);
+                    var headers=new java.util.TreeMap<String,String>(String.CASE_INSENSITIVE_ORDER);
+                    for(String line;!(line=readHttpLine(input)).isEmpty();){
+                        int cut=line.indexOf(':');headers.put(line.substring(0,cut),line.substring(cut+1).trim());
+                    }
+                    if(request.startsWith("GET /v1/file?")){
+                        assertEquals("bytes=50-",headers.get("Range"));
+                        assertEquals("\"part\"",headers.get("If-Range"));
+                        output.write(("HTTP/1.1 206 Partial Content\r\nETag: \"part\"\r\nContent-Range: bytes 50-"+
+                            (original.length-1)+"/"+original.length+"\r\nContent-Length: "+(original.length-50)+
+                            "\r\nConnection: close\r\n\r\n").getBytes());
+                        output.write(original,50,original.length-50);
+                        output.flush();return null;
+                    }
+                    String reply="{\"offset\":"+chunk+"}";
+                    int code=200;
+                    if(request.startsWith("POST ")){
+                        int offset=Integer.parseInt(headers.get("Upload-Offset"));
+                        byte[] bytes=input.readNBytes(Integer.parseInt(headers.get("Content-Length")));
+                        if(!failed.getAndSet(true)){code=503;reply="{\"error\":\"busy\"}";}
+                        else{
+                            offsets.add(offset);
+                            System.arraycopy(bytes,0,received,offset,bytes.length);
+                            if(offset==3*chunk)lastChunk.countDown();
+                            if(offset==2*chunk){
+                                try{lastChunk.await(3,TimeUnit.SECONDS);}catch(InterruptedException e){throw new java.io.IOException(e);}
+                                reply="{\"done\":true,\"file\":{\"id\":\"done\"}}";
+                            }else reply="{\"offset\":"+(2*chunk)+"}";
+                        }
+                    }
+                    byte[] bytes=reply.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    output.write(("HTTP/1.1 "+code+" Result\r\nContent-Type: application/json\r\nContent-Length: "+
+                        bytes.length+"\r\nConnection: close\r\n\r\n").getBytes());
+                    output.write(bytes);output.flush();
+                }
+                return null;
+                    });
+                }
+                return null;
+            });
+            String pin=hex(MessageDigest.getInstance("SHA-256").digest(keys.getCertificate("upload-test").getEncoded()));
+            RemoteApi api=new RemoteApi("https://127.0.0.1:"+server.getLocalPort(),pin,"test");
+            Path source=Files.write(root.resolve("source.bin"),original);
+            var retryCount=new java.util.concurrent.atomic.AtomicInteger();
+            JSONObject receipt=api.uploadResumable(source.toFile(),"chat","file.bin","application/octet-stream",
+                "integration-file-001","",api.cancellationToken(),(bytes,retries)->retryCount.set(retries));
+            assertEquals("done",receipt.getString("id"));
+            assertEquals(1,retryCount.get());
+            assertFalse(offsets.contains(0));
+            assertArrayEquals(original,received);
+            assertFalse(api.hasActiveUploads());
+            Path target=Files.write(root.resolve("download.part"),java.util.Arrays.copyOf(original,50));
+            Files.write(root.resolve("download.part.etag"),"\"part\"".getBytes());
+            api.downloadTo(target.toFile(),"chat","file");
+            requests.get(5,TimeUnit.SECONDS);
+            assertArrayEquals(original,Files.readAllBytes(target));
+            assertFalse(Files.exists(root.resolve("download.part.etag")));
+        }finally{
+            if(server!=null)server.close();workers.shutdownNow();
+            try(var files=Files.walk(root)){for(Path file:files.sorted(Comparator.reverseOrder()).toArray(Path[]::new))Files.deleteIfExists(file);}
+        }
+    }
     @Test public void uploadSendsOriginalBytesOverPinnedTlsAndReadsDesktopReceipt() throws Exception {
         Path root = Files.createTempDirectory("remote-api-upload-test-");
         ExecutorService serverWorker = Executors.newSingleThreadExecutor();

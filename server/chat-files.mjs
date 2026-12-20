@@ -81,6 +81,19 @@ export function messageFiles(value='', content=[]) {
 export function findChatFile(thread,id) {
   for(const turn of thread?.turns||[])for(const row of turn.timeline||[])for(const file of row.files||[])if(file.id===id)return file;
 }
+export async function htmlAsset(reference,cwd,asset){
+  const reject=()=>{throw Object.assign(Error('预览资源不在页面目录中'),{status:403});};
+  if(!reference||!/^.+\.html?$/i.test(reference.name)||reference.uploadId||
+      !/\.(?:css|js|mjs|png|jpg|jpeg|webp|gif|svg|ico|woff2?|ttf|avif)$/i.test(asset)||
+      /[\\:\x00-\x1f]/.test(asset)||asset.split('/').some(part=>!part||part.startsWith('.')))reject();
+  const target=path.isAbsolute(reference.path)?reference.path:cwd?path.resolve(cwd,reference.path):null;
+  if(!target||forbidden.test(target))reject();
+  const root=path.dirname(await realpath(target));
+  const resolved=await realpath(path.join(root,asset)).catch(()=>null);
+  if(!resolved||forbidden.test(resolved)||!resolved.startsWith(root+path.sep)||
+      path.relative(root,resolved).replaceAll('\\','/').toLowerCase()!==asset.toLowerCase())reject();
+  return {path:resolved,name:path.basename(resolved)};
+}
 export async function openChatFile(reference,cwd) {
   if(!reference)throw Object.assign(Error('文件不在此聊天的可查看范围内'),{status:403});
   if(reference.kind==='directory')throw Object.assign(Error('电脑文件夹仅提供路径引用'),{status:403});

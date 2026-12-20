@@ -8,6 +8,7 @@
     [string]$SigningKey,
     [string]$MavenRepository,
     [string]$NatPierceApk,
+    [string]$LiveSyncCertificate,
     [ValidatePattern('^\.[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*$')][string]$ApplicationIdSuffix = '.render',
     [ValidateSet('arm64-v8a','x86_64')][string]$Abi = 'arm64-v8a',
     [switch]$Offline,
@@ -60,6 +61,18 @@ $taskArgs = @('-p',(Join-Path $taskRoot 'android'),'--project-cache-dir',(Join-P
     ('-PcodexTestAbi=' + $Abi),
     ('-Pandroid.aapt2FromMavenOverride=' + (Join-Path $SdkPath 'build-tools\36.0.0\aapt2.exe').Replace('\','/')))
 if ($Offline) { $taskArgs += '--offline' }
+if ($LiveSyncCertificate) {
+    $certificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new(
+        [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $LiveSyncCertificate).Path))
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try {
+        $syncPin = ([BitConverter]::ToString($hasher.ComputeHash($certificate.RawData))).Replace('-', '').ToLowerInvariant()
+        $taskArgs += "-PliveSyncCertificate=$syncPin"
+    } finally {
+        $certificate.Dispose()
+        $hasher.Dispose()
+    }
+}
 if ($NatPierceApk) {
     if (-not (Test-Path -LiteralPath $NatPierceApk -PathType Leaf)) { throw '请用 -NatPierceApk 指定已下载的皎月连官方 v1.06 APK' }
     if ((Get-FileHash -LiteralPath $NatPierceApk -Algorithm SHA256).Hash -ne 'CB59EE0A67E1866CE4C2F09559AF1AFDA7848754363F7131FE3650DF4AC6FF39') { throw '皎月连 APK 不符合已核验的官方 v1.06 哈希' }
@@ -97,6 +110,13 @@ $taskAppGradle = [IO.File]::ReadAllText((Join-Path $taskRoot 'android\app\build.
 $taskVersion = [regex]::Match($taskAppGradle, "versionName\s+'([0-9A-Za-z.-]+)'").Groups[1].Value
 if (-not $taskVersion) { throw '无法读取 Android 版本号' }
 $taskVariant = if ($NatPierceApk) { '-full' } else { '' }
+if ($LiveSyncCertificate) {
+    $resources = & (Join-Path $SdkPath 'build-tools\36.0.0\aapt2.exe') dump resources $taskPreviousApk
+    if ($LASTEXITCODE -ne 0 -or ($resources -join "`n") -notmatch ('string/live_sync_certificate\s*\(\) "' + $syncPin + '"')) {
+        throw 'APK 未包含指定的 LiveSync 证书指纹'
+    }
+    $taskVariant += '-livesync'
+}
 $taskArchitecture = if ($Abi -eq 'arm64-v8a') { 'arm64' } else { $Abi }
 $taskTestVariant = switch ($ApplicationIdSuffix) {
     '.render' { '' }

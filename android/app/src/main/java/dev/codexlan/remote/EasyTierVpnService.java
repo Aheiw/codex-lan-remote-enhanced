@@ -156,7 +156,7 @@ public final class EasyTierVpnService extends VpnService {
         });
         worker.shutdown();
     }
-    @Override public void onRevoke(){if(!stopping)NetworkSettings.pauseVpn(this,"easytier");stopNetwork(Status.ERROR, "VPN 授权已撤销");}
+    @Override public void onRevoke(){stopNetwork(Status.ERROR, "VPN 授权已撤销");}
     @Override public void onDestroy(){
         if (status == Status.CONNECTED || status == Status.CONNECTING) stopNetwork(Status.DISCONNECTED, "已断开");
         else stopNetwork(status, state);

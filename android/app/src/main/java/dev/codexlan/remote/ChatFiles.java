@@ -13,6 +13,7 @@ import java.util.concurrent.*;
 
 /** Lazy native previews; file traffic has its own pool and cancellation channel. */
 final class ChatFiles {
+    private static final int HTML_PREVIEW_LIMIT=8*1024*1024;
     private final Activity activity;
     private final android.util.LruCache<String, Bitmap> sentThumbnails = new android.util.LruCache<>(48);
     void rememberThumbnail(String uploadId, Bitmap thumbnail) {
@@ -21,6 +22,20 @@ final class ChatFiles {
     private final ExecutorService worker=Executors.newFixedThreadPool(2);
     private final java.util.Set<RemoteApi> channels=ConcurrentHashMap.newKeySet();
     private static final class Transfer implements RemoteApi.DownloadProgress {
+        volatile RemoteApi channel;
+        volatile boolean canceled;
+        volatile int retries;
+        TransferActions.Task notice;
+        void toggle(){
+            notice.pause(!notice.paused);
+            RemoteApi api=channel;
+            if(notice.paused&&api!=null)CompletableFuture.runAsync(api::cancel);
+        }
+        void cancel(){
+            canceled=true;
+            RemoteApi api=channel;
+            if(api!=null)CompletableFuture.runAsync(api::cancel);
+        }
         volatile long received;
         volatile long total = -1;
         CompletableFuture<File> result;
@@ -28,10 +43,26 @@ final class ChatFiles {
         public void update(long bytes, long expected) {
             total = expected;
             received = bytes;
+            notice.progress(bytes,expected,retries);
         }
     }
     private final java.util.Map<String, Transfer> loading = new ConcurrentHashMap<>();
-    private boolean closed;
+    private volatile boolean closed;
+    private String restoredAddress="";
+    private volatile RemoteApi currentApi;
+    void resumeDownloads(RemoteApi api){
+        currentApi=api;
+        if(api==null||closed||restoredAddress.equals(api.fingerprint+api.address))return;
+        restoredAddress=api.fingerprint+api.address;
+        SharedPreferences queue=activity.getSharedPreferences("pending-downloads",Context.MODE_PRIVATE);
+        for(var entry:queue.getAll().entrySet()){
+            try{
+                JSONObject row=new JSONObject((String)entry.getValue());
+                if(!api.fingerprint.equals(row.getString("fingerprint"))||row.optBoolean("paused"))continue;
+                transfer(api,row.getString("chat"),row);
+            }catch(Exception invalid){queue.edit().remove(entry.getKey()).apply();}
+        }
+    }
     ChatFiles(Activity activity){this.activity=activity;}
     private int dp(int value){return Math.round(value*activity.getResources().getDisplayMetrics().density);}
     private TextView label(String value,int size){TextView text=new TextView(activity);text.setText(value);text.setTextSize(size);text.setTextColor(UiPalette.of(activity).foreground);return text;}
@@ -49,6 +80,33 @@ final class ChatFiles {
                 if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(activity, "路径已复制", Toast.LENGTH_SHORT).show();
             }).show();
     }
+    void downloadSelection(RemoteApi api,String chat,java.util.Collection<JSONObject> rows){
+        if(rows.size()==1&&!rows.iterator().next().optBoolean("directory")){
+            try{openLink(api,chat,new JSONObject(rows.iterator().next().toString()).put("computer",true));}
+            catch(Exception e){error(e);}
+            return;
+        }
+        RemoteApi channel=api.readChannel();channels.add(channel);
+        String id=java.util.UUID.randomUUID().toString();
+        Transfer task=new Transfer();task.channel=channel;
+        task.notice=new TransferActions.Task(activity,id,"下载 · 文件夹",task::toggle,task::cancel);
+        Dialog progress=fileDialog("电脑文件.zip",task,null);
+        worker.execute(()->{
+            File root=new File(activity.getCacheDir(),"previews");root.mkdirs();
+            File zip=new File(root,hash(id)+"-电脑文件.zip");
+            try{
+                for(;;){
+                    if(closed||task.canceled)throw new InterruptedIOException();
+                    if(task.notice.paused){Thread.sleep(200);continue;}
+                    try{FolderTransfer.fetch(channel,chat,rows,zip,()->closed||task.canceled||task.notice.paused);break;}
+                    catch(Exception e){if(!task.notice.paused)throw e;}
+                }
+                task.notice.finish("完成");ui(()->save(zip));
+            }catch(Exception e){
+                zip.delete();task.notice.finish(task.canceled?"取消":"失败");if(!task.canceled)error(e);
+            }finally{channels.remove(channel);channel.cancel();ui(progress::dismiss);}
+        });
+    }
     void openLink(RemoteApi api, String chat, JSONObject ref) {
         if ("directory".equals(ref.optString("kind"))) { showFolder(ref); return; }
         Transfer transfer = transfer(api, chat, ref);
@@ -56,8 +114,11 @@ final class ChatFiles {
         transfer.result.whenComplete((local, failure) -> ui(() -> {
             boolean showPreview = progress.isShowing();
             progress.dismiss();
-            if (failure != null) error(failure);
-            else if (showPreview) preview(local, ref);
+            if(transfer.canceled)return;
+            if (failure != null) new AlertDialog.Builder(activity).setTitle("下载失败")
+                .setMessage(failure.getCause()==null?"连接已中断":failure.getCause().getMessage())
+                .setPositiveButton("重试",(d,w)->openLink(api,chat,ref)).setNegativeButton("关闭",null).show();
+            else if (showPreview) preview(local, ref,api,chat);
             else Toast.makeText(activity, "已缓存，再次点击链接即可打开", Toast.LENGTH_SHORT).show();
         }));
     }
@@ -107,12 +168,13 @@ final class ChatFiles {
                     if (!dialog.isShowing()) return;
                     long bytes = transfer.received;
                     long total = transfer.total;
-                    bar.setIndeterminate(total <= 0);
+                    bar.setIndeterminate(total <= 0&&!transfer.notice.paused);
+                    title.setText(transfer.notice.paused?"已暂停":"正在下载文件");
                     if (total > 0) {
                         int value = (int) Math.min(1000, bytes * 1000.0 / total);
                         bar.setProgress(value);
                         percent.setText((value / 10) + "%");
-                        size.setText(formatSize(bytes) + " / " + formatSize(total));
+                        size.setText(formatSize(bytes) + " / " + formatSize(total)+"\n"+transfer.notice.label);
                     } else if (bytes > 0) {
                         size.setText("已下载 " + formatSize(bytes));
                     }
@@ -124,6 +186,12 @@ final class ChatFiles {
             Button background = kit.secondaryButton("后台下载");
             background.setOnClickListener(v -> dialog.dismiss());
             card.addView(background);
+            Button toggle=kit.secondaryButton(transfer.notice.paused?"继续":"暂停");
+            toggle.setOnClickListener(v->{transfer.notice.toggle.run();toggle.setText(transfer.notice.paused?"继续":"暂停");});
+            card.addView(toggle);
+            Button cancel=kit.secondaryButton("取消下载");
+            cancel.setOnClickListener(v->{transfer.notice.cancel.run();dialog.dismiss();});
+            card.addView(cancel);
         } else {
             Button open = kit.button("打开安装包");
             open.setOnClickListener(v -> { dialog.dismiss(); external(apk); });
@@ -300,10 +368,31 @@ final class ChatFiles {
         String key=api.fingerprint+":"+chat+":"+ref.optString("id");final String filename=hash(key)+"-"+name;
         Transfer transfer = loading.computeIfAbsent(key, k -> {
             Transfer task = new Transfer();
+            SharedPreferences queue=activity.getSharedPreferences("pending-downloads",Context.MODE_PRIVATE);
+            String job=hash(key);
+            java.util.function.Consumer<Boolean> persist=paused->{
+                if(ref.optBoolean("computer"))return;
+                try{
+                    JSONObject row=new JSONObject().put("chat",chat).put("fingerprint",api.fingerprint)
+                        .put("id",ref.optString("id")).put("name",ref.optString("name")).put("paused",paused);
+                    queue.edit().putString(job,row.toString()).apply();
+                }catch(Exception ignored){}
+            };
+            persist.accept(false);
+            task.notice=new TransferActions.Task(activity,job,"下载 · "+ref.optString("name"),()->{
+                task.toggle();persist.accept(task.notice.paused);
+            },()->{task.cancel();queue.edit().remove(job).apply();});
             task.result = CompletableFuture.supplyAsync(() -> download(api, chat, ref, filename, task), worker);
+            task.result.whenComplete((file,failure)->{
+                if(file!=null||task.canceled||failure!=null&&failure.getCause() instanceof RemoteApi.ApiException)
+                    queue.edit().remove(job).apply();
+            });
             return task;
         });
-        transfer.result.whenComplete((value, error) -> loading.remove(key, transfer));
+        transfer.result.whenComplete((value, error) -> {
+            loading.remove(key, transfer);
+            transfer.notice.finish(transfer.canceled?"取消":error==null?"完成":"失败");
+        });
         return transfer;
     }
     private File download(RemoteApi api, String chat, JSONObject ref, String filename, Transfer task) {
@@ -311,22 +400,56 @@ final class ChatFiles {
             try{
                 File root=new File(activity.getCacheDir(),"previews");if(!root.isDirectory()&&!root.mkdirs()&&!root.isDirectory())throw new IOException("无法建立文件缓存");
                 File local=new File(root,filename);if(local.isFile()&&System.currentTimeMillis()-local.lastModified()<60000)return local;
-                File temporary=File.createTempFile("preview-",".tmp",root);
+                File parts=new File(activity.getFilesDir(),"download-parts");parts.mkdirs();
+                File temporary=new File(parts,hash(filename)+".part");
+                task.channel=channel;
                 try {
-                    channel.downloadTo(temporary, chat, ref.optString("id"), false, task);
+                    for(;;){
+                        if(closed||task.canceled)throw new InterruptedIOException();
+                        if(task.notice.paused){Thread.sleep(200);continue;}
+                        try{
+                            RemoteApi latest=currentApi;
+                            if(latest!=null&&latest.fingerprint.equals(api.fingerprint)&&!latest.address.equals(channel.address)){
+                                channels.remove(channel);channel.cancel();channel=latest.readChannel();channels.add(channel);task.channel=channel;
+                            }
+                            channel.downloadTo(temporary,chat,ref.optString("id"),false,task,ref.optBoolean("computer")?"&computer=1":"");
+                            if(task.canceled)throw new InterruptedIOException();
+                            break;
+                        }catch(IOException failure){
+                            if(task.canceled||closed)throw failure;
+                            if(task.notice.paused)continue;
+                            if(++task.retries>6)throw failure;
+                            task.notice.show("等待网络恢复 · 重试 "+task.retries,0,false);
+                            Thread.sleep(Math.min(8000,500L<<task.retries));
+                        }
+                    }
                     if(!temporary.renameTo(local))throw new IOException("保存预览失败");
                 } catch(Exception downloadError) {
                     if (!filename.toLowerCase(java.util.Locale.ROOT).endsWith(".apk") && !(downloadError instanceof InterruptedIOException)
                         && local.isFile() && local.length()>0) return local;
                     throw downloadError;
-                } finally { temporary.delete(); }
+                } finally {
+                    if(task.canceled){temporary.delete();new File(temporary+".etag").delete();}
+                    task.channel=null;
+                }
                 File[] old=root.listFiles((dir,entry)->!entry.endsWith(".tmp"));if(old!=null){java.util.Arrays.sort(old,java.util.Comparator.comparingLong(File::lastModified).reversed());long total=0;for(int i=0;i<old.length;i++){total+=old[i].length();if(!old[i].equals(local)&&(i>=48||total>96L*1024*1024))old[i].delete();}}
                 return local;
             }catch(Exception e){throw new CompletionException(e);}finally{channels.remove(channel);channel.cancel();}
     }
     private static String hash(String key){try{byte[] bytes=java.security.MessageDigest.getInstance("SHA-256").digest(key.getBytes(StandardCharsets.UTF_8));StringBuilder out=new StringBuilder();for(byte b:bytes)out.append(String.format(java.util.Locale.ROOT,"%02x",b&255));return out.toString();}catch(Exception e){throw new IllegalStateException(e);}}
     static Bitmap decode(File file,int edge){BitmapFactory.Options options=new BitmapFactory.Options();options.inJustDecodeBounds=true;BitmapFactory.decodeFile(file.getPath(),options);if(options.outWidth<1||options.outHeight<1)return null;options.inSampleSize=1;while(Math.max(options.outWidth,options.outHeight)/options.inSampleSize>edge)options.inSampleSize*=2;options.inJustDecodeBounds=false;return BitmapFactory.decodeFile(file.getPath(),options);}
-    private void preview(File local,JSONObject ref){
+    void openDraft(File draft,String name){
+        worker.execute(()->{
+            try{
+                File root=new File(activity.getCacheDir(),"previews");root.mkdirs();
+                File local=new File(root,hash(draft.getName())+"-"+name.replaceAll("[/\\\\]","_"));
+                java.nio.file.Files.copy(draft.toPath(),local.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                JSONObject ref=new JSONObject().put("name",name).put("kind","text");
+                ui(()->preview(local,ref,null,""));
+            }catch(Exception error){error(error);}
+        });
+    }
+    private void preview(File local,JSONObject ref,RemoteApi api,String chat){
         String kind=ref.optString("kind"),name=ref.optString("name");
         String lower=name.toLowerCase(java.util.Locale.ROOT);
         String extension=lower.contains(".")?lower.substring(lower.lastIndexOf('.')+1):"";
@@ -338,7 +461,8 @@ final class ChatFiles {
         if(lower.endsWith(".docx")||lower.endsWith(".doc")){worker.execute(()->{try{String value=WordContent.preview(local);ui(()->office(local,value));}catch(Exception e){ui(()->document(local,"此 Word 文档暂时无法预览，可从左上角菜单选择其他应用打开。",false));}});return;}
         if(lower.endsWith(".md")||lower.endsWith(".markdown")||lower.endsWith(".svg")||lower.endsWith(".mmd")||lower.endsWith(".mermaid")){worker.execute(()->{try{String value=DocumentContent.text(local);String rendered=lower.endsWith(".svg")?"```svg\n"+value+"\n```":lower.endsWith(".mmd")||lower.endsWith(".mermaid")?"```mermaid\n"+value+"\n```":value;ui(()->markdown(local,rendered));}catch(Exception e){error(e);}});return;}
         if("image".equals(kind)){worker.execute(()->{try{Bitmap bitmap=decode(local,2400);if(bitmap==null)throw new IOException("图片格式暂不支持");ui(()->imagePreview(local,bitmap,null,null));}catch(Exception e){error(e);}});}
-        else if("text".equals(kind))worker.execute(()->{try{String value=DocumentContent.text(local);ui(()->{if(extension.equals("html")||extension.equals("htm"))document(local,android.text.Html.fromHtml(value,android.text.Html.FROM_HTML_MODE_COMPACT).toString(),false);else document(local,value,false);});}catch(Exception e){ui(()->document(local,"文件内容过大，可从左上角菜单保存或使用其他应用打开。",false));}});
+        else if(extension.equals("html")||extension.equals("htm"))worker.execute(()->{try{String source=DocumentContent.text(local,HTML_PREVIEW_LIMIT);ui(()->html(local,source,api,chat,ref.optString("id")));}catch(Exception e){ui(()->document(local,"HTML 文件过大或无法预览，可从左上角菜单选择其他应用打开。",false));}});
+        else if("text".equals(kind))worker.execute(()->{try{String value=DocumentContent.text(local);ui(()->document(local,value,false));}catch(Exception e){ui(()->document(local,"文件内容过大，可从左上角菜单保存或使用其他应用打开。",false));}});
         else if(name.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf"))pdf(local,name);
         else document(local,"文件已读取，可从左上角菜单保存到本地或使用其他应用打开。",false);
     }
@@ -439,7 +563,7 @@ final class ChatFiles {
         if("application/octet-stream".equals(type)&&local.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".md"))type="text/markdown";
         Intent intent=new Intent(Intent.ACTION_SEND).setType(type).putExtra(Intent.EXTRA_STREAM,uri).putExtra(Intent.EXTRA_SUBJECT,title).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         intent.setClipData(ClipData.newRawUri(title,uri));
-        try{activity.startActivity(Intent.createChooser(intent,"分享会话"));}catch(ActivityNotFoundException e){Toast.makeText(activity,"手机未找到可分享的应用",Toast.LENGTH_LONG).show();}
+        try{activity.startActivity(Intent.createChooser(intent,title));}catch(ActivityNotFoundException e){Toast.makeText(activity,"手机未找到可分享的应用",Toast.LENGTH_LONG).show();}
     }
     void remoteImage(String address){
         Toast.makeText(activity,"正在加载图片…",Toast.LENGTH_SHORT).show();
@@ -473,6 +597,70 @@ final class ChatFiles {
             +"pre{overflow-x:auto;padding:14px;border-radius:12px;background:"+(p.dark?"#191d1a":"#eef2ef")+";white-space:pre;font:13px/1.65 monospace}code{font-family:monospace}p code,td code,th code{padding:2px 4px;border-radius:4px;background:"+(p.dark?"#353b36":"#e9efeb")+"}pre code{padding:0;background:none}blockquote{margin:10px 0;border-left:3px solid "+border+";padding:4px 12px;color:"+(p.dark?"#b6bfb8":"#606b63")+"}.gap{height:6px}.list{padding-left:10px}.link{color:"+(p.dark?"#a8d4b6":"#245840")+"}.fraction{display:inline-flex;vertical-align:middle;flex-direction:column;text-align:center;line-height:1.3;padding:0 3px}.fraction>span:first-child{border-bottom:1px solid currentColor}.prose{white-space:pre-wrap;font:inherit}section{border:1px solid "+border+";border-radius:16px;padding:14px;margin:12px 0}caption{font-size:12px;caption-side:bottom;padding:10px}sup,sub{font-size:75%}</style></head><body>"+body+"</body></html>";
         web.loadDataWithBaseURL(null,html,"text/html","UTF-8",null);
         previewCard(local,web,previewWidth(),(int)(activity.getResources().getDisplayMetrics().heightPixels*.72f),()->{
+            web.stopLoading();
+            if(web.getParent() instanceof ViewGroup parent)parent.removeView(web);
+            web.destroy();
+        });
+    }
+    private void html(File local,String source,RemoteApi api,String chat,String id){
+        UiPalette palette=UiPalette.of(activity);
+        android.webkit.WebView web=new android.webkit.WebView(activity);
+        android.webkit.WebSettings settings=web.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setBlockNetworkLoads(false);
+        settings.setBlockNetworkImage(false);
+        settings.setCacheMode(android.webkit.WebSettings.LOAD_NO_CACHE);
+        settings.setMixedContentMode(android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        settings.setBuiltInZoomControls(true);
+        settings.setDisplayZoomControls(false);
+        settings.setSupportZoom(true);
+        web.setBackgroundColor(palette.dark?Color.rgb(35,35,35):Color.rgb(250,251,250));
+        String host="preview-"+hash(local.getName()).substring(0,24)+".invalid";
+        RemoteApi assets=api==null?null:api.readChannel();
+        if(assets!=null)channels.add(assets);
+        web.setWebViewClient(new android.webkit.WebViewClient(){
+            @Override public android.webkit.WebResourceResponse shouldInterceptRequest(android.webkit.WebView view,android.webkit.WebResourceRequest request){
+                Uri uri=request.getUrl();
+                if(!host.equals(uri.getHost()))return null;
+                File temp=null;
+                try{
+                    if(assets==null||uri.getPath()==null||uri.getPath().length()<2)throw new IOException();
+                    String path=uri.getPath().substring(1);
+                    temp=File.createTempFile("html-asset-",".tmp",activity.getCacheDir());
+                    assets.downloadTo(temp,chat,id,false,(n,total)->{},"&asset="+java.net.URLEncoder.encode(path,"UTF-8"));
+                    String ext=path.substring(path.lastIndexOf('.')+1).toLowerCase(java.util.Locale.ROOT);
+                    String type=switch(ext){
+                        case "js","mjs" -> "text/javascript";
+                        case "css" -> "text/css";
+                        case "svg" -> "image/svg+xml";
+                        default -> android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                    };
+                    return new android.webkit.WebResourceResponse(type,"UTF-8",new FileInputStream(temp));
+                }catch(Exception e){return new android.webkit.WebResourceResponse("text/plain","UTF-8",null);}
+                finally{if(temp!=null){temp.delete();new File(temp+".etag").delete();}}
+            }
+            @Override public boolean shouldOverrideUrlLoading(android.webkit.WebView view,android.webkit.WebResourceRequest request){
+                if(request==null||!request.isForMainFrame())return false;
+                String scheme=request.getUrl().getScheme();
+                if(host.equals(request.getUrl().getHost()))return false;
+                if("http".equalsIgnoreCase(scheme)||"https".equalsIgnoreCase(scheme)||"mailto".equalsIgnoreCase(scheme)){
+                    try{activity.startActivity(new Intent(Intent.ACTION_VIEW,request.getUrl()));}catch(ActivityNotFoundException ignored){}
+                    return true;
+                }
+                return false;
+            }
+            @Override public boolean shouldOverrideUrlLoading(android.webkit.WebView view,String url){
+                try{activity.startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(url)));}catch(ActivityNotFoundException ignored){}
+                return true;
+            }
+        });
+        String base="https://"+host+"/";
+        web.loadDataWithBaseURL(base,source,"text/html","UTF-8",null);
+        previewCard(local,web,previewWidth(),(int)(activity.getResources().getDisplayMetrics().heightPixels*.72f),()->{
+            if(assets!=null){channels.remove(assets);CompletableFuture.runAsync(assets::cancel);}
             web.stopLoading();
             if(web.getParent() instanceof ViewGroup parent)parent.removeView(web);
             web.destroy();
@@ -529,11 +717,27 @@ final class ChatFiles {
     boolean saveResult(int request,int result,Intent data){
         if(request!=208)return false;String name=activity.getSharedPreferences("previewExport",Context.MODE_PRIVATE).getString("file","");activity.getSharedPreferences("previewExport",Context.MODE_PRIVATE).edit().remove("file").apply();
         if(result!=Activity.RESULT_OK||data==null||data.getData()==null)return true;Uri target=data.getData();
-        worker.execute(()->{try{File root=new File(activity.getCacheDir(),"previews"),source=new File(root,name);if(!source.getCanonicalFile().getParentFile().equals(root.getCanonicalFile())||!source.isFile())throw new IOException("缓存已移除，请重新打开文件后保存");try(InputStream input=new FileInputStream(source);OutputStream output=activity.getContentResolver().openOutputStream(target,"w")){if(output==null)throw new IOException("无法写入所选位置");byte[] bytes=new byte[16384];int n;while((n=input.read(bytes))!=-1)output.write(bytes,0,n);}ui(()->Toast.makeText(activity,"已保存到所选位置",Toast.LENGTH_SHORT).show());}catch(Exception e){error(e);}});return true;
+        worker.execute(()->{try{File root=new File(activity.getCacheDir(),"previews"),source=new File(root,name);if(!source.getCanonicalFile().getParentFile().equals(root.getCanonicalFile())||!source.isFile())throw new IOException("缓存已移除，请重新打开文件后保存");try(InputStream input=new FileInputStream(source);OutputStream output=activity.getContentResolver().openOutputStream(target,"w")){if(output==null)throw new IOException("无法写入所选位置");byte[] bytes=new byte[16384];int n;while((n=input.read(bytes))!=-1)output.write(bytes,0,n);}ui(()->saved(target));}catch(Exception e){error(e);}});return true;
+    }
+    private void saved(Uri target){
+        new AlertDialog.Builder(activity).setTitle("文件已保存").setPositiveButton("完成",null)
+            .setNeutralButton("打开所在文件夹",(d,w)->{
+                try{
+                    String id=android.provider.DocumentsContract.getDocumentId(target);
+                    int slash=id.lastIndexOf('/');
+                    if(slash<0)throw new IllegalArgumentException();
+                    Uri folder=android.provider.DocumentsContract.buildDocumentUri(target.getAuthority(),id.substring(0,slash));
+                    activity.startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(folder,"vnd.android.document/directory")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+                }catch(Exception unavailable){
+                    try{activity.startActivity(new Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS));}
+                    catch(ActivityNotFoundException e){Toast.makeText(activity,"请在文件管理器中查看",Toast.LENGTH_SHORT).show();}
+                }
+            }).show();
     }
     private String mime(File local){Uri uri=new Uri.Builder().scheme("content").authority(activity.getPackageName()+".previews").appendPath(local.getName()).build();return activity.getContentResolver().getType(uri);}
     private void external(File local){Uri uri=new Uri.Builder().scheme("content").authority(activity.getPackageName()+".previews").appendPath(local.getName()).build();String mime=activity.getContentResolver().getType(uri);Intent intent=new Intent(Intent.ACTION_VIEW).setDataAndType(uri,mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);intent.setClipData(ClipData.newRawUri("文件",uri));try{activity.startActivity(Intent.createChooser(intent,"打开文件"));}catch(ActivityNotFoundException e){Toast.makeText(activity,"手机尚未安装支持此格式的查看器",Toast.LENGTH_LONG).show();}}
-    void close(){closed=true;for(RemoteApi channel:channels)channel.cancel();worker.shutdownNow();}
+    void close(){closed=true;for(Transfer task:loading.values())task.notice.finish("");for(RemoteApi channel:channels)channel.cancel();worker.shutdownNow();}
     static final class ZoomImage extends View {
         final Bitmap bitmap;final Paint paint=new Paint(3);final ScaleGestureDetector pinch;final GestureDetector gestures;float zoom=1,x,y,lastX,lastY;
         ZoomImage(Activity context,Bitmap bitmap){super(context);this.bitmap=bitmap;setMinimumHeight(Math.round(380*getResources().getDisplayMetrics().density));pinch=new ScaleGestureDetector(context,new ScaleGestureDetector.SimpleOnScaleGestureListener(){public boolean onScale(ScaleGestureDetector detector){zoom=Math.max(1,Math.min(6,zoom*detector.getScaleFactor()));if(zoom==1)x=y=0;invalidate();return true;}});gestures=new GestureDetector(context,new GestureDetector.SimpleOnGestureListener(){public boolean onDown(MotionEvent e){return true;}public boolean onDoubleTap(MotionEvent e){zoom=zoom>1?1:2.5f;x=y=0;invalidate();return true;}});}

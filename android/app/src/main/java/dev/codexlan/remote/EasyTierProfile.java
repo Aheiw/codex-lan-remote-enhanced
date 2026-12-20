@@ -6,11 +6,12 @@ import java.net.URI;
 public final class EasyTierProfile {
     public static final String INSTANCE = "codex-lan-android";
     static final String PUBLIC_PEER = "tcp://dreamlife.indevs.in:11010";
+    static final String BACKUP_PEER = "tcp://us01.225284.xyz:11010";
     static String updatedPeers(String saved) {
         String value = saved.trim();
         if (value.isEmpty() || value.equals("tcp://public.easytier.cn:11010")
-                || value.equals("tcp://public.easytier.top:11010")) return PUBLIC_PEER;
-        return value;
+                || value.equals("tcp://public.easytier.top:11010")) return PUBLIC_PEER + "\n" + BACKUP_PEER;
+        return value.equals(PUBLIC_PEER)?value+"\n"+BACKUP_PEER:value;
     }
     public final String name, secret, address, subnet, peers;
     public final int prefix;

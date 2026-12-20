@@ -2,7 +2,7 @@ import https from 'node:https';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { mobileStateWindow,prioritizeThreads } from './state-sync.mjs';
-import { fileReference, findChatFile, openChatFile } from './chat-files.mjs';
+import { fileReference, findChatFile, openChatFile, htmlAsset } from './chat-files.mjs';
 import { ComputerFiles } from './computer-files.mjs';
 import { pipeline } from 'node:stream/promises';
 import { lanPeer } from './lan-access.mjs';
@@ -41,7 +41,15 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
   const sessions = new Map(devices.map(device => [device.tokenHash, device]));
   const syncWindows = new Map();
   const streams = new Map();
+  const listenerOptions = { ...tls, minVersion: 'TLSv1.2', maxHeaderSize: 8192,
+    handshakeTimeout: 12000, headersTimeout: 10000, connectionsCheckingInterval: 5000,
+    requestTimeout: 0, keepAliveTimeout: 3000, keepAlive: true, keepAliveInitialDelay: 15000 };
   function manageStreams(listener) {
+    listener.maxConnections = 128;
+    listener.setTimeout(90000);
+    listener.on('tlsClientError', (_error, socket) => socket.destroy());
+    // A peer can complete TLS and then disappear before sending any HTTP bytes.
+    listener.on('secureConnection', socket => socket.setTimeout(15000));
     const close = listener.close;
     listener.close = function (...args) {
       for (const stream of streams.values()) if (stream.listener === listener || listener === server) stream.stop();
@@ -117,14 +125,15 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
     publishTimer.unref();
   };
   bridge.on('changed', changed);
-  const server = https.createServer({ ...tls, minVersion: 'TLSv1.2', maxHeaderSize: 8192 }, async (request, response) => {
+  const server = https.createServer(listenerOptions, async (request, response) => {
     try {
+      request.socket.setTimeout(90000);
       // Native client only. Prevent browser-origin requests and CSRF pairing.
       if (request.headers.origin || request.headers['sec-fetch-site']) throw fail(403, '仅允许已配对客户端');
       const url = new URL(request.url, 'https://localhost');
       if (request.method === 'GET' && url.pathname === '/v1/info') {
         reply(response, 200, { protocol: 1, desktopVersion, deviceName, deviceId, pairingOpen: now() < pairingUntil,
-          lanNoPair: allowsDirect(request), capabilities:{uploads:!!uploadStore,computerFiles:!!uploadStore,maxUploadBytes:null,maxAttachments:null,unlimitedUploads:true} }); return;
+          lanNoPair: allowsDirect(request), capabilities:{uploads:!!uploadStore,resumableUploads:!!uploadStore?.chunk,computerFiles:!!uploadStore,maxUploadBytes:null,maxAttachments:null,unlimitedUploads:true} }); return;
       }
       if (request.method === 'POST' && ['/v1/pair','/v1/lan-connect'].includes(url.pathname)) {
         const direct = url.pathname === '/v1/lan-connect';
@@ -155,7 +164,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       sessions.get(sessionHash).lastSeen = now();
       if (request.method === 'POST' && ['/v1/computer-files/list', '/v1/computer-files/attach'].includes(url.pathname)) {
         if (!uploadStore) throw fail(503, '电脑端尚未启用附件');
-        const { threadId, id, offset } = await body(request);
+        const { threadId, id, offset,query,descending } = await body(request);
         const thread = bridge.thread ? bridge.thread(threadId) : bridge.snapshot().find(row => row.id === threadId);
         if (typeof threadId !== 'string' || !thread?.writable) throw fail(403, '请先连接可发送消息的会话');
         const cwd = bridge.fileRoot?.(threadId);
@@ -163,7 +172,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         const authorized = () => sessions.has(sessionHash) && !response.destroyed;
         try {
           if (url.pathname.endsWith('/list')) {
-            const listing = await computerFiles.list(scope, cwd, id, offset);
+            const listing = await computerFiles.list(scope, cwd, id, offset,query,descending===true);
             if (!authorized()) throw fail(401, '设备授权已撤销');
             reply(response, 200, listing);
           } else {
@@ -178,17 +187,22 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         }
         return;
       }
-      if (url.pathname === '/v1/upload' && ['POST','DELETE'].includes(request.method)) {
+      const chunked = url.pathname === '/v1/upload/chunk' && ['GET','POST'].includes(request.method);
+      if (chunked || (url.pathname === '/v1/upload' && ['POST','DELETE'].includes(request.method))) {
         if(!uploadStore)throw fail(503,'电脑端尚未启用附件上传');
         const threadId=url.searchParams.get('threadId'),thread=bridge.thread?bridge.thread(threadId):bridge.snapshot().find(row=>row.id===threadId);
         if(!thread||thread.writable===false)throw fail(403,'此聊天未授权上传附件');
         if(request.method==='DELETE'){reply(response,200,await uploadStore.discard(url.searchParams.get('id'),sessionHash,threadId));return;}
-        if(!request.headers['content-type']?.startsWith('application/octet-stream'))throw fail(415,'文件上传需要二进制请求');
+        if(request.method==='POST'&&!request.headers['content-type']?.startsWith('application/octet-stream'))throw fail(415,'文件上传需要二进制请求');
         request.setTimeout(60000,()=>request.destroy());
-        try{
-          const file=await uploadStore.receive(request,{session:sessionHash,threadId,name:url.searchParams.get('name'),mime:url.searchParams.get('mime'),key:request.headers['idempotency-key'],authorized:()=>sessions.has(sessionHash)});
-          reply(response,200,{file});return;
-        }finally{request.setTimeout(0);}
+        const options={session:sessionHash,threadId,name:url.searchParams.get('name'),mime:url.searchParams.get('mime'),key:url.searchParams.get('key')||request.headers['idempotency-key'],authorized:()=>sessions.has(sessionHash)};
+        if (chunked) {
+          const result = await uploadStore.chunk(request.method==='GET'?null:request, {...options, total:Number(request.headers['upload-length']),
+            digest:request.headers['upload-sha256'], offset:request.method==='POST'?Number(request.headers['upload-offset']):null,
+            length:Number(request.headers['content-length'])});
+          reply(response,200,result);
+        } else reply(response,200,{file:await uploadStore.receive(request,options)});
+        return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/file') {
         const threadId=url.searchParams.get('threadId');
@@ -196,22 +210,37 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         if(!thread)throw fail(403,'聊天不在授权范围内');
         const id = url.searchParams.get('id');
         let reference;
-        if (url.searchParams.get('draft') === '1') {
+        if(url.searchParams.get('computer')==='1'){
+          if(!thread.writable)throw fail(403,'当前聊天无法下载电脑文件');
+          reference=await computerFiles.download(JSON.stringify([sessionHash,threadId,bridge.fileRoot?.(threadId)]),id);
+        }else if (url.searchParams.get('draft') === '1') {
           if (!uploadStore || !thread.writable) throw fail(403, '当前聊天无法查看附件草稿');
           const [draft] = await uploadStore.resolve([id], sessionHash, threadId);
           if (draft.kind !== 'image' || draft.committed) throw fail(403, '请选择草稿中的图片');
           reference = fileReference(draft.path);
         } else reference = findChatFile(thread, id);
-        if(fileReads>=2)throw fail(429,'文件正在读取，请稍后重试');
+        const asset=url.searchParams.get('asset');
+        if(asset)reference=await htmlAsset(reference,bridge.fileRoot?.(thread.id),asset);
+        if(fileReads>=(asset?8:2))throw fail(429,'文件正在读取，请稍后重试');
         fileReads++;
         try{
           const {handle,size}=await openChatFile(reference,bridge.fileRoot?.(thread.id));
           try{
             if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');
+            if(asset&&size>8*1024*1024)throw fail(413,'预览资源超过 8 MiB');
             if(response.destroyed)return;
-            response.writeHead(200,{'content-type':'application/octet-stream','cache-control':'no-store','x-content-type-options':'nosniff','content-length':size});
+            const info=await handle.stat({bigint:true});
+            const etag='"'+hash(`${id}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`)+'"';
+            const range=request.headers.range;
+            const resume=range && (!request.headers['if-range']||request.headers['if-range']===etag);
+            const start=resume?Number(/^bytes=(\d+)-$/.exec(range)?.[1]):0;
+            if(resume&&(!Number.isSafeInteger(start)||start>=size)){
+              response.writeHead(416,{'content-range':`bytes */${size}`});response.end();return;
+            }
+            response.writeHead(resume?206:200,{'content-type':'application/octet-stream','cache-control':'no-store','x-content-type-options':'nosniff','content-length':size-start,
+              etag,'accept-ranges':'bytes',...(resume?{'content-range':`bytes ${start}-${size-1}/${size}`}:{})});
             if(size===0)response.end();
-            else await pipeline(handle.createReadStream({autoClose:false,start:0,end:size-1}),response);
+            else await pipeline(handle.createReadStream({autoClose:false,start,end:size-1}),response);
             return;
           }finally{await handle.close();}
         }finally{fileReads--;}
@@ -445,13 +474,15 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         return;
       }
       throw fail(404, '接口不存在');
-    } catch (error) { if(response.headersSent){response.destroy(error);return;}reply(response, error.status || 500, { error: error.status ? error.message : '服务请求失败' }); }
+    } catch (error) {
+      if(request.url.startsWith('/v1/upload')) server.emit('uploadFailure',{at:new Date().toISOString(),stage:request.method==='GET'?'resume':request.url.startsWith('/v1/upload/chunk')?'chunk':'upload',status:error.status||500});
+      if(response.headersSent){response.destroy(error);return;}reply(response, error.status || 500, { error: error.status ? error.message : '服务请求失败' });
+    }
   });
   manageStreams(server);
-  server.requestTimeout = 0; server.headersTimeout = 10000; server.maxConnections = 40;
   server.on('close', () => { clearTimeout(publishTimer); bridge.off('changed', changed); for (const wake of [...waiters]) wake(); });
   return {
-    createListener() { const listener=https.createServer({ ...tls, minVersion: 'TLSv1.2', maxHeaderSize: 8192 }, server.listeners('request')[0]);listener.requestTimeout=0;listener.headersTimeout=10000;listener.maxConnections=40;return manageStreams(listener); },
+    createListener() { return manageStreams(https.createServer(listenerOptions, server.listeners('request')[0])); },
     server,
     get pairingCode() { return pairingCode; },
     get pairingUntil() { return pairingUntil; },

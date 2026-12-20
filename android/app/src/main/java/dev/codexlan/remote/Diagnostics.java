@@ -117,9 +117,34 @@ final class Diagnostics {
         // Fast successful polls are intentionally omitted; failures and slow responses
         // retain the route/stage evidence needed to diagnose an intermittent bridge.
         if (status >= 200 && status < 300 && durationMillis < 1000) return;
-        enqueueRecord(current.noteRequest(method, path, stage, status, outcome, durationMillis));
+        String record=current.noteRequest(method,path,stage,status,outcome,durationMillis);
+        if(record!=null&&(status<0||status>=400))lastFailure=record;
+        enqueueRecord(record);
     }
 
+    static String summary(Context context){
+        String version="";
+        try{version=context.getPackageManager().getPackageInfo(context.getPackageName(),0).versionName;}catch(Exception ignored){}
+        String state;
+        synchronized(STATE_LOCK){state=LAST_STATES.toString();}
+        return "Codex LAN "+version+" · Android "+Build.VERSION.RELEASE+"\n"+
+            NetworkSettings.preferences(context).getString("networkMode","lan")+" "+state+"\n"+
+            "Obsidian "+LiveSyncBridge.summary()+"\n"+lastFailure+"\n";
+    }
+    private static volatile String lastFailure="";
+    static void share(Activity activity,ChatFiles files){
+        String header=summary(activity);
+        WRITER.execute(()->{
+            try{
+                java.io.ByteArrayOutputStream bytes=new java.io.ByteArrayOutputStream();
+                store.writeTo(bytes);
+                java.io.File log=files.writeExport("codex-lan-diagnostics.txt",header+bytes.toString("UTF-8"));
+                MAIN.post(()->{if(!activity.isDestroyed())files.shareFile(log,"分享诊断日志");});
+            }catch(Exception error){
+                MAIN.post(()->android.widget.Toast.makeText(activity,"无法生成日志",android.widget.Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
     static void export(Context context, Uri destination, ExportCallback callback) {
         Context appContext = context.getApplicationContext();
         DiagnosticLogStore current = store;
@@ -127,6 +152,7 @@ final class Diagnostics {
             boolean success = false;
             try (OutputStream output = appContext.getContentResolver().openOutputStream(destination, "wt")) {
                 if (output == null || current == null) throw new java.io.IOException("No output stream");
+                output.write(summary(appContext).getBytes(StandardCharsets.UTF_8));
                 output.write(("DIAGNOSTICS_WRITE_FAILURES " + writeFailures.get() + "\n").getBytes(StandardCharsets.UTF_8));
                 output.write(("ANDROID_API " + Build.VERSION.SDK_INT + " APP_VERSION_CODE "
                     + appContext.getPackageManager().getPackageInfo(appContext.getPackageName(), 0).getLongVersionCode()

@@ -182,6 +182,12 @@ test('local admin rejects missing token, hostile origin, rebinding and oversized
   const origin = new URL(manager.url).origin;
   const auth = { authorization: 'Bearer ' + manager.token };
   assert.equal((await fetch(origin + '/api/status')).status, 401);
+  assert.equal((await fetch(origin + '/api/diagnostics')).status,401);
+  const report=await fetch(origin+'/api/diagnostics',{headers:auth});
+  assert.match(report.headers.get('content-disposition'),/attachment/);
+  const details=await report.json();
+  assert.equal(details.gateway.running,false);
+  assert.ok(!JSON.stringify(details).includes(manager.token));
   assert.equal((await fetch(origin + '/api/status', { headers: { ...auth, origin: 'https://evil.example' } })).status, 403);
   const rebinding = await new Promise((resolve, reject) => {
     const request = http.get(origin + '/api/status', { headers: { ...auth, host: 'evil.example' } }, response => { response.resume(); resolve(response.statusCode); }); request.on('error', reject);
@@ -213,17 +219,42 @@ test('subnet overlap and bundled port collisions fail before launching an instan
 });
 test('owned EasyTier hides secret arguments, discards raw logs, whitelists RPC and only kills its child', async () => {
   const root = await mkdtemp(join(tmpdir(), 'codex-lan-et-')); await writeFile(join(root, 'easytier-core.exe'), 'test'); await writeFile(join(root, 'Packet.dll'), 'test');
+  await writeFile(join(root,'wintun.dll'),'test');
   let captured, killed = 0; const child = new EventEmitter(); child.pid = 42; child.kill = () => { killed++; child.emit('exit', 0); };
   const manager = new EasyTierManager(root, { spawnChild: (...args) => { captured = args; return child; }, checkSubnet: () => {}, checkPort: async () => {}, decrypt: async () => 'private-test-secret',
     runCommand: async () => ({ stdout: JSON.stringify({ virtual_ipv4: '192.168.101.2', peer_id: 1, network_secret: 'never-return' }) }) });
   const config = { secretCipher: 'cipher', easytier: { name: 'test', cidr: '192.168.101.2/24', peers: ['tcp://example.com:11010'], listenPort: 11011, rpcPort: 15899, devName: 'codex-lan-et' } };
   await manager.start(config);
   assert.ok(!JSON.stringify(captured[1]).includes('private-test-secret'));
-  assert.equal(captured[2].env.ET_NETWORK_SECRET, 'private-test-secret'); assert.equal(captured[2].stdio, 'ignore');
+  assert.equal(captured[2].env.ET_NETWORK_SECRET, 'private-test-secret'); assert.deepEqual(captured[2].stdio, ['ignore', 'ignore', 'pipe']);
   assert.ok(captured[1].includes('127.0.0.1:15899'));
   assert.deepEqual(await manager.node(), { virtualIpv4: '192.168.101.2', peerId: 1 });
   await assert.rejects(manager.start({ ...config, secretCipher: 'changed' }), /先停止/);
   await manager.stop(); await manager.stop(); assert.equal(killed, 1); assert.equal(manager.status().owned, false);
+});
+test('native stderr is bounded and redacted before export and disk logging',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'codex-lan-error-'));
+  const child=new EventEmitter();child.stderr=new EventEmitter();
+  const manager=new EasyTierManager(root,{spawnChild:()=>child,checkSubnet:()=>{},checkPort:async()=>{},
+    decrypt:async()=>'example-hidden-value',runCommand:async()=>({stdout:'False'})});
+  const config={secretCipher:'cipher',easytier:{peers:[],listenPort:11011,rpcPort:15899}};
+  for(const file of ['Packet.dll','easytier-core.exe'])await writeFile(join(root,file),'test');
+  await assert.rejects(manager.start(config),/wintun/);
+  await writeFile(join(root,'wintun.dll'),'test');
+  await manager.start(config);
+  child.stderr.emit('data','error network_secret=never-export\nerror example-hid');
+  child.stderr.emit('data','den-value permission denied');
+  child.emit('close',5,null);
+  const report=manager.diagnostics();
+  assert.equal(report.lastExit.code,5);
+  assert.match(report.lastError,/管理员/);
+  assert.doesNotMatch(JSON.stringify(report),/example-hidden|never-export/);
+  for(let i=0;i<100;i++){
+    const text=await readFile(join(root,'easytier-last-error.log'),'utf8').catch(()=>'');
+    if(text){assert.doesNotMatch(text,/example-hidden|never-export/);return;}
+    await new Promise(resolve=>setTimeout(resolve,10));
+  }
+  assert.fail('missing diagnostic log');
 });
 test('Windows DPAPI keeps Unicode secret out of config and public state', { skip: process.platform !== 'win32' }, async () => {
   const secret = '测试密钥-DPAPI-🦊'; const cipher = await dpapi(secret);

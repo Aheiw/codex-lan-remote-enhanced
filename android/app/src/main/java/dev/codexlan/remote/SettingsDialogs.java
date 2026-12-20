@@ -131,7 +131,15 @@ final class SettingsDialogs {
             host::onOpenVoiceModels
         );
         section(items, "关于与支持");
-        ui.settingRow(items, "导出诊断日志", "卡顿、崩溃与同步记录，不含聊天正文或凭据", host::onExportDiagnostics);
+        ui.settingRow(items,"传输任务","正在传输和最近的文件",()->TransferActions.list(activity));
+        ui.settingRow(items,"清理预览缓存","保留草稿和未完成的下载",()->{
+            java.io.File[] files=new java.io.File(activity.getCacheDir(),"previews").listFiles();
+            int count=0;
+            if(files!=null)for(java.io.File file:files)if(file.isFile()&&!file.getName().endsWith(".tmp")&&file.delete())count++;
+            ui.toast("已清理 "+count+" 个缓存文件");
+        });
+        ui.settingRow(items,"Obsidian 同步通道",LiveSyncBridge.summary(),()->ui.toast(LiveSyncBridge.summary()));
+        ui.settingRow(items, "分享诊断日志", "分享、保存文件或复制摘要", host::onExportDiagnostics);
         ui.settingRow(items, "检测更新", "Codex LAN · " + appVersion(), host.appUpdates()::open);
         dialog.setOnDismissListener(d -> {
             if (activeDialog == dialog) {

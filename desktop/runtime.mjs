@@ -55,6 +55,11 @@ export class GatewayRuntime {
     const uploadStore=new UploadStore(join(this.root,'uploads'));await uploadStore.ready;
     const gateway = createGateway({ tls: this.tls, bridge, uploadStore, desktopVersion, deviceId: this.identity.deviceId, deviceName: config.name, connectionAddresses, lanNoPair: config.lanNoPair, lanHost, directHosts, devices, saveDevices: value => atomicJson(devicesPath, value) });
     const servers=[gateway.server];
+    this.uploadFailures ??= [];
+    gateway.server.on('uploadFailure', event => {
+      this.uploadFailures.push(event);
+      if(this.uploadFailures.length>30)this.uploadFailures.shift();
+    });
     gateway.server.on('controlAction', event => { void appendFile(join(this.root, 'actions.local.jsonl'), JSON.stringify(event) + '\n', { mode: 0o600 }).catch(() => {}); });
     try {
       await new Promise((resolve, reject) => { gateway.server.once('error', reject); gateway.server.listen(config.port, config.host, resolve); });
@@ -115,6 +120,8 @@ export class GatewayRuntime {
     return { running: !!active, mode: active?.config.mode || null, address: active ? `https://${active.config.host}:${active.config.port}` : null,
       lanAddress: active?.config.lanHost ? `https://${active.config.lanHost}:${active.config.port}` : null,
       listeners: active ? [...active.servers, active.natHost, active.lanHost].filter(server => server?.listening).map(server => server.address().address) : [],
+      maxConnections: active?.gateway?.server?.maxConnections,
+      obsidian:active?.sync?.status?.(),
       fingerprint: this.identity?.fingerprint, deviceId: this.identity?.deviceId,
       lanNoPair: active?.config.lanNoPair === true, overlayNoPair: active?.config.overlayNoPair === true, discovery: !!active?.discovery, discoveryError: active?.discoveryError || '',
       chats: active?.bridge.snapshot().map(row => ({

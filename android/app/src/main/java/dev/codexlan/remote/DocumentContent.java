@@ -13,7 +13,10 @@ import org.xml.sax.helpers.DefaultHandler;
 final class DocumentContent {
     static final int LIMIT=1024*1024;
     static String text(File file)throws Exception{
-        byte[] bytes;try(InputStream in=new FileInputStream(file)){bytes=bounded(in,LIMIT);}
+        return text(file,LIMIT);
+    }
+    static String text(File file,int limit)throws Exception{
+        byte[] bytes;try(InputStream in=new FileInputStream(file)){bytes=bounded(in,limit);}
         if(bytes.length>=2&&(bytes[0]&255)==255&&(bytes[1]&255)==254)return new String(bytes,2,bytes.length-2,StandardCharsets.UTF_16LE);
         if(bytes.length>=2&&(bytes[0]&255)==254&&(bytes[1]&255)==255)return new String(bytes,2,bytes.length-2,StandardCharsets.UTF_16BE);
         try{return StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString().replaceFirst("^\uFEFF","");}

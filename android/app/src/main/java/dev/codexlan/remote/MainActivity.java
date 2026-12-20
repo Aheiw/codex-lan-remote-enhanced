@@ -404,6 +404,14 @@ public final class MainActivity extends Activity {
             @Override public void onOpenVoiceModels() { openVoiceModels(false); }
             @Override public void onOpenPrompts() { promptManager.open(); }
             @Override public void onExportDiagnostics() {
+                new android.app.AlertDialog.Builder(MainActivity.this).setTitle("诊断日志")
+                    .setItems(new String[]{"分享诊断日志","复制诊断摘要","保存到本地"},(dialog,index)->{
+                if(index==0){Diagnostics.share(MainActivity.this,chatFiles);return;}
+                if(index==1){
+                    getSystemService(android.content.ClipboardManager.class).setPrimaryClip(
+                        android.content.ClipData.newPlainText("Codex LAN",Diagnostics.summary(MainActivity.this)));
+                    ui.toast("摘要已复制");return;
+                }
                 Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
                     .addCategory(Intent.CATEGORY_OPENABLE)
                     .setType("text/plain")
@@ -413,6 +421,7 @@ public final class MainActivity extends Activity {
                 } catch (android.content.ActivityNotFoundException unavailable) {
                     ui.toast("手机未提供文件保存界面");
                 }
+                }).show();
             }
             @Override public void onClearPairing() {
                 generation++;
@@ -1144,6 +1153,7 @@ public final class MainActivity extends Activity {
         if (send == null) return;
         messageActions.sync();
         if (attachments != null) attachments.sync();
+        chatFiles.resumeDownloads(api);
         boolean active = !MobileState.activeTurnId(currentThread).isEmpty();
         String reason = MobileState.unavailableReason(currentState, currentThread, isSending());
         ready = ready && reason.isEmpty();

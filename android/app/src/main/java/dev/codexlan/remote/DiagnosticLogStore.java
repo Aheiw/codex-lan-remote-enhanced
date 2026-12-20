@@ -78,6 +78,7 @@ final class DiagnosticLogStore {
         "/v1/usage",
         "/v1/file",
         "/v1/upload",
+        "/v1/upload/chunk",
         "/v1/computer-files/list",
         "/v1/computer-files/attach",
         "/v1/prompts",

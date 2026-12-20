@@ -85,8 +85,9 @@ export class ComputerFiles {
     return { ...entry, stat };
   }
 
-  async list(scope, cwd, id, offset = 0) {
+  async list(scope, cwd, id, offset = 0,query='',descending=false) {
     if (!Number.isSafeInteger(offset) || offset < 0) throw fail(400, '无效的分页位置');
+    const matches=name=>name.toLowerCase().includes(String(query).trim().toLowerCase());
     if (!id) {
       const roots = await this.#rootProvider();
       const entries = [];
@@ -99,18 +100,22 @@ export class ComputerFiles {
         seen.add(key);
         entries.push(this.#entry(scope, target, root.name, true));
       }
-      return { entries };
+      return { entries: (descending?entries.reverse():entries).filter(item=>matches(item.name)) };
     }
     const { target } = await this.#resolve(scope, id, true);
     const children = (await readdir(target, { withFileTypes: true }))
-      .filter(item => (item.isDirectory() || item.isFile()) && allowed(path.join(target, item.name), item.isDirectory()))
-      .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || sortNames.compare(a.name, b.name));
+      .filter(item => matches(item.name)&&(item.isDirectory() || item.isFile()) && allowed(path.join(target, item.name), item.isDirectory()))
+      .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || (descending?-1:1)*sortNames.compare(a.name, b.name));
     const entries = children.slice(offset, offset + pageSize).map(item =>
       this.#entry(scope, path.join(target, item.name), item.name, item.isDirectory()));
     const next = offset + entries.length;
     return { entries, ...(next < children.length ? { next } : {}) };
   }
 
+  async download(scope,id){
+    const {target,name}=await this.#resolve(scope,id,false);
+    return {path:target,name};
+  }
   async attach(scope, id, store, options) {
     const { target, stat, directory, name } = await this.#resolve(scope, id);
     if (directory) {

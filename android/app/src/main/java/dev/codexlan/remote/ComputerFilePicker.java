@@ -42,8 +42,10 @@ final class ComputerFilePicker {
     private final Button status, add;
     private final FileAdapter adapter = new FileAdapter();
     private int generation;
+    private boolean descending;
+    private String query="";
 
-    ComputerFilePicker(Activity activity, RemoteApi api, String chat, Executor worker, Consumer<Collection<JSONObject>> confirm) {
+    ComputerFilePicker(Activity activity, RemoteApi api, String chat, Executor worker, Consumer<Collection<JSONObject>> confirm,Consumer<Collection<JSONObject>> download) {
         this.chat = chat;
         this.worker = worker;
         channel = api.readChannel();
@@ -63,6 +65,19 @@ final class ComputerFilePicker {
         breadcrumbScroll.addView(breadcrumbRow, new HorizontalScrollView.LayoutParams(-2, -2));
         LinearLayout.LayoutParams breadcrumbSpace = new LinearLayout.LayoutParams(-1, ui.dp(44));
         page.addView(breadcrumbScroll, breadcrumbSpace);
+        LinearLayout tools=new LinearLayout(activity);
+        android.widget.EditText search=new android.widget.EditText(activity);
+        search.setSingleLine(true);search.setHint("搜索当前目录");search.setTextColor(ui.foreground);search.setHintTextColor(ui.muted);
+        Runnable filter=()->{query=search.getText().toString();load(0);};
+        search.addTextChangedListener(new android.text.TextWatcher(){
+            public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+            public void onTextChanged(CharSequence s,int start,int before,int count){}
+            public void afterTextChanged(android.text.Editable text){search.removeCallbacks(filter);search.postDelayed(filter,300);}
+        });
+        tools.addView(search,new LinearLayout.LayoutParams(0,-2,1));
+        Button sort=ui.secondaryButton("名称 ↑");
+        sort.setOnClickListener(v->{descending=!descending;sort.setText(descending?"名称 ↓":"名称 ↑");load(0);});
+        tools.addView(sort);page.addView(tools);
         currentFolder = new CheckBox(activity);
         currentFolder.setText("选择当前文件夹");
         currentFolder.setTextColor(ui.foreground);
@@ -84,6 +99,12 @@ final class ComputerFilePicker {
             confirm.accept(new ArrayList<>(selected.values()));
         });
         page.addView(add);
+        Button save=ui.secondaryButton("下载所选文件或文件夹");
+        save.setOnClickListener(v->{
+            if(selected.isEmpty()){ui.toast("请先选择文件或文件夹");return;}
+            dialog.dismiss();download.accept(new ArrayList<>(selected.values()));
+        });
+        page.addView(save);
         updateCount();
     }
 
@@ -169,9 +190,12 @@ final class ComputerFilePicker {
         status.setVisibility(View.VISIBLE);
         status.setEnabled(false);
         status.setText("正在读取电脑文件…");
+        String filter=query;
+        boolean reverse=descending;
         worker.execute(() -> {
             try {
-                JSONObject body = new JSONObject().put("threadId", chat).put("id", directory).put("offset", offset);
+                JSONObject body = new JSONObject().put("threadId", chat).put("id", directory).put("offset", offset)
+                    .put("query",filter).put("descending",reverse);
                 JSONObject reply = channel.call("POST", "/v1/computer-files/list", body, null);
                 JSONArray rows = reply.getJSONArray("entries");
                 ui.activity.runOnUiThread(() -> {

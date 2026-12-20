@@ -34,6 +34,11 @@ test('computer file picker lists desktop and drive roots, then browses folders w
   const folderEntry = desktopRows.entries[0];
   const folderRows = await files.list('phone-a:chat-a', undefined, folderEntry.id);
   assert.deepEqual(folderRows.entries.map(row => row.name), ['report.md']);
+  assert.equal((await files.list('phone-a:chat-a',undefined,folderEntry.id,0,'REPORT')).entries.length,1);
+  assert.equal((await files.list('phone-a:chat-a',undefined,folderEntry.id,0,'missing')).entries.length,0);
+  const entry=folderRows.entries[0];
+  assert.equal((await files.download('phone-a:chat-a',entry.id)).name,'report.md');
+  await assert.rejects(files.download('phone-b:chat-a',entry.id),{status:403});
 
   await assert.rejects(files.list('phone-b:chat-a', undefined, folderEntry.id), { status: 403 });
 });
