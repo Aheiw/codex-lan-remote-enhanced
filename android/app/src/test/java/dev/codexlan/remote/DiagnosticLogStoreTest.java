@@ -150,6 +150,31 @@ public class DiagnosticLogStoreTest {
         new File(log.getPath() + ".previous").delete();
     }
 
+    @Test public void uploadDiagnosticsKeepOnlyAggregateTransferFacts() throws Exception {
+        File log = File.createTempFile("codex-diagnostics", ".log");
+        log.delete();
+        DiagnosticLogStore store = new DiagnosticLogStore(log);
+        String record = store.noteUpload(4_000_000, 1_000_000, 2_000, 2);
+        assertNotNull(record);
+        store.appendRecord(record);
+        String contents = new String(store.readAll(), StandardCharsets.UTF_8);
+        assertTrue(contents.contains("UPLOAD bytes=3000000 duration_ms=2000 bytes_per_second=1500000 retries=2 resumed=true"));
+        assertFalse(contents.contains("private"));
+        assertNull(store.noteUpload(1, 1, 1, 0));
+        assertNull(store.noteUpload(4_000_000, -1, 2_000, 0));
+        log.delete();
+        new File(log.getPath() + ".previous").delete();
+    }
+
+    @Test public void vpnRecoveryEventsAreAllowlisted() throws Exception {
+        DiagnosticLogStore store = new DiagnosticLogStore(File.createTempFile("codex-diagnostics", ".log"));
+        assertNotNull(store.noteEvent("sync.vpn_restore"));
+        assertNotNull(store.noteEvent("obsidian.vpn_restore"));
+        assertNotNull(store.noteEvent("easytier.vpn_revoked"));
+        assertNotNull(store.noteEvent("natpierce.vpn_revoked"));
+        assertNull(store.noteEvent("sync.vpn_restore private"));
+    }
+
     @Test public void recentEventRingIsBoundedAndRejectsUnrecognizedStateOrPhase() throws Exception {
         File log = File.createTempFile("codex-diagnostics", ".log");
         log.delete();

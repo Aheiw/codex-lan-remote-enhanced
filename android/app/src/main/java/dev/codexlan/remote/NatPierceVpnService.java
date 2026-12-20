@@ -353,6 +353,9 @@ public final class NatPierceVpnService extends VpnService {
             .setContentTitle("Codex LAN · 皎月连").setContentText(state).setContentIntent(open).setOnlyAlertOnce(true).setShowWhen(false)
             .addAction(new Notification.Action.Builder(null,"断开组网",stop).build()).build();
     }
-    @Override public void onRevoke(){stopNetwork("VPN 授权已撤销");}
+    @Override public void onRevoke(){
+        Diagnostics.recordEvent("natpierce.vpn_revoked");
+        stopNetwork("VPN 授权已撤销");
+    }
     @Override public void onDestroy(){stopNetwork(state);if(instance==this&&cleanupComplete)instance=null;super.onDestroy();}
 }

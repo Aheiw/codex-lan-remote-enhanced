@@ -665,7 +665,9 @@ final class RemoteApi {
             trace.next(UploadTrace.Stage.VALIDATE);
             String responseBody=bytes.toString("UTF-8");
             if(status!=200)throw uploadError(status,responseBody);
-            JSONObject result=new JSONObject(responseBody);return result.getJSONObject("file");
+            JSONObject result=new JSONObject(responseBody);
+            Diagnostics.recordUpload(file.length(),0,System.nanoTime()-trace.started,0);
+            return result.getJSONObject("file");
         }catch(Exception error){
             trace.cancelRequested = cancellationGeneration.get() != cancellationAtStart;
             trace.threadInterrupted = Thread.currentThread().isInterrupted();
@@ -679,6 +681,7 @@ final class RemoteApi {
                                long cancellationAtStart,ChunkProgress progress)throws Exception {
         final int chunkSize=1048576;
         final long total = file.length();
+        final long startedNanos=System.nanoTime();
         java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
         if(knownDigest.isEmpty())try (InputStream input = new java.io.FileInputStream(file)) {
             byte[] block = new byte[65536]; int count;
@@ -692,7 +695,7 @@ final class RemoteApi {
                     + "&name=" + java.net.URLEncoder.encode(name,"UTF-8")
                     + "&mime=" + java.net.URLEncoder.encode(mime,"UTF-8")
                     + "&key=" + java.net.URLEncoder.encode(uploadId,"UTF-8");
-        long offset=0;
+        long offset=0, initialOffset=0;
         int retries=0,failures=0,width=1;
         boolean query=true;
         var pool=java.util.concurrent.Executors.newFixedThreadPool(2);
@@ -703,9 +706,13 @@ final class RemoteApi {
                     if(query){
                         JSONObject status=call("GET",path,null,null,8000,15000);
                         if(status.has("digest")&&!sha256.equals(status.optString("digest")))throw new ApiException(409,"文件内容已变化，请重新选择");
-                        if(status.optBoolean("done"))return status.getJSONObject("file");
+                        if(status.optBoolean("done")){
+                            Diagnostics.recordUpload(total,initialOffset,System.nanoTime()-startedNanos,retries);
+                            return status.getJSONObject("file");
+                        }
                         offset=status.getLong("offset");
                         if(offset<0||offset>total)throw new java.io.IOException("断点无效");
+                        if(initialOffset==0)initialOffset=offset;
                         progress.update(offset,retries);
                         query=false;
                     }
@@ -726,7 +733,10 @@ final class RemoteApi {
                             if(error.getCause() instanceof Exception cause)throw cause;
                             throw error;
                         }
-                        if(value.optBoolean("done"))return value.getJSONObject("file");
+                        if(value.optBoolean("done")){
+                            Diagnostics.recordUpload(total,initialOffset,System.nanoTime()-startedNanos,retries);
+                            return value.getJSONObject("file");
+                        }
                         offset=Math.max(offset,value.getLong("offset"));
                     }
                     if(offset<=before||offset>=total)throw new java.io.IOException("电脑返回了无效上传偏移");

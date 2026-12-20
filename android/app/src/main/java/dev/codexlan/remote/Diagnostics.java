@@ -114,12 +114,13 @@ final class Diagnostics {
     static void recordRequest(String method, String path, String stage, int status, String outcome, long durationMillis) {
         DiagnosticLogStore current = store;
         if (current == null) return;
-        // Fast successful polls are intentionally omitted; failures and slow responses
-        // retain the route/stage evidence needed to diagnose an intermittent bridge.
-        if (status >= 200 && status < 300 && durationMillis < 1000) return;
-        String record=current.noteRequest(method,path,stage,status,outcome,durationMillis);
-        if(record!=null&&(status<0||status>=400))lastFailure=record;
-        enqueueRecord(record);
+        enqueueRecord(current.noteRequest(method,path,stage,status,outcome,durationMillis));
+    }
+
+    static void recordUpload(long total, long initialOffset, long startedNanos, int retries) {
+        DiagnosticLogStore current = store;
+        if (current != null) enqueueRecord(current.noteUpload(total, initialOffset,
+            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos), retries));
     }
 
     static String summary(Context context){
@@ -129,9 +130,8 @@ final class Diagnostics {
         synchronized(STATE_LOCK){state=LAST_STATES.toString();}
         return "Codex LAN "+version+" · Android "+Build.VERSION.RELEASE+"\n"+
             NetworkSettings.preferences(context).getString("networkMode","lan")+" "+state+"\n"+
-            "Obsidian "+LiveSyncBridge.summary()+"\n"+lastFailure+"\n";
+            "Obsidian "+LiveSyncBridge.summary()+"\n"+(store==null?"":store.recentTransferSummary());
     }
-    private static volatile String lastFailure="";
     static void share(Activity activity,ChatFiles files){
         String header=summary(activity);
         WRITER.execute(()->{

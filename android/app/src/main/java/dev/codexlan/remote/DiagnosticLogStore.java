@@ -36,6 +36,11 @@ final class DiagnosticLogStore {
         "sync.stream_fallback",
         "sync.snapshot_required",
         "sync.tunnel_kept",
+        "sync.vpn_restore",
+        "sync.vpn_start_restricted",
+        "obsidian.vpn_restore",
+        "easytier.vpn_revoked",
+        "natpierce.vpn_revoked",
         "obsidian.bridge_unavailable",
         "obsidian.tls_interrupted",
         "obsidian.connect_failed",
@@ -63,8 +68,14 @@ final class DiagnosticLogStore {
         "GET", "POST", "PUT", "DELETE"
     ));
     private static final Set<String> REQUEST_STAGES = new HashSet<>(Arrays.asList(
-        "connect", "write", "response", "read", "parse", "complete"
+        "source", "connect", "write", "response", "read", "parse", "complete"
     ));
+    private static final Set<String> REQUEST_OUTCOMES = new HashSet<>(Arrays.asList(
+        "ok", "socket_timeout", "connect_failed", "dns_failed", "tls_failed",
+        "invalid_json", "io_interrupted", "io_failed", "request_failed", "send_stalled"
+    ));
+    private static final java.util.regex.Pattern UPLOAD = java.util.regex.Pattern.compile(
+        "UPLOAD bytes=[0-9]{1,19} duration_ms=[0-9]{1,19} bytes_per_second=[0-9]{1,19} retries=[0-9]{1,10} resumed=(true|false)");
     private static final Set<String> REQUEST_PATHS = new HashSet<>(Arrays.asList(
         "/v1/threads",
         "/v1/thread-status",
@@ -110,6 +121,8 @@ final class DiagnosticLogStore {
     private final ArrayDeque<String> recentEvents = new ArrayDeque<>();
     private final Object memoryLock = new Object();
     private final Object ioLock = new Object();
+    private volatile String lastFailure = "";
+    private volatile String lastUpload = "";
 
     DiagnosticLogStore(File file) {
         this(file, MAX_LOG_BYTES);
@@ -156,8 +169,10 @@ final class DiagnosticLogStore {
         if (!REQUEST_METHODS.contains(method)) return null;
         String safePath = safeRequestPath(path);
         if (safePath == null || !REQUEST_STAGES.contains(stage)
-            || outcome == null || !outcome.matches("[a-z][a-z0-9_]{0,31}")) return null;
+            || !validOutcome(outcome, status)) return null;
         if (status < -1 || status > 999) return null;
+        // A 200 response can still fail while reading or parsing the body.
+        if ("ok".equals(outcome) && status >= 200 && status < 300 && durationMillis < 1000) return null;
         return remember(
             "REQUEST method=" + method
                 + " path=" + safePath
@@ -168,6 +183,20 @@ final class DiagnosticLogStore {
             true
         );
     }
+
+    private static boolean validOutcome(String outcome, int status) {
+        return REQUEST_OUTCOMES.contains(outcome) || status >= 400 && ("http_" + status).equals(outcome);
+    }
+
+    String noteUpload(long total, long initialOffset, long durationMillis, int retries) {
+        if (initialOffset < 0 || initialOffset >= total || durationMillis <= 0 || retries < 0) return null;
+        long bytes = total - initialOffset;
+        return remember("UPLOAD bytes=" + bytes + " duration_ms=" + durationMillis
+            + " bytes_per_second=" + (long)(bytes * 1000.0 / durationMillis)
+            + " retries=" + retries + " resumed=" + (initialOffset > 0), true);
+    }
+
+    String recentTransferSummary() { return lastFailure + lastUpload; }
 
     static String safeRequestPath(String path) {
         if (path == null) return null;
@@ -333,6 +362,8 @@ final class DiagnosticLogStore {
     }
 
     private void rememberLine(String line) {
+        if (line.contains(" REQUEST ") && !line.contains(" outcome=ok ")) lastFailure = line;
+        if (line.contains(" UPLOAD ")) lastUpload = line;
         recentEvents.addLast(line);
         while (recentEvents.size() > MAX_RECENT_EVENTS) recentEvents.removeFirst();
     }
@@ -384,6 +415,7 @@ final class DiagnosticLogStore {
                 && validState(state.substring(0, separator), state.substring(separator + 1));
         }
         if (body.startsWith("REQUEST ")) return isSafeRequestRecord(body);
+        if (body.startsWith("UPLOAD ")) return UPLOAD.matcher(body).matches();
         if (!body.startsWith("PHASE ")) return false;
         String phaseAndDuration = body.substring("PHASE ".length());
         int separator = phaseAndDuration.indexOf(" duration_ms=");
@@ -422,7 +454,7 @@ final class DiagnosticLogStore {
             && REQUEST_PATHS.contains(path)
             && REQUEST_STAGES.contains(stage)
             && status >= -1 && status <= 999
-            && outcome != null && outcome.matches("[a-z][a-z0-9_]{0,31}")
+            && validOutcome(outcome, status)
             && isDigits(duration);
     }
 
@@ -437,6 +469,12 @@ final class DiagnosticLogStore {
     private static boolean validState(String domain, String state) {
         if (state == null) return false;
         switch (domain == null ? "" : domain) {
+            case "network":
+                return Arrays.asList("lan", "natpierce", "easytier").contains(state);
+            case "tunnel":
+                return Arrays.asList("direct", "external", "paused", "releasing", "starting", "ready",
+                    "waiting_demand", "waiting_network_or_vpn", "cooldown", "waiting_permission_or_config",
+                    "retrying", "restricted").contains(state);
             case "sync":
                 return Arrays.asList(
                     "waiting_catalog", "waiting_chat", "locating_chat", "subscribing",
