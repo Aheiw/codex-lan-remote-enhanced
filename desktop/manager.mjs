@@ -88,7 +88,8 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
       recovery = { ...recovery, state: 'ready', nextRetryAt: null };
     } catch (error) {
       if (closed || generation !== restoreGeneration) return;
-      if(/缺少 |子网与已有|请修改端口|权限不足|确认 UAC/.test(error.message)){
+      // A prior listener can still be closing when Windows starts the login task.
+      if(error.code !== 'EADDRINUSE' && /缺少 |子网与已有|请修改端口|权限不足|确认 UAC/.test(error.message)){
         recovery={...recovery,state:'failed',nextRetryAt:null};return;
       }
       const delay = restoreDelays[Math.min(recovery.attempts - 1, restoreDelays.length - 1)] ?? 30000;

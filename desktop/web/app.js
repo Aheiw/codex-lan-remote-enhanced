@@ -80,7 +80,8 @@ function renderStatus(status) {
   $('etStatus').textContent=[`受管实例：${et.state} · 版本 ${et.version}`,et.lastError,...peerPaths,...probes].filter(Boolean).join(' ｜ ');
   if(!running&&et.lastError){
     $('badge').textContent=latest.recovery?.state==='waiting'?'重试中':'启动失败';
-    $('desktopStatus').textContent=et.lastError;
+    const retryAt=latest.recovery?.nextRetryAt;
+    $('desktopStatus').textContent=et.lastError+(retryAt?' · 下次重试 '+new Date(retryAt).toLocaleTimeString():'');
   }
   if (!initialized) { populate(latest.config, latest); initialized = true; }
   $('lanAddresses').replaceChildren(...latest.addresses.map(row => { const option = document.createElement('option'); option.value = row.address; option.label = row.name; return option; }));

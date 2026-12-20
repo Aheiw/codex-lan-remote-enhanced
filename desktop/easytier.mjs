@@ -33,7 +33,15 @@ function cleanLine(line,secret){
 }
 export async function availablePort(port, host = '127.0.0.1') {
   const server = net.createServer();
-  await new Promise((resolve, reject) => { server.once('error', () => reject(Error(`端口 ${port} 已被占用，请修改端口`))); server.listen(port, host, resolve); });
+  await new Promise((resolve, reject) => {
+    server.once('error', ({code}) => {
+      let message = `端口 ${port} 暂时无法监听`;
+      if (code === 'EADDRINUSE') message = `端口 ${port} 已被占用，请等待释放或修改端口`;
+      if (code === 'EACCES' || code === 'EPERM') message = `端口 ${port} 监听权限不足，请检查系统保留端口或更换端口`;
+      reject(Object.assign(Error(message), {code}));
+    });
+    server.listen(port, host, resolve);
+  });
   await new Promise(resolve => server.close(resolve));
 }
 export class EasyTierManager {

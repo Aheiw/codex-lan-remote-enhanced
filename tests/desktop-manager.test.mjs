@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import http from 'node:http';
 import { createManager } from '../desktop/manager.mjs';
 import { ConfigStore, validateConfig, assertNoSubnetConflict, dpapi, addresses } from '../desktop/config.mjs';
-import { EasyTierManager } from '../desktop/easytier.mjs';
+import { EasyTierManager, availablePort } from '../desktop/easytier.mjs';
 const assets = new URL('../desktop/web/', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
 
 test('native connector fallback keeps the surviving node, hides foreign URLs and distinguishes relay paths',async()=>{
@@ -57,13 +57,18 @@ test('adapter recovery tolerates brief loss, then restarts only the managed conn
   assert.deepEqual(calls,['stop','start','stop','start']);
 });
 
-async function recoveryFixture(t, { failCount = 2, autoStart = true } = {}) {
+async function recoveryFixture(t, { failCount = 2, autoStart = true, preflight } = {}) {
   const host = addresses()[0]?.address;
   if (!host) { t.skip('No IPv4 interface'); return; }
   const root = await mkdtemp(join(tmpdir(), 'codex-lan-recovery-'));
   let calls = 0, running = false;
   const saved = { mode: 'existing', host, port: 9443, allowSelectedChats: true, autoStart };
-  const runtime = { status: () => ({ running }), stop: async () => { running = false; }, start: async () => { if (++calls <= failCount) throw Error('network not ready'); running = true; } };
+  const runtime = { status: () => ({ running }), stop: async () => { running = false; }, start: async () => {
+    calls++;
+    if (preflight) await preflight();
+    else if (calls <= failCount) throw Error('network not ready');
+    running = true;
+  } };
   const easytier = { status: () => ({ owned: false }), stop: async () => {} };
   const store = { load: async () => saved, public: async () => saved, save: async input => Object.assign(saved, input) };
   const manager = await createManager({ root, assets: decodeURIComponent(assets), port: 0, runtime, easytier, store, restoreDelays: [20] });
@@ -81,6 +86,34 @@ test('login restore retries a late network until the gateway is listening', asyn
   const state = await f.manager.status();
   assert.equal(state.gateway.running, true); assert.equal(state.recovery.state, 'ready'); assert.equal(f.calls(), 3);
   await new Promise(resolve => setTimeout(resolve, 60)); assert.equal(f.calls(), 3);
+});
+
+test('login restore rechecks a busy port after its previous owner releases it', async t => {
+  const owner = http.createServer();
+  await new Promise(resolve => owner.listen(0, '127.0.0.1', resolve));
+  t.after(() => owner.close());
+  const port = owner.address().port;
+  const f = await recoveryFixture(t, { preflight: () => availablePort(port) });
+  if (!f) return;
+  await f.manager.restore();
+  const first = await f.manager.status();
+  assert.equal(first.recovery.state, 'waiting');
+  assert.match(first.events.at(-1).message, new RegExp(`端口 ${port} 已被占用`));
+  assert.equal(owner.listening, true);
+  await new Promise(resolve => owner.close(resolve));
+  for (let i=0; i<100 && !(await f.manager.status()).gateway.running; i++)
+    await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal((await f.manager.status()).recovery.state, 'ready');
+  assert.ok(f.calls() >= 2);
+});
+
+test('login restore stops on permission errors that require user intervention', async t => {
+  const f = await recoveryFixture(t, { preflight: () => { throw Error('端口监听权限不足'); } });
+  if (!f) return;
+  await f.manager.restore();
+  const state = await f.manager.status();
+  assert.equal(state.recovery.state, 'failed');
+  assert.equal(state.recovery.nextRetryAt, null);
 });
 
 test('manual stop cancels a pending login retry instead of restarting the connection', async t => {
