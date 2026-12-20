@@ -27,6 +27,13 @@ final class LiveSyncBridge implements AutoCloseable {
     }
     private volatile String lastCheck="";
     private int generation;
+    private volatile long lastDemand;
+
+    boolean recentDemand(long nowNanos) {
+        long last = lastDemand;
+        return !closed && last != 0 && nowNanos - last >= 0
+            && nowNanos - last < java.util.concurrent.TimeUnit.SECONDS.toNanos(60);
+    }
 
     static String checkChannel(){
         LiveSyncBridge bridge=active;
@@ -135,6 +142,8 @@ final class LiveSyncBridge implements AutoCloseable {
             client.close();
             return;
         }
+        // Remember demand across a network handover, even when the TLS dial fails.
+        lastDemand = System.nanoTime();
         clients.put(client,null);
         workers.execute(() -> serve(client, route));
     }

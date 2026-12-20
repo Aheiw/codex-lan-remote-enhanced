@@ -2,6 +2,8 @@ package dev.codexlan.remote;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.net.ConnectivityManager;
+import android.net.NetworkCapabilities;
 import org.json.JSONObject;
 
 /** One network preference store shared by the Activity and background services. */
@@ -52,6 +54,14 @@ final class NetworkSettings {
         SharedPreferences prefs = preferences(context);
         return mode.equals(prefs.getString("networkMode", "lan")) && !prefs.getBoolean("paused." + mode, false)
             && shouldRestoreVpn(mode, prefs.getString("pausedVpn", ""));
+    }
+    static boolean availableForVpn(Context context, boolean visible, boolean syncDemand) {
+        try {
+            ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+            NetworkCapabilities network = manager.getNetworkCapabilities(manager.getActiveNetwork());
+            return ReconnectPolicy.mayRestore(visible, syncDemand, network != null,
+                network != null && network.hasTransport(NetworkCapabilities.TRANSPORT_VPN));
+        } catch (RuntimeException unavailable) { return false; }
     }
     static void pauseVpn(Context context, String mode) {
         preferences(context).edit().putBoolean("paused." + mode, true).apply();

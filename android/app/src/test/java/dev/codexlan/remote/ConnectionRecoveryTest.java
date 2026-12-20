@@ -6,6 +6,28 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class ConnectionRecoveryTest {
+    @Test public void backgroundRestoreRequiresActiveDemandAndAnAvailableNetwork() {
+        assertFalse(ReconnectPolicy.mayRestore(false, false, true, false));
+        assertTrue(ReconnectPolicy.mayRestore(false, true, true, false));
+        assertTrue(ReconnectPolicy.mayRestore(true, false, true, false));
+        assertFalse(ReconnectPolicy.mayRestore(false, true, false, false));
+        assertFalse(ReconnectPolicy.mayRestore(false, true, true, true));
+        assertFalse(ReconnectPolicy.mayRestore(true, true, true, true));
+    }
+
+    @Test public void missedTunnelCheckIsStillEligibleAfterFastRetries() {
+        Exception timeout = new java.net.SocketTimeoutException();
+        for (String mode : new String[]{"easytier", "natpierce"}) {
+            assertFalse(ReconnectPolicy.shouldCheckTunnel(2, mode, timeout));
+            assertTrue(ReconnectPolicy.shouldCheckTunnel(3, mode, timeout));
+            assertTrue(ReconnectPolicy.shouldCheckTunnel(6, mode, timeout));
+            assertFalse(ReconnectPolicy.shouldCheckTunnel(6, mode, new RemoteApi.ApiException(401,"denied")));
+            assertFalse(ReconnectPolicy.shouldCheckTunnel(6, mode, new RemoteApi.ApiException(503,"busy")));
+            assertFalse(ReconnectPolicy.shouldCheckTunnel(6, mode, new javax.net.ssl.SSLPeerUnverifiedException("pin")));
+        }
+        assertFalse(ReconnectPolicy.shouldCheckTunnel(6, "lan", timeout));
+    }
+
     @Test public void orderedStreamSeparatesHeartbeatsAndRejectsTruncatedFrames() throws Exception {
         java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
         try (java.util.zip.GZIPOutputStream gzip = new java.util.zip.GZIPOutputStream(bytes)) {

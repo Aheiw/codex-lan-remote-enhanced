@@ -78,6 +78,21 @@ public class LiveSyncBridgeTest {
         }
     }
 
+    @Test public void failedDialKeepsDemandAcrossHandoverButOnlyForOneMinute() throws Exception {
+        RemoteApi api=route(PIN);
+        try(LiveSyncBridge bridge=new LiveSyncBridge(PIN,()->api,0,route->{throw new java.net.ConnectException();})){
+            bridge.start();
+            assertFalse(bridge.recentDemand(System.nanoTime()));
+            try(Socket local=connect(bridge)){assertClosed(local);}
+            bridge.routeChanged();
+            long now=System.nanoTime();
+            assertTrue(bridge.recentDemand(now));
+            assertFalse(bridge.recentDemand(now+TimeUnit.SECONDS.toNanos(60)));
+            bridge.close();
+            assertFalse(bridge.recentDemand(now));
+        }
+    }
+
     @Test public void finishingRequestDoesNotDiscardTheResponse() throws Exception {
         RemoteApi api=route(PIN);
         try(ServerSocket server=new ServerSocket(0,4,InetAddress.getByName(HOST));
@@ -149,6 +164,7 @@ public class LiveSyncBridgeTest {
             selected.set(route("b".repeat(64)));
             try(Socket other=connect(bridge)){assertClosed(other);}
             assertEquals(0,opened.get());
+            assertFalse(bridge.recentDemand(System.nanoTime()));
             selected.set(route(PIN));
             try(Socket client=connect(bridge);Socket desktop=server.accept()){
                 desktop.setSoTimeout(4000);

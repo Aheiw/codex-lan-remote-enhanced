@@ -40,6 +40,14 @@ final class ReconnectPolicy {
         return routeChanged || now - lastSnapshot >= 3000;
     }
 
+    static boolean mayRestore(boolean visible, boolean syncDemand, boolean online, boolean vpnActive) {
+        return (visible || syncDemand) && online && !vpnActive;
+    }
+
+    static boolean shouldCheckTunnel(int failures, String mode, Exception error) {
+        return failures >= LIMIT && NetworkSettings.shouldRestoreVpn(mode, "") && transportFailed(error);
+    }
+
     interface GatewayCheck {
         void probe() throws Exception;
     }

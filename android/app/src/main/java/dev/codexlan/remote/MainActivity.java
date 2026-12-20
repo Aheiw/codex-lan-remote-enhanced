@@ -840,6 +840,7 @@ public final class MainActivity extends Activity {
         if (!NetworkSettings.canRestore(this, mode)) return;
         boolean nat = "natpierce".equals(mode);
         if (nat ? NatPierceVpnService.running : EasyTierVpnService.running) return;
+        if (!NetworkSettings.availableForVpn(this, true, false)) return;
         try {
             JSONObject saved = new SecureSession(this, mode).load();
             if (saved == null || (nat && NatPierceProfile.restoreTarget(saved, storage.load()).optString("target").isEmpty())) return;

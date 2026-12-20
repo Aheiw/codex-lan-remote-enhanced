@@ -508,8 +508,13 @@ public final class SessionService extends Service {
         return NetworkSettings.preferences(this).getString("networkMode", "lan");
     }
 
+    private boolean wantsTunnel(String mode) {
+        return foreground || (waitingOnNatPiercePage && "natpierce".equals(mode))
+            || (liveSync != null && liveSync.recentDemand(System.nanoTime()));
+    }
+
     private boolean canRebuild(RemoteApi owner, long epoch, String mode) {
-        if (!(foreground || (waitingOnNatPiercePage && "natpierce".equals(mode)))
+        if (!wantsTunnel(mode)
                 || stopped || owner != api || epoch != refreshVersion || PairingCoordinator.busy()
                 || owner.hasActiveUploads() || !NetworkSettings.canRestore(this, mode)) return false;
         try {
@@ -522,8 +527,8 @@ public final class SessionService extends Service {
         } catch (Exception unavailable) { return false; }
     }
 
-    private void releaseTunnel(RemoteApi owner, long epoch, String mode) {
-        owner.rebuildWhenUploadsIdle(() -> {
+    private boolean releaseTunnel(RemoteApi owner, long epoch, String mode) {
+        return owner.rebuildWhenUploadsIdle(() -> {
             if (!canRebuild(owner, epoch, mode)) return false;
             boolean nat = "natpierce".equals(mode);
             if (nat && !NatPierceVpnService.isRestoring() && !NatPierceVpnService.verifiedAddress(owner.address)) return false;
@@ -535,6 +540,16 @@ public final class SessionService extends Service {
             tunnelWaitStarted = 0;
             return true;
         });
+    }
+
+    private boolean waitForNetwork(RemoteApi owner, String reason) {
+        owner.uploadNetworkReady();
+        if (owner == api && !stopped && (phase != ConnectionPhase.ERROR || !reason.equals(message))) {
+            phase = ConnectionPhase.ERROR;
+            message = reason;
+            broadcast();
+        }
+        return false;
     }
 
     /** Only the poll worker initiates automatic VPN starts. Never overlap shutdown and startup. */
@@ -549,11 +564,7 @@ public final class SessionService extends Service {
         boolean nat = "natpierce".equals(mode);
         String name = nat ? "皎月连" : "EasyTier";
         if (!NetworkSettings.canRestore(this,mode)) {
-            owner.uploadNetworkReady();
-            phase = ConnectionPhase.ERROR;
-            message = name + " 已暂停 · 点此连接";
-            if (!stopped) broadcast();
-            return false;
+            return waitForNetwork(owner, name + " 已暂停 · 点此连接");
         }
         if (nat ? NatPierceVpnService.releasing() : EasyTierVpnService.releasing()) {
             setConnecting("正在释放旧连接…");
@@ -582,19 +593,21 @@ public final class SessionService extends Service {
             owner.uploadNetworkReady();
             return true;
         }
-        if (!(foreground || (nat && waitingOnNatPiercePage)) || PairingCoordinator.busy()) return false;
+        if (PairingCoordinator.busy()) return false;
+        boolean visible = foreground || (nat && waitingOnNatPiercePage);
+        boolean demand = liveSync != null && liveSync.recentDemand(System.nanoTime());
+        if (!visible && !demand) return waitForNetwork(owner, name + " 已断开 · 等待同步请求");
+        if (!NetworkSettings.availableForVpn(this, visible, demand)) {
+            return waitForNetwork(owner, name + " 等待网络恢复或其他 VPN 断开");
+        }
         if (recovery.exhausted()) {
-            owner.uploadNetworkReady();
-            setConnecting(name + " 多次连接未成功，30 秒后自动重试…");
+            waitForNetwork(owner, name + " 多次连接未成功，30 秒后重新检查");
             waitForRetry(epoch, 30000);
             if (!stopped && owner == api && epoch == refreshVersion) recovery.reset();
             return false;
         }
         if (!canRebuild(owner,epoch,mode)) {
-            phase = ConnectionPhase.ERROR;
-            message = "等待" + name + "配置或 VPN 授权…";
-            if (!stopped) broadcast();
-            return false;
+            return waitForNetwork(owner, "等待" + name + "配置或 VPN 授权");
         }
         if (!recovery.claim(now)) {
             String reason = nat ? NatPierceVpnService.state : "";
@@ -606,7 +619,15 @@ public final class SessionService extends Service {
         awaitingTunnel = true;
         tunnelWaitStarted = now;
         Class<?> service = nat ? NatPierceVpnService.class : EasyTierVpnService.class;
-        startForegroundService(new Intent(this,service).setAction("restore"));
+        try {
+            startForegroundService(new Intent(this,service).setAction("restore"));
+            Diagnostics.recordEvent(visible ? "sync.vpn_restore" : "obsidian.vpn_restore");
+        } catch (IllegalStateException | SecurityException restricted) {
+            awaitingTunnel = false;
+            tunnelWaitStarted = 0;
+            Diagnostics.recordEvent("sync.vpn_start_restricted");
+            return waitForNetwork(owner, "系统限制启动 " + name + " · 请返回 Codex LAN");
+        }
         return false;
     }
     private boolean selectedSynchronized(){
@@ -909,6 +930,17 @@ public final class SessionService extends Service {
                 connectionAnnounced = false;
                 String failure = ConnectionFailure.describe(error);
                 NatPierceVpnService.syncState(owner.address, false, failure);
+                // The first eligible probe can fall after the fast retries, e.g. after an upload or app switch.
+                if (ReconnectPolicy.shouldCheckTunnel(syncFailures, mode, error) && canRebuild(owner,epoch,mode)) {
+                    boolean lost = ReconnectPolicy.confirmedRouteLoss(() -> owner.readChannel().probe("/v1/info", 2000),
+                        () -> !stopped && owner == api && epoch == refreshVersion && wake == wakeGeneration && !owner.hasActiveUploads());
+                    if (lost && releaseTunnel(owner,epoch,mode)) {
+                        syncFailures = 0;
+                        version = ""; opened = "";
+                        continue;
+                    }
+                    Diagnostics.recordEvent("sync.tunnel_kept");
+                }
                 if (!retry || syncFailures > ReconnectPolicy.LIMIT) {
                     Diagnostics.recordState("sync", "failed");
                     phase = ConnectionPhase.ERROR;
@@ -933,13 +965,6 @@ public final class SessionService extends Service {
                 }
                 setConnecting("正在重新连接电脑… " + syncFailures + "/" + ReconnectPolicy.LIMIT);
                 if (transportFailed) {
-                    if (!"lan".equals(mode) && syncFailures == ReconnectPolicy.LIMIT && canRebuild(owner,epoch,mode)) {
-                        // A pinned /info response proves only reachability. /state still confirms login and chat state.
-                        boolean lost = ReconnectPolicy.confirmedRouteLoss(() -> owner.readChannel().probe("/v1/info", 2000),
-                            () -> !stopped && owner == api && epoch == refreshVersion && wake == wakeGeneration && !owner.hasActiveUploads());
-                        if (lost) releaseTunnel(owner,epoch,mode);
-                        else Diagnostics.recordEvent("sync.tunnel_kept");
-                    }
                     try {
                         RemoteApi fresh = new RemoteApi(owner.address,owner.fingerprint,owner.token);
                         synchronized (stateLock) {
