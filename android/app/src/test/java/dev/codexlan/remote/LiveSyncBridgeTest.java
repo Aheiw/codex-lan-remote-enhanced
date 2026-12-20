@@ -80,16 +80,70 @@ public class LiveSyncBridgeTest {
 
     @Test public void failedDialKeepsDemandAcrossHandoverButOnlyForOneMinute() throws Exception {
         RemoteApi api=route(PIN);
-        try(LiveSyncBridge bridge=new LiveSyncBridge(PIN,()->api,0,route->{throw new java.net.ConnectException();})){
+        AtomicInteger attempts=new AtomicInteger();
+        try(LiveSyncBridge bridge=new LiveSyncBridge(PIN,()->api,0,route->{
+            attempts.incrementAndGet();
+            throw new java.net.ConnectException();
+        })){
             bridge.start();
             assertFalse(bridge.recentDemand(System.nanoTime()));
             try(Socket local=connect(bridge)){assertClosed(local);}
+            assertEquals(2,attempts.get());
             bridge.routeChanged();
             long now=System.nanoTime();
             assertTrue(bridge.recentDemand(now));
             assertFalse(bridge.recentDemand(now+TimeUnit.SECONDS.toNanos(60)));
             bridge.close();
             assertFalse(bridge.recentDemand(now));
+        }
+    }
+
+    @Test public void transientDialRetriesBeforeForwardingAndNeverReplaysRequest() throws Exception {
+        RemoteApi api=route(PIN);
+        AtomicInteger attempts=new AtomicInteger();
+        try(ServerSocket server=new ServerSocket(0,4,InetAddress.getByName(HOST));
+            LiveSyncBridge bridge=new LiveSyncBridge(PIN,()->api,0,route->{
+                if(attempts.incrementAndGet()==1)throw new java.net.NoRouteToHostException();
+                return new Socket(HOST,server.getLocalPort());
+            })){
+            server.setSoTimeout(4000);
+            bridge.start();
+            try(Socket client=connect(bridge)){
+                client.getOutputStream().write(72);
+                client.shutdownOutput();
+                try(Socket desktop=server.accept()){
+                    desktop.setSoTimeout(4000);
+                    assertEquals(72,desktop.getInputStream().read());
+                    assertEquals(-1,desktop.getInputStream().read());
+                }
+                assertClosed(client);
+                assertEquals(2,attempts.get());
+            }
+        }
+    }
+
+    @Test public void handshakeFailureAndRetiredRouteNeverRedial() throws Exception {
+        RemoteApi api=route(PIN);
+        for(boolean handover:new boolean[]{false,true}){
+            AtomicInteger attempts=new AtomicInteger();
+            try(LiveSyncBridge bridge=new LiveSyncBridge(PIN,()->api,0,route->{
+                attempts.incrementAndGet();
+                if(handover)throw new java.net.ConnectException();
+                throw new javax.net.ssl.SSLHandshakeException("invalid certificate");
+            })){
+                bridge.start();
+                try(Socket client=connect(bridge)){
+                    if(handover){
+                        long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(2);
+                        while(!LiveSyncBridge.summary().contains("正在重试")&&System.nanoTime()<deadline)Thread.sleep(10);
+                        assertTrue(LiveSyncBridge.summary().contains("正在重试"));
+                        bridge.routeChanged();
+                        Thread.sleep(750);
+                    }
+                    assertClosed(client);
+                    assertEquals(1,attempts.get());
+                }
+            }
         }
     }
 

@@ -5,6 +5,7 @@ import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
@@ -25,6 +26,89 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class RemoteApiUploadIntegrationTest {
+    @Test public void uploadDiagnosticsMeasureOnlyNewBytesAcrossStatusChecks() throws Exception {
+        Path root=Files.createTempDirectory("remote-upload-metrics-");
+        ExecutorService worker=Executors.newSingleThreadExecutor();
+        var storeField=Diagnostics.class.getDeclaredField("store");
+        storeField.setAccessible(true);
+        Object previous=storeField.get(null);
+        DiagnosticLogStore log=new DiagnosticLogStore(root.resolve("diagnostics.log").toFile());
+        try {
+            Path keyPath=root.resolve("test.p12");
+            createKeyStore(keyPath);
+            KeyStore keys=KeyStore.getInstance("PKCS12");
+            char[] password="upload-test-password".toCharArray();
+            try(InputStream input=Files.newInputStream(keyPath)){keys.load(input,password);}
+            KeyManagerFactory manager=KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            manager.init(keys,password);
+            SSLContext tls=SSLContext.getInstance("TLS");
+            tls.init(manager.getKeyManagers(),null,null);
+            String pin=hex(MessageDigest.getInstance("SHA-256").digest(keys.getCertificate("upload-test").getEncoded()));
+            File source=Files.write(root.resolve("source.bin"),new byte[4096]).toFile();
+            try(SSLServerSocket server=(SSLServerSocket)tls.getServerSocketFactory()
+                    .createServerSocket(0,4,java.net.InetAddress.getByName("127.0.0.1"))){
+                String done="{\"done\":true,\"file\":{\"id\":\"ok\"}}";
+                String[] replies={done,"{\"offset\":0}",null,"{\"offset\":1024}",null,done,
+                    "{\"offset\":1024}",done,"{\"offset\":4096}",done};
+                int[] postOffsets={-1,-1,0,-1,1024,-1,-1,1024,-1,-1};
+                Future<?> requests=worker.submit(()->{
+                    for(int i=0;i<replies.length;i++)try(SSLSocket socket=(SSLSocket)server.accept()){
+                        socket.setSoTimeout(10000);
+                        InputStream input=socket.getInputStream();
+                        String request=readHttpLine(input);
+                        var headers=new java.util.TreeMap<String,String>(String.CASE_INSENSITIVE_ORDER);
+                        for(String line;!(line=readHttpLine(input)).isEmpty();){
+                            int cut=line.indexOf(':');
+                            headers.put(line.substring(0,cut),line.substring(cut+1).trim());
+                        }
+                        if(postOffsets[i]<0)assertTrue(request.startsWith("GET "));
+                        else{
+                            assertTrue(request.startsWith("POST "));
+                            assertEquals(String.valueOf(postOffsets[i]),headers.get("Upload-Offset"));
+                            assertEquals(4096-postOffsets[i],input.readNBytes(Integer.parseInt(headers.get("Content-Length"))).length);
+                        }
+                        byte[] body=(replies[i]==null?"{}":replies[i]).getBytes(StandardCharsets.UTF_8);
+                        int code=replies[i]==null?503:200;
+                        OutputStream output=socket.getOutputStream();
+                        output.write(("HTTP/1.1 "+code+" Result\r\nContent-Length: "+body.length+
+                            "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                        output.write(body);
+                        output.flush();
+                    }
+                    return null;
+                });
+                RemoteApi api=new RemoteApi("https://127.0.0.1:"+server.getLocalPort(),pin,"test");
+                storeField.set(null,log);
+                int[] expectedCounts={0,1,2,2};
+                for(int i=0;i<expectedCounts.length;i++){
+                    long start=System.nanoTime();
+                    JSONObject receipt=api.uploadResumable(source,"chat","file.bin","application/octet-stream",
+                        "integration-metrics-"+i,"",api.cancellationToken(),(bytes,retries)->{});
+                    long elapsed=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-start);
+                    assertEquals("ok",receipt.getString("id"));
+                    var samples=log.recentEvents().stream().filter(line->line.contains(" UPLOAD ")).toList();
+                    assertEquals(expectedCounts[i],samples.size());
+                    if(i==1){
+                        String sample=samples.get(0);
+                        assertTrue(sample,sample.contains("bytes=4096 ")&&sample.contains("retries=2 resumed=false"));
+                        long duration=Long.parseLong(sample.split("duration_ms=")[1].split(" ")[0]);
+                        assertTrue(sample,duration>=1400&&duration<=elapsed);
+                        assertTrue(sample,sample.contains("bytes_per_second="+4096000/duration+" "));
+                    }
+                    if(i==2)assertTrue(samples.get(1).matches("(?s).*bytes=3072 .*retries=0 resumed=true.*"));
+                }
+                requests.get(5,TimeUnit.SECONDS);
+            }
+        }finally{
+            worker.shutdownNow();
+            var writer=Diagnostics.class.getDeclaredField("WRITER");
+            writer.setAccessible(true);
+            try{((ExecutorService)writer.get(null)).submit(()->{}).get(5,TimeUnit.SECONDS);}
+            finally{storeField.set(null,previous);}
+            try(var files=Files.walk(root)){for(Path file:files.sorted(Comparator.reverseOrder()).toArray(Path[]::new))Files.deleteIfExists(file);}
+        }
+    }
+
     @Test public void resumeAfterRetryWithParallelChunksAndRangeDownload() throws Exception {
         Path root=Files.createTempDirectory("remote-transfer-");
         ExecutorService workers=Executors.newFixedThreadPool(3);

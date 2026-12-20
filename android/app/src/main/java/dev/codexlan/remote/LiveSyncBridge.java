@@ -148,8 +148,29 @@ final class LiveSyncBridge implements AutoCloseable {
         workers.execute(() -> serve(client, route));
     }
 
+    private Socket openDesktop(Socket client, RemoteApi route) throws Exception {
+        long start=System.nanoTime();
+        try {
+            return connector.open(route);
+        } catch (java.net.SocketException failure) {
+            // A route can be advertised before it is usable. Only retry a fast dial
+            // failure, before either copy loop has forwarded any request bytes.
+            if(System.nanoTime()-start>=java.util.concurrent.TimeUnit.SECONDS.toNanos(1))throw failure;
+            synchronized(this){
+                if(!clients.containsKey(client)||current.get()!=route)throw failure;
+                state="同步连接暂时中断，正在重试";
+                Diagnostics.recordEvent("obsidian.connect_retry");
+            }
+            Thread.sleep(600);
+            synchronized(this){
+                if(!clients.containsKey(client)||current.get()!=route)throw failure;
+            }
+            return connector.open(route);
+        }
+    }
+
     private void serve(Socket client, RemoteApi route) {
-        try (client; Socket desktop = connector.open(route)) {
+        try (client; Socket desktop = openDesktop(client,route)) {
             client.setSoTimeout(180000);
             synchronized(this){
                 // A handover may have retired the client during the handshake.
@@ -162,11 +183,19 @@ final class LiveSyncBridge implements AutoCloseable {
         } catch (Exception error) {
             synchronized(this){
                 if(clients.containsKey(client)){
-                    Diagnostics.recordEvent("obsidian.connect_failed");
-                    if(error instanceof javax.net.ssl.SSLException)state="同步连接失败 · 电脑证书或 TLS 握手异常";
-                    else if(error instanceof java.net.SocketTimeoutException)state="同步连接超时 · 请检查当前网络";
-                    else if(error instanceof java.net.ConnectException)state="电脑同步端口 15984 无法连接";
-                    else state="同步连接失败 · "+error.getClass().getSimpleName();
+                    if(error instanceof javax.net.ssl.SSLException){
+                        Diagnostics.recordEvent("obsidian.handshake_failed");
+                        state="同步连接失败 · 电脑证书或 TLS 握手异常";
+                    }else if(error instanceof java.net.SocketTimeoutException){
+                        Diagnostics.recordEvent("obsidian.connect_timeout");
+                        state="同步连接超时 · 请检查当前网络";
+                    }else if(error instanceof java.net.SocketException){
+                        Diagnostics.recordEvent("obsidian.socket_failed");
+                        state="电脑同步端口 15984 无法连接";
+                    }else{
+                        Diagnostics.recordEvent("obsidian.connect_failed");
+                        state="同步连接失败 · "+error.getClass().getSimpleName();
+                    }
                 }
             }
         } finally {

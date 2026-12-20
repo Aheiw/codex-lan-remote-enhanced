@@ -117,10 +117,10 @@ final class Diagnostics {
         enqueueRecord(current.noteRequest(method,path,stage,status,outcome,durationMillis));
     }
 
-    static void recordUpload(long total, long initialOffset, long startedNanos, int retries) {
+    static void recordUpload(long total, long initialOffset, long elapsedNanos, int retries) {
         DiagnosticLogStore current = store;
         if (current != null) enqueueRecord(current.noteUpload(total, initialOffset,
-            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos), retries));
+            TimeUnit.NANOSECONDS.toMillis(elapsedNanos), retries));
     }
 
     static String summary(Context context){

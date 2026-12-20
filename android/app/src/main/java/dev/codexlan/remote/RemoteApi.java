@@ -665,9 +665,9 @@ final class RemoteApi {
             trace.next(UploadTrace.Stage.VALIDATE);
             String responseBody=bytes.toString("UTF-8");
             if(status!=200)throw uploadError(status,responseBody);
-            JSONObject result=new JSONObject(responseBody);
+            JSONObject result=new JSONObject(responseBody).getJSONObject("file");
             Diagnostics.recordUpload(file.length(),0,System.nanoTime()-trace.started,0);
-            return result.getJSONObject("file");
+            return result;
         }catch(Exception error){
             trace.cancelRequested = cancellationGeneration.get() != cancellationAtStart;
             trace.threadInterrupted = Thread.currentThread().isInterrupted();
@@ -695,7 +695,8 @@ final class RemoteApi {
                     + "&name=" + java.net.URLEncoder.encode(name,"UTF-8")
                     + "&mime=" + java.net.URLEncoder.encode(mime,"UTF-8")
                     + "&key=" + java.net.URLEncoder.encode(uploadId,"UTF-8");
-        long offset=0, initialOffset=0;
+        // Zero is a valid starting point and must survive status checks after retries.
+        long offset=0, initialOffset=-1;
         int retries=0,failures=0,width=1;
         boolean query=true;
         var pool=java.util.concurrent.Executors.newFixedThreadPool(2);
@@ -707,12 +708,13 @@ final class RemoteApi {
                         JSONObject status=call("GET",path,null,null,8000,15000);
                         if(status.has("digest")&&!sha256.equals(status.optString("digest")))throw new ApiException(409,"文件内容已变化，请重新选择");
                         if(status.optBoolean("done")){
-                            Diagnostics.recordUpload(total,initialOffset,System.nanoTime()-startedNanos,retries);
-                            return status.getJSONObject("file");
+                            JSONObject receipt=status.getJSONObject("file");
+                            if(initialOffset>=0)Diagnostics.recordUpload(total,initialOffset,System.nanoTime()-startedNanos,retries);
+                            return receipt;
                         }
                         offset=status.getLong("offset");
-                        if(offset<0||offset>total)throw new java.io.IOException("断点无效");
-                        if(initialOffset==0)initialOffset=offset;
+                        if(offset<0||offset>total||(total>0&&offset==total))throw new java.io.IOException("断点无效");
+                        if(initialOffset<0)initialOffset=offset;
                         progress.update(offset,retries);
                         query=false;
                     }
@@ -734,8 +736,9 @@ final class RemoteApi {
                             throw error;
                         }
                         if(value.optBoolean("done")){
+                            JSONObject receipt=value.getJSONObject("file");
                             Diagnostics.recordUpload(total,initialOffset,System.nanoTime()-startedNanos,retries);
-                            return value.getJSONObject("file");
+                            return receipt;
                         }
                         offset=Math.max(offset,value.getLong("offset"));
                     }
