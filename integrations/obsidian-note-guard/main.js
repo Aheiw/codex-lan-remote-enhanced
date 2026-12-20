@@ -93,17 +93,35 @@ class NoteGuard extends Plugin {
     this.label=this.addStatusBarItem();
     this.label.setText('等待 LiveSync');
     this.app.workspace.onLayoutReady(()=>{
-      this.tick();
+      if(this.unloaded)return;
       this.registerInterval(window.setInterval(()=>this.tick(),3000));
+      this.tick();
     });
   }
   tick(){
+    if(this.unloaded)return;
+    // LiveSync getters throw until services and the local database are ready.
+    try{this.refresh();}
+    catch{
+      this.detach();
+      this.label.setText('等待 LiveSync 初始化，稍后重试');
+    }
+  }
+  refresh(){
     const plugin=this.app.plugins.plugins['obsidian-livesync'];
     const core=plugin?.core;
     const storage=core?.storageAccess;
-    if(!storage||plugin.manifest.version!=='1.0.53'||typeof storage.vaultAccess?._writeOp!=='function'){
+    if(!storage||plugin.manifest.version!=='1.0.53'||typeof storage.vaultAccess?._writeOp!=='function'
+       ||typeof storage.writeFileAuto!=='function'){
       this.detach();
       this.label.setText('笔记保护未启用 · 等待兼容的 LiveSync');
+      return;
+    }
+    const db=core.localDatabase;
+    const local=db?.localDatabase;
+    if(typeof local?.changes!=='function'||typeof db.getConflictedDoc!=='function'){
+      this.detach();
+      this.label.setText('等待 LiveSync 数据库');
       return;
     }
     if(this.storage!==storage){
@@ -121,16 +139,29 @@ class NoteGuard extends Plugin {
         });
       };
     }
-    const db=core.localDatabase;
-    const local=db?.localDatabase;
-    if(local&&local!==this.db&&typeof local.changes==='function'){
-      this.feed?.cancel();
+    if(local!==this.db){
+      this.stopFeed();
       this.db=local;
-      this.feed=local.changes({since:'now',live:true,include_docs:true,conflicts:true,style:'all_docs'})
-        .on('change',({doc})=>{
-          if(!doc?._conflicts?.length||!note(doc.path))return;
-          copyConflicts(this.root,db,doc.path,doc._conflicts).catch(()=>{this.failure='冲突副本保存失败，原版本仍由 LiveSync 管理';});
-        }).on('error',()=>{this.db=null;this.failure='冲突监测中断';});
+      const pending=new Map();
+      const feed=this.feed=local.changes({since:'now',live:true,include_docs:true,conflicts:true,style:'all_docs'});
+      feed.on('change',({doc})=>{
+        if(this.feed!==feed||!doc?._conflicts?.length||!note(doc.path))return;
+        const name=doc.path;
+        for(const revision of doc._conflicts){
+          const key=JSON.stringify([name,revision]);
+          if(pending.has(key))continue;
+          const job=copyConflicts(this.root,db,name,[revision]).catch(()=>{
+            if(this.feed===feed)this.failure='冲突副本保存失败，原版本仍由 LiveSync 管理';
+          }).finally(()=>pending.delete(key));
+          pending.set(key,job);
+        }
+      });
+      const interrupted=()=>{
+        if(this.feed!==feed)return;
+        this.stopFeed();
+        this.label.setText('冲突监测中断，正在重连');
+      };
+      feed.on('error',interrupted).on('complete',interrupted);
     }
     const stats=core.services?.replicator?.replicationStatics?.value;
     const count=(stats?.sent||0)+(stats?.arrived||0);
@@ -138,12 +169,16 @@ class NoteGuard extends Plugin {
     this.count=count;
     this.label.setText(this.failure||`LiveSync · ${stats?.syncStatus||'等待连接'}${this.last?' · 最近同步 '+this.last:''}`);
   }
-  detach(){
-    this.feed?.cancel();
+  stopFeed(){
+    const feed=this.feed;
     this.db=this.feed=null;
+    feed?.cancel();
+  }
+  detach(){
     if(this.storage&&this.storage.writeFileAuto===this.wrapper)this.storage.writeFileAuto=this.original;
     this.storage=null;
+    this.stopFeed();
   }
-  onunload(){this.detach();}
+  onunload(){this.unloaded=true;this.detach();}
 }
 module.exports=NoteGuard;

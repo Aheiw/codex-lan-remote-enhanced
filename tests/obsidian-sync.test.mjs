@@ -52,6 +52,28 @@ test('isolated vault serializes repeated edits, preserves competing drafts and d
   assert.equal(feed.listenerCount('change'),0);
 });
 
+test('note guard retries when LiveSync services are still starting',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'lan-note-guard-start-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const source=await readFile(new URL('../integrations/obsidian-note-guard/main.js',import.meta.url),'utf8');
+  const require=createRequire(import.meta.url),module={};
+  runInNewContext(source,{module,Buffer,require:name=>name==='obsidian'?{Plugin:class{}}:require(name)});
+  const guard=new module.exports(),label={setText(value){this.value=value;}};
+  guard.app={vault:{adapter:{getBasePath:()=>root}},workspace:{getLeavesOfType:()=>[]}};
+  guard.label=label;guard.root=root;
+  let ready=false,writeFileAuto=async()=>true;
+  const storage={vaultAccess:{_writeOp:(_,fn)=>fn()}};
+  Object.defineProperty(storage,'writeFileAuto',{configurable:true,get(){if(!ready)throw Error('database starting');return writeFileAuto;}});
+  const db={localDatabase:{changes:()=>{const feed=new EventEmitter();feed.cancel=()=>{};return feed;}},getConflictedDoc:async()=>null};
+  const core={storageAccess:storage,get localDatabase(){if(!ready)throw Error('database starting');return db;},services:{replicator:{replicationStatics:{value:{syncStatus:'idle'}}}}};
+  guard.app.plugins={plugins:{'obsidian-livesync':{manifest:{version:'1.0.53'},core}}};
+  guard.tick();
+  assert.match(label.value,/等待 LiveSync 初始化|等待 LiveSync 数据库/);
+  ready=true;Object.defineProperty(storage,'writeFileAuto',{configurable:true,writable:true,value:writeFileAuto});guard.tick();
+  assert.equal(typeof guard.wrapper,'function');
+  guard.onunload();
+});
+
 test('LiveSync distinguishes denied requests, successful data transfers and committed checkpoints',async t=>{
   const state={};
   async function listen(handler){
