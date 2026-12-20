@@ -64,15 +64,15 @@ public final class TransferActions extends BroadcastReceiver {
             paused=value;started=0;
             show(value?"已暂停":"正在继续",0,!value);
         }
-        void finish(String state){finish(state,null);}
-        synchronized void finish(String state,File file){
+        void finish(String state){finish(state,null,null);}
+        synchronized void finish(String state,File file,JSONArray source){
             if(!tasks.remove(id,this))return;
             manager().cancel(id,1);
             if(state.isEmpty())return;
             SharedPreferences prefs=app.getSharedPreferences(CHANNEL,Context.MODE_PRIVATE);
             synchronized(TransferActions.class){
                 JSONArray recent=history(prefs);
-                JSONArray next=new JSONArray().put(new JSONArray().put(state+" · "+name.replace('\n',' ')).put(file==null?"":file.getName()));
+                JSONArray next=new JSONArray().put(new JSONArray().put(state+" · "+name.replace('\n',' ')).put(file==null?"":file.getName()).put(source));
                 for(int i=0;i<recent.length()&&next.length()<25;i++)next.put(recent.optJSONArray(i));
                 prefs.edit().putString("history",next.toString()).remove("recent").apply();
             }
@@ -103,7 +103,7 @@ public final class TransferActions extends BroadcastReceiver {
                 JSONArray row=recent.optJSONArray(i-snapshot.size());
                 String file=row==null?"":row.optString(1);
                 if(activity instanceof MainActivity main&&file.matches("[a-f0-9]{64}-[^/\\\\]+"))
-                    main.openCachedTransfer(new File(new File(activity.getCacheDir(),"previews"),file));
+                    main.openCachedTransfer(new File(new File(activity.getCacheDir(),"previews"),file),row.optJSONArray(2));
                 return;
             }
             Task task=snapshot.get(i);

@@ -426,7 +426,14 @@ test('computer files use scoped selection, immutable drafts and the existing att
   assert.equal((await f.request('GET', preview + draft.id, undefined, headers)).status, 403);
   const png = Buffer.from('89504e470d0a1a0a0000', 'hex');
   await writeFile(join(folder, '图片.png'), png);
+  await writeFile(join(folder,'index.htm'),'<link rel="stylesheet" href="style.css">');
+  await writeFile(join(folder,'style.css'),'body{color:red}');
   const images = (await f.request('POST', list, { threadId, id: directory[0].id }, headers)).data.entries;
+  const pageId=images.find(row=>row.name==='index.htm').id;
+  const asset=`/v1/file?threadId=${threadId}&id=${pageId}&computer=1&asset=`;
+  assert.equal((await f.request('GET',asset+'style.css',undefined,headers)).data.toString(),'body{color:red}');
+  assert.deepEqual((await f.request('GET',asset+encodeURIComponent('图片.png'),undefined,headers)).data,png);
+  assert.equal((await f.request('GET',asset+'style.css',undefined,other)).status,403);
   const image = images.find(row => row.name === '图片.png');
   const imageDraft = (await f.request('POST', attach, { threadId, id: image.id }, { ...headers, 'idempotency-key': 'computer-file-000002' })).data.file;
   assert.equal(imageDraft.kind, 'image');

@@ -109,7 +109,9 @@ final class ChatFiles {
         void finish(File file,Exception failure){
             loading.remove(key,this);
             queue.edit().remove(job).apply();
-            notice.finish(canceled?"取消":failure==null?"完成":"失败",file);
+            JSONArray source=file!=null&&file.getName().matches("(?i).*\\.html?$")
+                ?new JSONArray().put(original.fingerprint).put(chat).put(ref.optString("id")).put(ref.optBoolean("computer")):null;
+            notice.finish(canceled?"取消":failure==null?"完成":"失败",file,source);
             if(canceled||failure instanceof RemoteApi.ApiException){
                 temporary.delete();new File(temporary+".etag").delete();
             }
@@ -471,14 +473,19 @@ final class ChatFiles {
             if(!old[i].equals(local)&&(i>=48||total>96L*1024*1024))old[i].delete();
         }
     }
-    void openCached(File local){
+    void openCached(File local,JSONArray source){
         if(!local.isFile()){Toast.makeText(activity,"缓存已清理，请重新下载",Toast.LENGTH_SHORT).show();return;}
         if(local.getName().endsWith("-电脑文件.zip"))save(local);
         else try{
             String name=local.getName().replaceFirst("^[a-f0-9]{64}-","");
             String type=mime(local);
             String kind=type!=null&&type.startsWith("image/")?"image":type!=null&&type.startsWith("text/")?"text":"file";
-            preview(local,new JSONObject().put("name",name).put("kind",kind),null,"");
+            JSONObject ref=new JSONObject().put("name",name).put("kind",kind);
+            RemoteApi api=currentApi;
+            if(source!=null&&api!=null&&api.fingerprint.equals(source.optString(0))){
+                ref.put("id",source.optString(2)).put("computer",source.optBoolean(3));
+                preview(local,ref,api,source.optString(1));
+            }else preview(local,ref,null,"");
         }catch(JSONException e){error(e);}
     }
     private static String hash(String key){try{byte[] bytes=java.security.MessageDigest.getInstance("SHA-256").digest(key.getBytes(StandardCharsets.UTF_8));StringBuilder out=new StringBuilder();for(byte b:bytes)out.append(String.format(java.util.Locale.ROOT,"%02x",b&255));return out.toString();}catch(Exception e){throw new IllegalStateException(e);}}
@@ -506,7 +513,7 @@ final class ChatFiles {
         if(lower.endsWith(".docx")||lower.endsWith(".doc")){worker.execute(()->{try{String value=WordContent.preview(local);ui(()->office(local,value));}catch(Exception e){ui(()->document(local,"此 Word 文档暂时无法预览，可从左上角菜单选择其他应用打开。",false));}});return;}
         if(lower.endsWith(".md")||lower.endsWith(".markdown")||lower.endsWith(".svg")||lower.endsWith(".mmd")||lower.endsWith(".mermaid")){worker.execute(()->{try{String value=DocumentContent.text(local);String rendered=lower.endsWith(".svg")?"```svg\n"+value+"\n```":lower.endsWith(".mmd")||lower.endsWith(".mermaid")?"```mermaid\n"+value+"\n```":value;ui(()->markdown(local,rendered));}catch(Exception e){error(e);}});return;}
         if("image".equals(kind)){worker.execute(()->{try{Bitmap bitmap=decode(local,2400);if(bitmap==null)throw new IOException("图片格式暂不支持");ui(()->imagePreview(local,bitmap,null,null));}catch(Exception e){error(e);}});}
-        else if(extension.equals("html")||extension.equals("htm"))worker.execute(()->{try{String source=DocumentContent.text(local,HTML_PREVIEW_LIMIT);ui(()->html(local,source,api,chat,ref.optString("id")));}catch(Exception e){ui(()->document(local,"HTML 文件过大或无法预览，可从左上角菜单选择其他应用打开。",false));}});
+        else if(extension.equals("html")||extension.equals("htm"))worker.execute(()->{try{String source=DocumentContent.text(local,HTML_PREVIEW_LIMIT);ui(()->html(local,source,api,chat,ref));}catch(Exception e){ui(()->document(local,"HTML 文件过大或无法预览，可从左上角菜单选择其他应用打开。",false));}});
         else if("text".equals(kind))worker.execute(()->{try{String value=DocumentContent.text(local);ui(()->document(local,value,false));}catch(Exception e){ui(()->document(local,"文件内容过大，可从左上角菜单保存或使用其他应用打开。",false));}});
         else if(name.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf"))pdf(local,name);
         else document(local,"文件已读取，可从左上角菜单保存到本地或使用其他应用打开。",false);
@@ -647,7 +654,9 @@ final class ChatFiles {
             web.destroy();
         });
     }
-    private void html(File local,String source,RemoteApi api,String chat,String id){
+    private void html(File local,String source,RemoteApi api,String chat,JSONObject ref){
+        String id=ref.optString("id");
+        String assetQuery=ref.optBoolean("computer")?"&computer=1&asset=":"&asset=";
         UiPalette palette=UiPalette.of(activity);
         android.webkit.WebView web=new android.webkit.WebView(activity);
         android.webkit.WebSettings settings=web.getSettings();
@@ -675,7 +684,7 @@ final class ChatFiles {
                     if(assets==null||uri.getPath()==null||uri.getPath().length()<2)throw new IOException();
                     String path=uri.getPath().substring(1);
                     temp=File.createTempFile("html-asset-",".tmp",activity.getCacheDir());
-                    assets.downloadTo(temp,chat,id,false,(n,total)->{},"&asset="+java.net.URLEncoder.encode(path,"UTF-8"));
+                    assets.downloadTo(temp,chat,id,false,(n,total)->{},assetQuery+java.net.URLEncoder.encode(path,"UTF-8"));
                     String ext=path.substring(path.lastIndexOf('.')+1).toLowerCase(java.util.Locale.ROOT);
                     String type=switch(ext){
                         case "js","mjs" -> "text/javascript";

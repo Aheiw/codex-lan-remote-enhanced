@@ -68,7 +68,7 @@ public final class MainActivity extends Activity {
     private final ExecutorService worker = Executors.newFixedThreadPool(3);
     private final ExecutorService submissions = Executors.newFixedThreadPool(2);
     private final ChatFiles chatFiles = new ChatFiles(this);
-    void openCachedTransfer(File local){chatFiles.openCached(local);}
+    void openCachedTransfer(File local,JSONArray source){chatFiles.openCached(local,source);}
     private AppUpdates appUpdates;
     private UiPalette palette;
     private UiKit ui;
