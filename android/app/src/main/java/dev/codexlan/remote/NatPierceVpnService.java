@@ -356,6 +356,7 @@ public final class NatPierceVpnService extends VpnService {
     @Override public void onRevoke(){
         Diagnostics.recordEvent("natpierce.vpn_revoked");
         stopNetwork("VPN 授权已撤销");
+        SessionService.vpnInterrupted("natpierce");
     }
     @Override public void onDestroy(){stopNetwork(state);if(instance==this&&cleanupComplete)instance=null;super.onDestroy();}
 }

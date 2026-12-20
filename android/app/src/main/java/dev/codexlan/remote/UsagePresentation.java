@@ -256,6 +256,7 @@ final class UsagePresentation {
 
     static String connection(JSONObject state, JSONObject thread, SessionService.ConnectionPhase phase) {
         if (phase == SessionService.ConnectionPhase.ERROR) return "error";
+        if (phase == SessionService.ConnectionPhase.WAITING || phase == SessionService.ConnectionPhase.PAUSED) return "offline";
         if (phase == SessionService.ConnectionPhase.CONNECTING) return "waiting";
         if (state == null) return "connecting";
         if (!state.optBoolean("online")) return "offline";

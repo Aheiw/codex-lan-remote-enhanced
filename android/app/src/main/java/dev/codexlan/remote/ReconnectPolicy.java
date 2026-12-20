@@ -7,6 +7,27 @@ final class ReconnectPolicy {
     synchronized int attempts() { return failures; }
     private long retryAt;
     private int failures;
+    private String interruptedMode;
+    private long settleUntil;
+
+    synchronized void interrupted(String mode, long now) {
+        interruptedMode = mode;
+        // Android can revoke our interface before publishing the replacement VPN.
+        settleUntil = now + 1500;
+        reset();
+    }
+
+    synchronized boolean pending(String mode) {
+        return mode.equals(interruptedMode);
+    }
+
+    synchronized boolean settling(String mode, long now) {
+        return pending(mode) && now < settleUntil;
+    }
+
+    synchronized void clearHandover() {
+        interruptedMode = null;
+    }
 
     synchronized void reset() {
         retryAt = 0;

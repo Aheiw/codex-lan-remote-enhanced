@@ -453,12 +453,18 @@ final class ChatFiles {
         });
     }
 
+    static String previewName(String key,String name){
+        String safe=name.replaceAll("[^\\p{L}\\p{N}._ -]","_");
+        // Keep the extension and leave room for the cache key on byte-limited filesystems.
+        int start=safe.offsetByCodePoints(safe.length(),-Math.min(120,safe.codePointCount(0,safe.length())));
+        while(safe.substring(start).getBytes(StandardCharsets.UTF_8).length>190)start=safe.offsetByCodePoints(start,1);
+        return hash(key)+"-"+(safe.isEmpty()?"file":safe.substring(start));
+    }
     private Transfer transfer(RemoteApi api, String chat, JSONObject ref) {
-        String name=ref.optString("name","file").replaceAll("[^\\p{L}\\p{N}._ -]","_");if(name.length()>120)name=name.substring(name.length()-120);
         String key=api.fingerprint+":"+chat+":"+ref.optString("id");
         Transfer existing=loading.get(key);
         if(existing!=null)return existing;
-        Transfer task=new Transfer(api,chat,ref,key,hash(key)+"-"+name);
+        Transfer task=new Transfer(api,chat,ref,key,previewName(key,ref.optString("name","file")));
         loading.put(key,task);
         task.start();
         return task;
@@ -490,14 +496,32 @@ final class ChatFiles {
     }
     private static String hash(String key){try{byte[] bytes=java.security.MessageDigest.getInstance("SHA-256").digest(key.getBytes(StandardCharsets.UTF_8));StringBuilder out=new StringBuilder();for(byte b:bytes)out.append(String.format(java.util.Locale.ROOT,"%02x",b&255));return out.toString();}catch(Exception e){throw new IllegalStateException(e);}}
     static Bitmap decode(File file,int edge){BitmapFactory.Options options=new BitmapFactory.Options();options.inJustDecodeBounds=true;BitmapFactory.decodeFile(file.getPath(),options);if(options.outWidth<1||options.outHeight<1)return null;options.inSampleSize=1;while(Math.max(options.outWidth,options.outHeight)/options.inSampleSize>edge)options.inSampleSize*=2;options.inJustDecodeBounds=false;return BitmapFactory.decodeFile(file.getPath(),options);}
+    File uploadPreview(File draft,String name){
+        return new File(new File(activity.getCacheDir(),"previews"),previewName(draft.getName(),name));
+    }
+    void retainSentUpload(File draft,String name){
+        File local=uploadPreview(draft,name);
+        File root=local.getParentFile();
+        root.mkdirs();
+        // The draft is no longer needed after send. Reuse its storage for recent transfers.
+        if(draft.length()<=96L*1024*1024 && draft.renameTo(local)){
+            worker.execute(()->trimCache(root,local));
+        }else draft.delete();
+    }
     void openDraft(File draft,String name){
         worker.execute(()->{
             try{
-                File root=new File(activity.getCacheDir(),"previews");root.mkdirs();
-                File local=new File(root,hash(draft.getName())+"-"+name.replaceAll("[/\\\\]","_"));
-                java.nio.file.Files.copy(draft.toPath(),local.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                JSONObject ref=new JSONObject().put("name",name).put("kind","text");
-                ui(()->preview(local,ref,null,""));
+                File local=uploadPreview(draft,name);
+                if(!local.isFile()){
+                    local.getParentFile().mkdirs();
+                    File temp=File.createTempFile("preview-",".tmp",local.getParentFile());
+                    try{
+                        java.nio.file.Files.copy(draft.toPath(),temp.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                        if(!temp.renameTo(local))throw new IOException("保存预览失败");
+                    }finally{temp.delete();}
+                    trimCache(local.getParentFile(),local);
+                }
+                ui(()->openCached(local,null));
             }catch(Exception error){error(error);}
         });
     }

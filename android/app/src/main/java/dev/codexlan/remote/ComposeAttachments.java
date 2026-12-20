@@ -485,10 +485,10 @@ final class ComposeAttachments {
             String serverId=result.getString("id");
             ui(()->{
                 item.working=false;
-                if(item.task!=null)item.task.finish("完成");
                 item.paused=false;item.waiting=false;
                 item.serverId=serverId;
                 item.name=result.optString("name",item.name);
+                if(item.task!=null)item.task.finishUpload("完成",previews.uploadPreview(item.file,item.name));
                 item.mime=result.optString("mime",item.mime);
                 item.directory=remote&&"directory".equals(result.optString("kind"));
                 if(remote&&!item.directory&&!"image".equals(result.optString("kind")))item.mime="application/octet-stream";
@@ -509,15 +509,36 @@ final class ComposeAttachments {
                 },5000);
                 save();updateCard(item,true);return;
             }
-            if(item.task!=null){item.task.finish("失败");item.task=null;}
+            if(item.task!=null){item.task.finishUpload("失败",null);item.task=null;}
             item.state=remote?"添加失败 · 点击重试":"上传失败 · 点击重试";
             item.error=error.getMessage()==null?"连接中断":error.getMessage();
             save();updateCard(item,true);
         });}
         finally{channel.cancel();if(item.uploadChannel==channel)item.uploadChannel=null;channels.remove(channel);}});
     }
+    void openUpload(String id){
+        for(Item item:items){
+            if(item.removed||!id.equals(item.id)||item.file==null)continue;
+            if(!item.serverId.isEmpty())previews.openDraft(item.file,item.name);
+            else if(item.working||item.paused)Toast.makeText(activity,item.state,Toast.LENGTH_SHORT).show();
+            else new AlertDialog.Builder(activity).setTitle(item.name).setMessage(item.error)
+                .setPositiveButton("重试上传",(d,w)->upload(item)).setNegativeButton("关闭",null).show();
+            return;
+        }
+        Toast.makeText(activity,"草稿和预览缓存已移除",Toast.LENGTH_SHORT).show();
+    }
     private void discardRemote(Item item){RemoteApi api=connection.get();if(item.serverId.isEmpty()||api==null||!api.fingerprint.equals(item.computer))return;RemoteApi channel=api.readChannel();channels.add(channel);worker.execute(()->{try{channel.call("DELETE","/v1/upload?threadId="+java.net.URLEncoder.encode(item.chat,"UTF-8")+"&id="+item.serverId,null,null);}catch(Exception ignored){}finally{channel.cancel();channels.remove(channel);}});}
-    void sent(String computer,String chat,JSONArray ids){Set<String> submitted=new HashSet<>();for(int i=0;i<ids.length();i++)submitted.add(ids.optString(i));for(Item item:new ArrayList<>(items))if(item.computer.equals(computer)&&item.chat.equals(chat)&&submitted.contains(item.serverId)){item.removed=true;if(item.file!=null)item.file.delete();items.remove(item);}save();refresh();}
+    void sent(String computer,String chat,JSONArray ids){
+        Set<String> submitted=new HashSet<>();
+        for(int i=0;i<ids.length();i++)submitted.add(ids.optString(i));
+        for(Item item:new ArrayList<>(items)){
+            if(!item.computer.equals(computer)||!item.chat.equals(chat)||!submitted.contains(item.serverId))continue;
+            item.removed=true;
+            if(item.file!=null)previews.retainSentUpload(item.file,item.name);
+            items.remove(item);
+        }
+        save();refresh();
+    }
     private TextView label(String value,int size){TextView view=new TextView(activity);view.setText(value);view.setTextSize(size);view.setTextColor(UiPalette.of(activity).foreground);return view;}
     private void bindItemContent(Item item,UiPalette palette){
         if(item.iconView!=null){

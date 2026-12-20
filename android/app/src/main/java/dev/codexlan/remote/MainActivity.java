@@ -69,6 +69,7 @@ public final class MainActivity extends Activity {
     private final ExecutorService submissions = Executors.newFixedThreadPool(2);
     private final ChatFiles chatFiles = new ChatFiles(this);
     void openCachedTransfer(File local,JSONArray source){chatFiles.openCached(local,source);}
+    void openUpload(String id){attachments.openUpload(id);}
     private AppUpdates appUpdates;
     private UiPalette palette;
     private UiKit ui;
@@ -1442,7 +1443,9 @@ public final class MainActivity extends Activity {
     }
 
     private String connectionStatusText(JSONObject state, JSONObject thread) {
-        if (SessionService.phase == SessionService.ConnectionPhase.CONNECTING) {
+        if (SessionService.phase == SessionService.ConnectionPhase.CONNECTING
+                || SessionService.phase == SessionService.ConnectionPhase.WAITING
+                || SessionService.phase == SessionService.ConnectionPhase.PAUSED) {
             return SessionService.message;
         }
         if (SessionService.phase == SessionService.ConnectionPhase.ERROR) {

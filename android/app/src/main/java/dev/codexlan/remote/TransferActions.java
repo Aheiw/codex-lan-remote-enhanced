@@ -65,14 +65,18 @@ public final class TransferActions extends BroadcastReceiver {
             show(value?"已暂停":"正在继续",0,!value);
         }
         void finish(String state){finish(state,null,null);}
-        synchronized void finish(String state,File file,JSONArray source){
+        void finishUpload(String state,File file){finish(state,file,null,id);}
+        void finish(String state,File file,JSONArray source){finish(state,file,source,"");}
+        private synchronized void finish(String state,File file,JSONArray source,String draftId){
             if(!tasks.remove(id,this))return;
             manager().cancel(id,1);
             if(state.isEmpty())return;
             SharedPreferences prefs=app.getSharedPreferences(CHANNEL,Context.MODE_PRIVATE);
             synchronized(TransferActions.class){
                 JSONArray recent=history(prefs);
-                JSONArray next=new JSONArray().put(new JSONArray().put(state+" · "+name.replace('\n',' ')).put(file==null?"":file.getName()).put(source));
+                JSONArray row=new JSONArray().put(state+" · "+name.replace('\n',' ')).put(file==null?"":file.getName()).put(source);
+                if(!draftId.isEmpty())row.put(draftId);
+                JSONArray next=new JSONArray().put(row);
                 for(int i=0;i<recent.length()&&next.length()<25;i++)next.put(recent.optJSONArray(i));
                 prefs.edit().putString("history",next.toString()).remove("recent").apply();
             }
@@ -102,8 +106,17 @@ public final class TransferActions extends BroadcastReceiver {
             if(i>=snapshot.size()){
                 JSONArray row=recent.optJSONArray(i-snapshot.size());
                 String file=row==null?"":row.optString(1);
-                if(activity instanceof MainActivity main&&file.matches("[a-f0-9]{64}-[^/\\\\]+"))
-                    main.openCachedTransfer(new File(new File(activity.getCacheDir(),"previews"),file),row.optJSONArray(2));
+                if(row==null||!(activity instanceof MainActivity main))return;
+                String draftId=row.optString(3);
+                if(file.matches("[a-f0-9]{64}-[^/\\\\]+")){
+                    File local=new File(new File(activity.getCacheDir(),"previews"),file);
+                    if(local.isFile()||draftId.isEmpty()){
+                        main.openCachedTransfer(local,row.optJSONArray(2));
+                        return;
+                    }
+                }
+                if(!draftId.isEmpty())main.openUpload(draftId);
+                else android.widget.Toast.makeText(activity,"此记录没有可打开的文件",android.widget.Toast.LENGTH_SHORT).show();
                 return;
             }
             Task task=snapshot.get(i);

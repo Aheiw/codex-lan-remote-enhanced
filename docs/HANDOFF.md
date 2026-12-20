@@ -7,7 +7,7 @@
 | 产品 | 版本 | 身份与来源 |
 | --- | --- | --- |
 | Codex 桌面插件 | `0.5.0-render.54` | `codex-lan-desktop`。恢复后台时核对 Windows 进程启动时间，避免进程号复用阻塞启动。分开显示桌面笔记库传输和手机复制检查点，支持 Note Guard 0.2.0 本机线路。 |
-| Android 测试版 | `0.5.0-render.51` | `dev.codexlan.remote.render`，versionCode `82`。支持后台同步通道恢复、断点传输、HTML 预览、诊断分享，并记录 VPN 恢复与上传汇总信息。下文 `.38` 的构建与设备验证记录仅对应旧版。 |
+| Android 测试版 | `0.5.0-render.53` | `dev.codexlan.remote.render`，versionCode `84`。支持后台同步通道恢复、断点传输、HTML 预览、诊断分享和从传输记录打开上传文件。其他应用接管 VPN 后，正在运行的同步服务等待对方断开和网络恢复，再尝试恢复原线路。主动暂停或切换线路会取消这次恢复。下文 `.38` 的构建与设备验证记录仅对应旧版。 |
 | 先前公开 Android 版 | `0.5.0-render.25` | 同包名，versionCode `57`；基线提交 `4de011f7a0b086e163a7ba2774348dee55d70201`，APK SHA-256 `4e097307b5d5fd46187e12e891077af2f6077a6387e673e3d318a4e448b2ee3a`。 |
 
 两端 `.46` 使用 `/v1/state?delta=1&stream=1` 协商。旧桥直接返回 JSON。新桥返回 `application/x-codex-state-v1`，每帧以 4 字节大端长度开头，后跟独立 gzip JSON，解压上限 8 MiB。首帧全量，其后按前一帧版本推送增量，每 10 秒发零长度心跳。断流后先用长轮询补读，30 秒后在下一轮尝试恢复推送。诊断事件为 `sync.stream_open` 和 `sync.stream_fallback`。写操作仍独立发送，不随断流重放。传输沿用原网络与证书固定，不接入外部中继。

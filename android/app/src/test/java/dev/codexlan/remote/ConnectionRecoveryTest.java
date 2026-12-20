@@ -6,6 +6,39 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class ConnectionRecoveryTest {
+    @Test public void handoverWaitsForReplacementAndSurvivesLongVpnSessions() {
+        ReconnectPolicy policy = new ReconnectPolicy();
+        assertTrue(policy.claim(100));
+        policy.interrupted("easytier", 300);
+        assertEquals(0, policy.attempts());
+        assertTrue(policy.settling("easytier", 1799));
+        assertFalse(policy.settling("easytier", 1800));
+        assertFalse(policy.pending("natpierce"));
+        assertFalse(ReconnectPolicy.mayRestore(false, policy.pending("easytier"), true, true));
+        policy.reset();
+        assertFalse(policy.settling("easytier", 900000));
+        assertTrue(ReconnectPolicy.mayRestore(false, policy.pending("easytier"), true, false));
+        policy.clearHandover();
+        assertFalse(ReconnectPolicy.mayRestore(false, policy.pending("easytier"), true, false));
+    }
+
+    @Test public void pendingHandoverDoesNotFollowAModeSwitch() {
+        ReconnectPolicy policy = new ReconnectPolicy();
+        policy.interrupted("natpierce", 10);
+        assertFalse(policy.pending("lan"));
+        assertFalse(policy.settling("easytier", 20));
+        policy.interrupted("easytier", 30);
+        assertFalse(policy.pending("natpierce"));
+        assertTrue(policy.pending("easytier"));
+    }
+
+    @Test public void waitingAndPausedAreNotFailuresOrActiveConnections() throws Exception {
+        JSONObject cached = new JSONObject().put("online", true);
+        assertEquals("offline", UsagePresentation.connection(cached, null, SessionService.ConnectionPhase.WAITING));
+        assertEquals("offline", UsagePresentation.connection(cached, null, SessionService.ConnectionPhase.PAUSED));
+        assertEquals("error", UsagePresentation.connection(cached, null, SessionService.ConnectionPhase.ERROR));
+    }
+
     @Test public void backgroundRestoreRequiresActiveDemandAndAnAvailableNetwork() {
         assertFalse(ReconnectPolicy.mayRestore(false, false, true, false));
         assertTrue(ReconnectPolicy.mayRestore(false, true, true, false));
