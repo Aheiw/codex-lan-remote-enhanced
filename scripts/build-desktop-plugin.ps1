@@ -40,6 +40,8 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-desktop-plugin.ps1') -D
 New-Item -ItemType Directory -Force -Path (Join-Path $taskOutput 'scripts'),(Join-Path $taskOutput 'integrations') | Out-Null
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-live-bridge.ps1') -Destination (Join-Path $taskOutput 'scripts') -Force
 Copy-Item -LiteralPath (Join-Path $taskRoot 'integrations\codexpp-live-bridge') -Destination (Join-Path $taskOutput 'integrations') -Recurse -Force
+Copy-Item -LiteralPath (Join-Path $taskRoot 'integrations\obsidian-note-guard') -Destination (Join-Path $taskOutput 'integrations') -Recurse -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'configure-obsidian-sync.mjs') -Destination (Join-Path $taskOutput 'scripts') -Force
 Copy-Item -LiteralPath (Join-Path $taskRoot 'docs\电脑端插件使用指南.md') -Destination (Join-Path $taskOutput 'README.md') -Force
 Copy-Item -LiteralPath (Join-Path $taskRoot 'docs\CONFIGURATION.md') -Destination (Join-Path $taskOutput 'README.md') -Force
 New-Item -ItemType Directory -Force -Path (Join-Path $taskOutput 'docs') | Out-Null

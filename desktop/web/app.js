@@ -70,9 +70,17 @@ function renderStatus(status) {
     $('badge').textContent = latest.recovery.state === 'starting' ? '正在恢复连接' : '等待网络就绪';
     $('desktopStatus').textContent = '正在自动恢复已保存的连接，第 ' + latest.recovery.attempts + ' 次尝试；网络就绪后会自动重试，也可点击停止取消。';
   }
+  const sync=latest.gateway.obsidian;
+  $('syncStatus').hidden=!sync;
+  if(sync)$('syncStatus').textContent=[
+    `Obsidian · ${sync.listeners.length} 条同步线路`,
+    sync.error?`请求失败 ${sync.error}`:sync.lastResponse?`最近响应 ${new Date(sync.lastResponse).toLocaleString()}`:'等待手机请求',
+    sync.lastCheckpoint?`最近同步检查点 ${new Date(sync.lastCheckpoint).toLocaleString()}`:'尚未收到同步检查点'
+  ].join(' ｜ ');
   const et=latest.easytier;
-  const peerPaths=(et.paths||[]).map(p=>`${p.ipv4||'组网节点'} ${p.route} ${p.transport} ${p.latencyMs??'?'} ms · 丢包 ${p.lossRate??'?'}%`);
-  const probes=(et.probes||[]).map(p=>`${p.peer} ${p.reachable===null?'未测试':p.reachable?`${p.latencyMs} ms`:'不可达'}${p.tcpFailurePercent!=null?` · TCP 失败 ${p.tcpFailurePercent}%`:''}`);
+  const peerPaths=(et.paths||[]).map(p=>`${p.ipv4||'公共节点'} ${p.route} ${p.transport} ${p.latencyMs??'?'} ms · 丢包 ${p.lossRate??'?'}%`);
+  const probes=(et.probes||[]).map(p=>`${p.peer} ${et.connectedPeers?(et.connectedPeers.includes(p.peer)?'已连接':'未连接'):''} ${p.reachable===null?'未测试':p.reachable?`${p.latencyMs} ms`:'不可达'}${p.tcpFailurePercent!=null?` · TCP 失败 ${p.tcpFailurePercent}%`:''}`);
+  if(et.owned&&!et.paths?.some(p=>p.ipv4))peerPaths.unshift('等待组网设备接入');
   $('etStatus').textContent=[`受管实例：${et.state} · 版本 ${et.version}`,et.lastError,...peerPaths,...probes].filter(Boolean).join(' ｜ ');
   if(!running&&et.lastError){
     $('badge').textContent=latest.recovery?.state==='waiting'?'重试中':'启动失败';

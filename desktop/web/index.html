@@ -6,6 +6,7 @@
 <nav class="settings-nav" aria-label="设置导航"><button type="button" class="secondary" data-section="settings">连接设置</button><button type="button" class="secondary" hidden data-section="pair">配对手机</button><button type="button" class="secondary" hidden data-section="devices">授权设备</button><button type="button" class="secondary" id="settingsHelp">下次如何打开设置？</button></nav>
 <section class="overview"><div><span class="label" id="activeMode">当前连接</span><strong id="address">尚未启动</strong><small id="desktopStatus" role="status" aria-live="polite" aria-atomic="true">等待桌面接口</small></div><div class="actions"><button id="start">保存并启用</button><button id="stop" class="secondary">停止当前连接</button></div></section>
 <section id="routes" aria-label="手机接入地址"></section>
+<p id="syncStatus" class="hint" role="status" hidden></p>
 <div class="grid"><section class="card"><h2>连接设置</h2><p class="hint">选择内置 EasyTier 并填写另两条线路的地址，即可三线同时在线。手机首次连接后，点线路名即可切换。</p>
 <form id="settings">
 <label>皎月连虚拟 IPv4（可选）<input id="natHost" list="natAddresses" placeholder="选择 natpierce 网卡地址"><datalist id="natAddresses"></datalist></label>

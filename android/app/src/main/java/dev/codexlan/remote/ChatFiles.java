@@ -21,24 +21,118 @@ final class ChatFiles {
     }
     private final ExecutorService worker=Executors.newFixedThreadPool(2);
     private final java.util.Set<RemoteApi> channels=ConcurrentHashMap.newKeySet();
-    private static final class Transfer implements RemoteApi.DownloadProgress {
+    private final class Transfer implements RemoteApi.DownloadProgress {
         volatile RemoteApi channel;
         volatile boolean canceled;
         volatile int retries;
         TransferActions.Task notice;
-        void toggle(){
-            notice.pause(!notice.paused);
-            RemoteApi api=channel;
-            if(notice.paused&&api!=null)CompletableFuture.runAsync(api::cancel);
+        boolean running;
+        volatile int generation;
+        final CompletableFuture<File> result=new CompletableFuture<>();
+        final RemoteApi original;
+        final String chat,job,key;
+        final JSONObject ref;
+        final File temporary,local;
+        final SharedPreferences queue=activity.getSharedPreferences("pending-downloads",Context.MODE_PRIVATE);
+
+        Transfer(RemoteApi api,String chat,JSONObject ref,String key,String filename){
+            original=api;this.chat=chat;this.ref=ref;this.key=key;job=hash(key);
+            local=new File(new File(activity.getCacheDir(),"previews"),filename);
+            temporary=new File(new File(activity.getFilesDir(),"download-parts"),hash(filename)+".part");
+            notice=new TransferActions.Task(activity,job,"下载 · "+ref.optString("name"),this::toggle,this::cancel);
+            if(ref.optBoolean("paused"))notice.pause(true);
+            persist();
         }
-        void cancel(){
-            canceled=true;
+        void persist(){
+            try{
+                JSONObject row=new JSONObject().put("chat",chat).put("fingerprint",original.fingerprint)
+                    .put("id",ref.optString("id")).put("name",ref.optString("name")).put("paused",notice.paused)
+                    .put("kind",ref.optString("kind")).put("computer",ref.optBoolean("computer"))
+                    .put("selection",ref.optJSONArray("selection"));
+                queue.edit().putString(job,row.toString()).apply();
+            }catch(JSONException ignored){}
+        }
+        void interrupt(){
+            generation++;
             RemoteApi api=channel;
             if(api!=null)CompletableFuture.runAsync(api::cancel);
         }
+        void toggle(){
+            if(canceled||result.isDone()||closed)return;
+            notice.pause(!notice.paused);
+            persist();
+            if(notice.paused)interrupt();else start();
+        }
+        void cancel(){
+            if(canceled||result.isDone()||closed)return;
+            canceled=true;
+            queue.edit().remove(job).apply();
+            notice.finish("取消");
+            interrupt();
+            if(!running)finish(null,new InterruptedIOException());
+        }
+        // Scheduling and completion run on the main thread. Only active I/O uses a worker.
+        void start(){
+            if(closed||running||notice.paused||canceled||result.isDone())return;
+            running=true;
+            int attempt=++generation;
+            RemoteApi latest=currentApi;
+            RemoteApi source=latest!=null&&latest.fingerprint.equals(original.fingerprint)?latest:original;
+            worker.execute(()->{
+                RemoteApi active=source.readChannel();
+                channel=active;channels.add(active);
+                try{
+                    if(closed||canceled||notice.paused||attempt!=generation)throw new InterruptedIOException();
+                    File file=download(active);
+                    ui(()->complete(attempt,file,null));
+                }catch(Exception error){
+                    ui(()->complete(attempt,null,error));
+                }finally{channels.remove(active);active.cancel();}
+            });
+        }
+        void complete(int attempt,File file,Exception failure){
+            running=false;channel=null;
+            if(canceled){finish(null,new InterruptedIOException());return;}
+            if(file!=null){finish(file,null);return;}
+            if(attempt!=generation){start();return;}
+            if(failure instanceof IOException && !(failure instanceof FileNotFoundException)
+                && (++retries<=6||failure instanceof java.net.SocketException||failure instanceof java.net.UnknownHostException
+                    ||failure instanceof java.net.SocketTimeoutException)){
+                notice.show("等待网络恢复 · 重试 "+retries,0,false);
+                activity.getWindow().getDecorView().postDelayed(()->{
+                    if(attempt==generation)start();
+                },Math.min(15000,500L<<Math.min(5,retries)));
+                return;
+            }
+            finish(null,failure);
+        }
+        void finish(File file,Exception failure){
+            loading.remove(key,this);
+            queue.edit().remove(job).apply();
+            notice.finish(canceled?"取消":failure==null?"完成":"失败",file);
+            if(canceled||failure instanceof RemoteApi.ApiException){
+                temporary.delete();new File(temporary+".etag").delete();
+            }
+            if(ref.has("selection")&&(failure==null||canceled||failure instanceof RemoteApi.ApiException))
+                worker.execute(()->FolderTransfer.clear(temporary));
+            if(failure==null)result.complete(file);else result.completeExceptionally(new CompletionException(failure));
+        }
+        File download(RemoteApi api)throws Exception{
+            File root=local.getParentFile();
+            if(!root.isDirectory()&&!root.mkdirs()&&!root.isDirectory())throw new FileNotFoundException("无法建立文件缓存");
+            if(local.isFile()&&System.currentTimeMillis()-local.lastModified()<60000)return local;
+            temporary.getParentFile().mkdirs();
+            if(ref.has("selection")){
+                FolderTransfer.fetch(api,chat,ref.getJSONArray("selection"),temporary,
+                    ()->closed||canceled||notice.paused,this);
+            }else api.downloadTo(temporary,chat,ref.optString("id"),false,this,ref.optBoolean("computer")?"&computer=1":"");
+            if(canceled||closed)throw new InterruptedIOException();
+            if(!temporary.renameTo(local))throw new FileNotFoundException("保存预览失败");
+            trimCache(root,local);
+            return local;
+        }
         volatile long received;
         volatile long total = -1;
-        CompletableFuture<File> result;
 
         public void update(long bytes, long expected) {
             total = expected;
@@ -58,8 +152,14 @@ final class ChatFiles {
         for(var entry:queue.getAll().entrySet()){
             try{
                 JSONObject row=new JSONObject((String)entry.getValue());
-                if(!api.fingerprint.equals(row.getString("fingerprint"))||row.optBoolean("paused"))continue;
-                transfer(api,row.getString("chat"),row);
+                if(!api.fingerprint.equals(row.getString("fingerprint")))continue;
+                String chat=row.getString("chat");
+                Transfer task=transfer(api,chat,row);
+                task.result.whenComplete((file,failure)->ui(()->{
+                    if(task.canceled)return;
+                    if(failure!=null)error(failure);
+                    else Toast.makeText(activity,"下载完成，可在传输任务中打开",Toast.LENGTH_SHORT).show();
+                }));
             }catch(Exception invalid){queue.edit().remove(entry.getKey()).apply();}
         }
     }
@@ -86,26 +186,11 @@ final class ChatFiles {
             catch(Exception e){error(e);}
             return;
         }
-        RemoteApi channel=api.readChannel();channels.add(channel);
-        String id=java.util.UUID.randomUUID().toString();
-        Transfer task=new Transfer();task.channel=channel;
-        task.notice=new TransferActions.Task(activity,id,"下载 · 文件夹",task::toggle,task::cancel);
-        Dialog progress=fileDialog("电脑文件.zip",task,null);
-        worker.execute(()->{
-            File root=new File(activity.getCacheDir(),"previews");root.mkdirs();
-            File zip=new File(root,hash(id)+"-电脑文件.zip");
-            try{
-                for(;;){
-                    if(closed||task.canceled)throw new InterruptedIOException();
-                    if(task.notice.paused){Thread.sleep(200);continue;}
-                    try{FolderTransfer.fetch(channel,chat,rows,zip,()->closed||task.canceled||task.notice.paused);break;}
-                    catch(Exception e){if(!task.notice.paused)throw e;}
-                }
-                task.notice.finish("完成");ui(()->save(zip));
-            }catch(Exception e){
-                zip.delete();task.notice.finish(task.canceled?"取消":"失败");if(!task.canceled)error(e);
-            }finally{channels.remove(channel);channel.cancel();ui(progress::dismiss);}
-        });
+        try{
+            JSONArray selection=new JSONArray(rows);
+            openLink(api,chat,new JSONObject().put("selection",selection).put("name","电脑文件.zip")
+                .put("id","zip-"+hash(selection.toString())));
+        }catch(JSONException invalid){error(invalid);}
     }
     void openLink(RemoteApi api, String chat, JSONObject ref) {
         if ("directory".equals(ref.optString("kind"))) { showFolder(ref); return; }
@@ -118,6 +203,7 @@ final class ChatFiles {
             if (failure != null) new AlertDialog.Builder(activity).setTitle("下载失败")
                 .setMessage(failure.getCause()==null?"连接已中断":failure.getCause().getMessage())
                 .setPositiveButton("重试",(d,w)->openLink(api,chat,ref)).setNegativeButton("关闭",null).show();
+            else if(showPreview&&ref.has("selection"))save(local);
             else if (showPreview) preview(local, ref,api,chat);
             else Toast.makeText(activity, "已缓存，再次点击链接即可打开", Toast.LENGTH_SHORT).show();
         }));
@@ -163,13 +249,16 @@ final class ChatFiles {
             size.setTextColor(kit.muted);
             size.setPadding(0, dp(9), 0, dp(6));
             card.addView(size);
+            Button toggle=kit.secondaryButton(transfer.notice.paused?"继续":"暂停");
             Runnable tick = new Runnable() {
                 @Override public void run() {
                     if (!dialog.isShowing()) return;
                     long bytes = transfer.received;
                     long total = transfer.total;
-                    bar.setIndeterminate(total <= 0&&!transfer.notice.paused);
-                    title.setText(transfer.notice.paused?"已暂停":"正在下载文件");
+                    boolean waiting=transfer.notice.label.startsWith("等待网络");
+                    bar.setIndeterminate(total <= 0&&!transfer.notice.paused&&!waiting);
+                    title.setText(transfer.notice.paused?"已暂停":waiting?"等待网络恢复":"正在下载文件");
+                    toggle.setText(transfer.notice.paused?"继续":"暂停");
                     if (total > 0) {
                         int value = (int) Math.min(1000, bytes * 1000.0 / total);
                         bar.setProgress(value);
@@ -177,7 +266,7 @@ final class ChatFiles {
                         size.setText(formatSize(bytes) + " / " + formatSize(total)+"\n"+transfer.notice.label);
                     } else if (bytes > 0) {
                         size.setText("已下载 " + formatSize(bytes));
-                    }
+                    } else size.setText(transfer.notice.label);
                     bar.postDelayed(this, 120);
                 }
             };
@@ -186,7 +275,6 @@ final class ChatFiles {
             Button background = kit.secondaryButton("后台下载");
             background.setOnClickListener(v -> dialog.dismiss());
             card.addView(background);
-            Button toggle=kit.secondaryButton(transfer.notice.paused?"继续":"暂停");
             toggle.setOnClickListener(v->{transfer.notice.toggle.run();toggle.setText(transfer.notice.paused?"继续":"暂停");});
             card.addView(toggle);
             Button cancel=kit.secondaryButton("取消下载");
@@ -365,76 +453,33 @@ final class ChatFiles {
 
     private Transfer transfer(RemoteApi api, String chat, JSONObject ref) {
         String name=ref.optString("name","file").replaceAll("[^\\p{L}\\p{N}._ -]","_");if(name.length()>120)name=name.substring(name.length()-120);
-        String key=api.fingerprint+":"+chat+":"+ref.optString("id");final String filename=hash(key)+"-"+name;
-        Transfer transfer = loading.computeIfAbsent(key, k -> {
-            Transfer task = new Transfer();
-            SharedPreferences queue=activity.getSharedPreferences("pending-downloads",Context.MODE_PRIVATE);
-            String job=hash(key);
-            java.util.function.Consumer<Boolean> persist=paused->{
-                if(ref.optBoolean("computer"))return;
-                try{
-                    JSONObject row=new JSONObject().put("chat",chat).put("fingerprint",api.fingerprint)
-                        .put("id",ref.optString("id")).put("name",ref.optString("name")).put("paused",paused);
-                    queue.edit().putString(job,row.toString()).apply();
-                }catch(Exception ignored){}
-            };
-            persist.accept(false);
-            task.notice=new TransferActions.Task(activity,job,"下载 · "+ref.optString("name"),()->{
-                task.toggle();persist.accept(task.notice.paused);
-            },()->{task.cancel();queue.edit().remove(job).apply();});
-            task.result = CompletableFuture.supplyAsync(() -> download(api, chat, ref, filename, task), worker);
-            task.result.whenComplete((file,failure)->{
-                if(file!=null||task.canceled||failure!=null&&failure.getCause() instanceof RemoteApi.ApiException)
-                    queue.edit().remove(job).apply();
-            });
-            return task;
-        });
-        transfer.result.whenComplete((value, error) -> {
-            loading.remove(key, transfer);
-            transfer.notice.finish(transfer.canceled?"取消":error==null?"完成":"失败");
-        });
-        return transfer;
+        String key=api.fingerprint+":"+chat+":"+ref.optString("id");
+        Transfer existing=loading.get(key);
+        if(existing!=null)return existing;
+        Transfer task=new Transfer(api,chat,ref,key,hash(key)+"-"+name);
+        loading.put(key,task);
+        task.start();
+        return task;
     }
-    private File download(RemoteApi api, String chat, JSONObject ref, String filename, Transfer task) {
-            RemoteApi channel=api.readChannel();channels.add(channel);
-            try{
-                File root=new File(activity.getCacheDir(),"previews");if(!root.isDirectory()&&!root.mkdirs()&&!root.isDirectory())throw new IOException("无法建立文件缓存");
-                File local=new File(root,filename);if(local.isFile()&&System.currentTimeMillis()-local.lastModified()<60000)return local;
-                File parts=new File(activity.getFilesDir(),"download-parts");parts.mkdirs();
-                File temporary=new File(parts,hash(filename)+".part");
-                task.channel=channel;
-                try {
-                    for(;;){
-                        if(closed||task.canceled)throw new InterruptedIOException();
-                        if(task.notice.paused){Thread.sleep(200);continue;}
-                        try{
-                            RemoteApi latest=currentApi;
-                            if(latest!=null&&latest.fingerprint.equals(api.fingerprint)&&!latest.address.equals(channel.address)){
-                                channels.remove(channel);channel.cancel();channel=latest.readChannel();channels.add(channel);task.channel=channel;
-                            }
-                            channel.downloadTo(temporary,chat,ref.optString("id"),false,task,ref.optBoolean("computer")?"&computer=1":"");
-                            if(task.canceled)throw new InterruptedIOException();
-                            break;
-                        }catch(IOException failure){
-                            if(task.canceled||closed)throw failure;
-                            if(task.notice.paused)continue;
-                            if(++task.retries>6)throw failure;
-                            task.notice.show("等待网络恢复 · 重试 "+task.retries,0,false);
-                            Thread.sleep(Math.min(8000,500L<<task.retries));
-                        }
-                    }
-                    if(!temporary.renameTo(local))throw new IOException("保存预览失败");
-                } catch(Exception downloadError) {
-                    if (!filename.toLowerCase(java.util.Locale.ROOT).endsWith(".apk") && !(downloadError instanceof InterruptedIOException)
-                        && local.isFile() && local.length()>0) return local;
-                    throw downloadError;
-                } finally {
-                    if(task.canceled){temporary.delete();new File(temporary+".etag").delete();}
-                    task.channel=null;
-                }
-                File[] old=root.listFiles((dir,entry)->!entry.endsWith(".tmp"));if(old!=null){java.util.Arrays.sort(old,java.util.Comparator.comparingLong(File::lastModified).reversed());long total=0;for(int i=0;i<old.length;i++){total+=old[i].length();if(!old[i].equals(local)&&(i>=48||total>96L*1024*1024))old[i].delete();}}
-                return local;
-            }catch(Exception e){throw new CompletionException(e);}finally{channels.remove(channel);channel.cancel();}
+    private static void trimCache(File root,File local){
+        File[] old=root.listFiles((dir,entry)->!entry.endsWith(".tmp"));
+        if(old==null)return;
+        java.util.Arrays.sort(old,java.util.Comparator.comparingLong(File::lastModified).reversed());
+        long total=0;
+        for(int i=0;i<old.length;i++){
+            total+=old[i].length();
+            if(!old[i].equals(local)&&(i>=48||total>96L*1024*1024))old[i].delete();
+        }
+    }
+    void openCached(File local){
+        if(!local.isFile()){Toast.makeText(activity,"缓存已清理，请重新下载",Toast.LENGTH_SHORT).show();return;}
+        if(local.getName().endsWith("-电脑文件.zip"))save(local);
+        else try{
+            String name=local.getName().replaceFirst("^[a-f0-9]{64}-","");
+            String type=mime(local);
+            String kind=type!=null&&type.startsWith("image/")?"image":type!=null&&type.startsWith("text/")?"text":"file";
+            preview(local,new JSONObject().put("name",name).put("kind",kind),null,"");
+        }catch(JSONException e){error(e);}
     }
     private static String hash(String key){try{byte[] bytes=java.security.MessageDigest.getInstance("SHA-256").digest(key.getBytes(StandardCharsets.UTF_8));StringBuilder out=new StringBuilder();for(byte b:bytes)out.append(String.format(java.util.Locale.ROOT,"%02x",b&255));return out.toString();}catch(Exception e){throw new IllegalStateException(e);}}
     static Bitmap decode(File file,int edge){BitmapFactory.Options options=new BitmapFactory.Options();options.inJustDecodeBounds=true;BitmapFactory.decodeFile(file.getPath(),options);if(options.outWidth<1||options.outHeight<1)return null;options.inSampleSize=1;while(Math.max(options.outWidth,options.outHeight)/options.inSampleSize>edge)options.inSampleSize*=2;options.inJustDecodeBounds=false;return BitmapFactory.decodeFile(file.getPath(),options);}

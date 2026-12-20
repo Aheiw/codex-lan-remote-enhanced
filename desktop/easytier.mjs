@@ -45,7 +45,7 @@ export class EasyTierManager {
     return {
       owned: !!this.child, pid: this.child?.pid, state: this.state, version: '2.6.4',
       rpcLoopbackOnly: true, lastExit: this.lastExit || null, lastError: this.lastError || '', admin:this.admin,
-      paths:this.paths||[], probes:this.probes||[],
+      paths:this.paths||[], probes:this.probes||[],connectedPeers:this.connectedPeers??null,
     };
   }
   diagnostics() {
@@ -88,10 +88,9 @@ export class EasyTierManager {
       { windowsHide: true, cwd: this.dataDir, env: { ...env, ET_NETWORK_SECRET: secret }, stdio: ['ignore', 'ignore', 'pipe'] });
     this.child = child; this.signature = signature; this.state = '启动中'; this.rpcPort = et.rpcPort; this.lastExit = null;
     this.lastError = '';
-    this.stderr = '';this.paths=[];this.probes=[];
-    void Promise.all(et.peers.map(peer=>probePeer(peer))).then(results=>{
-      if(this.child===child)this.probes=results;
-    }).catch(()=>{});
+    this.stderr = '';this.paths=[];this.probes=[];this.connectedPeers=null;
+    this.peers=et.peers;
+    this.probeNodes();
     let pending='',overflow=false;
     const capture=value=>{
       for(const part of String(value).split(/(?<=\n)/)){
@@ -129,13 +128,31 @@ export class EasyTierManager {
     });
     return this.status();
   }
+  probeNodes(){
+    const owner=this.child;
+    this.lastProbe=Date.now();
+    void Promise.all(this.peers.map(peer=>probePeer(peer))).then(results=>{
+      if(this.child===owner)this.probes=results;
+    }).catch(()=>{});
+  }
   async refreshPaths(){
     const owner=this.child;
     if(!owner)return;
+    if(this.peers&&Date.now()-this.lastProbe>=120000)this.probeNodes();
+    const query=async (...command)=>{
+      const {stdout}=await this.runCommand(join(this.binDir,'easytier-cli.exe'),['-p',`127.0.0.1:${this.rpcPort}`,'--output','json',...command],{windowsHide:true,timeout:5000,maxBuffer:1048576});
+      return JSON.parse(stdout);
+    };
+    const [peers,connectors]=await Promise.all([
+      query('peer').catch(()=>null),query('connector','list').catch(()=>null)
+    ]);
+    if(owner!==this.child)return;
+    // The core keeps all configured connectors alive in parallel. Never expose unconfigured RPC URLs.
+    this.connectedPeers=Array.isArray(connectors)?(this.peers||[]).filter(peer=>
+      connectors.some(row=>row?.status===0&&(row.url?.url===peer||row.url===peer))
+    ):null;
     try{
-      const {stdout}=await this.runCommand(join(this.binDir,'easytier-cli.exe'),['-p',`127.0.0.1:${this.rpcPort}`,'--output','json','peer'],{windowsHide:true,timeout:5000,maxBuffer:1048576});
-      const peers=JSON.parse(stdout);
-      if(owner!==this.child||!Array.isArray(peers))return;
+      if(!Array.isArray(peers)){this.paths=[];return;}
       this.paths=peers.filter(row=>row.cost!=='Local').slice(0,32).map(row=>({
         ipv4:String(row.ipv4||'').replace(/[^0-9./]/g,'').slice(0,20),
         route:/relay/i.test(row.cost)?'中继':/p2p/i.test(row.cost)?'直连':'未知',
@@ -155,7 +172,7 @@ export class EasyTierManager {
   }
   async stop() {
     const child = this.child; if (!child) return;
-    this.child = null; this.state = '已暂停';this.paths=[];
+    this.child = null; this.state = '已暂停';this.paths=[];this.connectedPeers=null;this.probes=[];
     // Only the exact ChildProcess created above is eligible for termination.
     await new Promise(resolve => { const timer = setTimeout(resolve, 5000); child.once('exit', () => { clearTimeout(timer); resolve(); }); child.kill(); });
   }

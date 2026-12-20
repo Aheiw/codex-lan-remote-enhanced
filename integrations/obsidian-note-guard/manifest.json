@@ -1,0 +1,9 @@
+{
+  "id": "codex-lan-note-guard",
+  "name": "Codex LAN Note Guard",
+  "version": "0.1.0",
+  "minAppVersion": "1.6.0",
+  "description": "Protect Markdown writes and keep conflict copies alongside Self-hosted LiveSync.",
+  "author": "Codex LAN",
+  "isDesktopOnly": true
+}

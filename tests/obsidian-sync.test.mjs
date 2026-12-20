@@ -4,6 +4,85 @@ import {mkdtemp,mkdir,writeFile,readFile,rm,readdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {configureVault,liveSyncOptions} from '../scripts/configure-obsidian-sync.mjs';
+import {forwardSync} from '../desktop/live-sync.mjs';
+import {createServer} from 'node:http';
+import {once} from 'node:events';
+import {EventEmitter} from 'node:events';
+import {createRequire} from 'node:module';
+import {runInNewContext} from 'node:vm';
+
+test('isolated vault serializes repeated edits, preserves competing drafts and deduplicates conflict copies',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'lan-note-guard-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const file=join(root,'note.md');
+  const source=await readFile(new URL('../integrations/obsidian-note-guard/main.js',import.meta.url),'utf8');
+  const require=createRequire(import.meta.url);
+  const module={};
+  runInNewContext(source,{module,Buffer,require:name=>name==='obsidian'?{Plugin:class{}}:require(name)});
+  const guard=new module.exports();
+  const feed=new EventEmitter();
+  feed.cancel=()=>feed.removeAllListeners();
+  const db={localDatabase:{changes:()=>feed},getConflictedDoc:async(path,rev)=>({path,rev,data:'offline phone edit'})};
+  let tail=Promise.resolve(),dirty=false,delegated=0;
+  const original=async()=>{delegated++;};
+  const storage={writeFileAuto:original,vaultAccess:{_writeOp:(_,fn)=>tail=tail.catch(()=>{}).then(fn)}};
+  const plugin={manifest:{version:'1.0.53'},core:{storageAccess:storage,localDatabase:db}};
+  guard.app={plugins:{plugins:{'obsidian-livesync':plugin}},workspace:{getLeavesOfType:()=>dirty?
+    [{view:{file:{path:'note.md'},editor:{getValue:()=> 'local unsaved edit'}}}]:[]}};
+  guard.label={setText(){}};
+  guard.root=root;
+  guard.tick();
+  const write=value=>storage.writeFileAuto('note.md',value,{mtime:Date.now()});
+  await Promise.all(['first','second','third'].map(write));
+  assert.equal(await readFile(file,'utf8'),'third');
+  dirty=true;
+  await assert.rejects(write('phone edit'),/冲突副本/);
+  await assert.rejects(write('phone edit'),/冲突副本/);
+  assert.equal(await readFile(file,'utf8'),'third');
+  feed.emit('change',{doc:{path:'note.md',_conflicts:['2-test','2-test']}});
+  for(let i=0;i<100&&(await readdir(root)).length!==3;i++)await new Promise(resolve=>setTimeout(resolve,10));
+  const copies=(await readdir(root)).filter(name=>name.includes('冲突副本'));
+  assert.equal(copies.length,2);
+  assert.deepEqual((await Promise.all(copies.map(name=>readFile(join(root,name),'utf8')))).sort(),['offline phone edit','phone edit']);
+  assert.equal((await readdir(root)).some(name=>name.endsWith('.tmp')),false);
+  await storage.writeFileAuto('.obsidian/workspace.json','ignored',{mtime:Date.now()});
+  assert.equal(delegated,1);
+  guard.onunload();
+  assert.equal(storage.writeFileAuto,original);
+  assert.equal(feed.listenerCount('change'),0);
+});
+
+test('LiveSync distinguishes denied requests, successful data transfers and committed checkpoints',async t=>{
+  const state={};
+  async function listen(handler){
+    const server=createServer(handler);
+    server.listen(0,'127.0.0.1');
+    await once(server,'listening');
+    t.after(()=>{server.closeAllConnections();server.close();});
+    return server.address().port;
+  }
+  const db=await listen(async(req,res)=>{
+    if(!req.headers.authorization)return res.writeHead(401).end();
+    if(req.url.endsWith('/conflict'))return res.writeHead(409).end();
+    res.writeHead(201);
+    for await(const bytes of req)res.write(bytes);
+    res.end();
+  });
+  const port=await listen((req,res)=>forwardSync(req,res,state,db));
+  const url=`http://127.0.0.1:${port}/notes/`;
+  const put={method:'PUT',body:'private-data'.repeat(50000),headers:{authorization:'private-value'}};
+  assert.equal((await fetch(url+'_local/test',{method:'PUT'})).status,401);
+  assert.equal(state.error,'HTTP 401');
+  assert.equal(state.lastResponse,undefined);
+  assert.equal(await (await fetch(url+'doc',put)).text(),put.body);
+  assert.ok(state.lastResponse);
+  assert.equal((await fetch(url+'_local/conflict',put)).status,409);
+  assert.equal(state.lastCheckpoint,undefined);
+  assert.equal(await (await fetch(url+'_local/test',put)).text(),put.body);
+  assert.ok(state.lastCheckpoint);
+  assert.equal(state.error,null);
+  assert.doesNotMatch(JSON.stringify(state),/private|notes|test/);
+});
 
 test('LiveSync tuning retains existing profiles, queues edits and preserves conflict revisions',async t=>{
   const root=await mkdtemp(join(tmpdir(),'sync-options-'));

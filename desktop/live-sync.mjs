@@ -1,46 +1,61 @@
-import { createServer } from 'node:tls';
-import { connect } from 'node:net';
+import { createServer } from 'node:https';
+import { request } from 'node:http';
 import { lanPeer } from '../server/lan-access.mjs';
 
-// Opt-in TLS for the local CouchDB instance. CouchDB owns authentication.
-function listen(host, tls, listeners,state) {
-  const connections = new Set();
-  const server = createServer({ ...tls, minVersion: 'TLSv1.2', handshakeTimeout: 8000 }, client => {
-    if (!lanPeer(client.remoteAddress, client.localAddress, host)) return client.destroy();
-    const database = connect(5984, '127.0.0.1');
-    const finish = () => {
-      client.destroy();
-      database.destroy();
-      connections.delete(client);
-    };
-    connections.add(client);
-    database.once('connect',()=>{state.lastConnection=new Date().toISOString();state.error=null;});
-    database.once('data',bytes=>{
-      const status=/^HTTP\/1\.[01] (\d{3})/.exec(bytes.toString('ascii',0,16))?.[1];
-      if(status>=200&&status<300)state.lastResponse=new Date().toISOString();
-      if(status>=400)state.error='HTTP '+status;
+// Only observe completed responses. Never retain URLs, credentials or document bodies.
+export function forwardSync(client, response, state, port=5984) {
+  const checkpoint=client.method==='PUT' && /^\/[^/?]+\/_local(?:\/|%2f)[^/?]+/i.test(client.url);
+  state.lastConnection=new Date().toISOString();
+  const headers={...client.headers};
+  delete headers.connection;
+  delete headers['keep-alive'];
+  const database=request({hostname:'127.0.0.1',port,method:client.method,path:client.url,headers},reply=>{
+    const outgoing={...reply.headers};
+    delete outgoing.connection;
+    delete outgoing['keep-alive'];
+    response.writeHead(reply.statusCode,outgoing);
+    reply.once('error',()=>response.destroy());
+    reply.once('end',()=>{
+      if(!reply.complete)return;
+      const status=reply.statusCode;
+      if(status>=200&&status<300){
+        state.lastResponse=new Date().toISOString();
+        if(checkpoint)state.lastCheckpoint=state.lastResponse;
+        state.error=null;
+      }else if(status>=400&&status!==404)state.error='HTTP '+status;
     });
-    database.once('error',error=>{state.error=error.code||'CouchDB unavailable';});
-    for (const socket of [client, database]) {
-      socket.on('error', finish);
-      socket.once('close', finish);
-      socket.setTimeout(180000, finish);
-    }
-    client.pipe(database).pipe(client);
+    reply.pipe(response);
+  });
+  database.setTimeout(180000,()=>database.destroy(Error('timeout')));
+  database.on('error',error=>{
+    if(response.destroyed)return;
+    state.error=error.code||'CouchDB unavailable';
+    if(response.headersSent)response.destroy();
+    else response.writeHead(502).end();
+  });
+  client.on('error',()=>database.destroy());
+  response.once('close',()=>database.destroy());
+  client.pipe(database);
+}
+
+function listen(host, tls, listeners,state) {
+  const server = createServer({ ...tls, minVersion: 'TLSv1.2', handshakeTimeout: 8000 }, (client,response) => {
+    if (!lanPeer(client.socket.remoteAddress, client.socket.localAddress, host)) return client.destroy();
+    forwardSync(client,response,state);
   });
   server.maxConnections = 48;
   server.on('error', error => {state.error=error.code;listeners.get(host)?.();});
   listeners.set(host, () => {
     listeners.delete(host);
     server.close();
-    for (const socket of connections) socket.destroy();
+    server.closeAllConnections();
   });
   server.listen(15984, host);
 }
 
 export function startLiveSync(active, tls) {
   const listeners = new Map();
-  const state={lastConnection:null,lastResponse:null,error:null};
+  const state={lastConnection:null,lastResponse:null,lastCheckpoint:null,error:null};
   function refresh() {
     const servers = [...active.servers, active.lanHost, active.natHost];
     const hosts = new Set(servers.filter(server => server?.listening).map(server => server.address().address));

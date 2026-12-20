@@ -97,24 +97,30 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
   // Treat that as a failed adapter and rebuild the managed connection.
   let missingAdapterSince = 0;
   let lastRoutes='';
-  const needsAdapter = () => {
+  const needsAdapter = (rows,now) => {
     if (closed || runtime.active?.config?.mode !== 'bundled' || runtime.active.config.autoStart !== true) {
       missingAdapterSince = 0;
       return false;
     }
-    const present = addresses().some(row => row.address === runtime.active.config.host);
+    const present = rows.some(row => row.address === runtime.active.config.host);
     if (present) { missingAdapterSince = 0; return !easytier.child; }
-    if (!missingAdapterSince) missingAdapterSince = Date.now();
-    return Date.now() - missingAdapterSince >= 10000;
+    if (!missingAdapterSince) missingAdapterSince = now;
+    return now - missingAdapterSince >= 10000;
   };
-  const adapterTimer = setInterval(() => {
+  let lastConnected=null;
+  const checkAdapter = async (list=addresses,now=Date.now()) => {
     if(easytier.child&&easytier.refreshPaths)void easytier.refreshPaths().then(()=>{
-      const routes=(easytier.paths||[]).map(row=>`${row.ipv4||'组网节点'} ${row.route} ${row.transport}`).sort().join('、');
+      const connected=easytier.connectedPeers;
+      if(connected&&lastConnected?.some(peer=>!connected.includes(peer))){
+        record(connected.length?`节点中断，其他 ${connected.length} 个节点仍已连接`:'节点均已断开，等待内核重连');
+      }
+      lastConnected=connected;
+      const routes=(easytier.paths||[]).map(row=>`${row.ipv4||'公共节点'} ${row.route} ${row.transport}`).sort().join('、');
       if(routes!==lastRoutes){record('组网路径：'+(routes||'等待节点'));lastRoutes=routes;}
     });
-    if (!needsAdapter()) return;
-    void enqueue(async () => {
-      if (!needsAdapter()) return;
+    if (!needsAdapter(list(),now)) return;
+    await enqueue(async () => {
+      if (!needsAdapter(list(),now)) return;
       const saved = await store.load();
       if (!saved?.autoStart || saved.mode !== 'bundled') return;
       await runtime.stop();
@@ -122,7 +128,8 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
       record('检测到虚拟网卡中断，正在重建手机连接');
       void restore();
     }).catch(() => record('内置 EasyTier 恢复失败，稍后重试'));
-  }, 15000);
+  };
+  const adapterTimer = setInterval(checkAdapter,15000);
   adapterTimer.unref();
   const server = http.createServer(async (request, response) => {
     const reply = (code, body, type = 'application/json; charset=utf-8') => {
@@ -207,5 +214,5 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
   server.maxConnections = 20; server.requestTimeout = 30000; server.headersTimeout = 10000;
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
   const url = `http://127.0.0.1:${server.address().port}/#${token}`;
-  return { server, token, url, status, start, restore, async close() { closed = true; clearInterval(adapterTimer); cancelRestore(); await mutation.catch(() => {}); await runtime.stop(); await easytier.stop(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } };
+  return { server, token, url, status, start, restore, checkAdapter, async close() { closed = true; clearInterval(adapterTimer); cancelRestore(); await mutation.catch(() => {}); await runtime.stop(); await easytier.stop(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } };
 }

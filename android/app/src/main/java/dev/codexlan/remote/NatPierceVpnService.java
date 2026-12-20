@@ -119,6 +119,7 @@ public final class NatPierceVpnService extends VpnService {
                 }
                 if (stopping.get()) break;
                 core.prepareNetwork(this);
+                Diagnostics.recordEvent("natpierce_punch_start");
                 core.penetrate(config.getString("target"),config.optString("targetPassword"),config.optBoolean("shortId"));
                 String client=core.text("getVpnClientIP"),server=core.text("getVpnServerIP");
                 if(client==null||client.trim().isEmpty())throw new Exception("电脑皎月连当前为端口映射模式。请在电脑端开启虚拟组网后重试。");
@@ -129,8 +130,10 @@ public final class NatPierceVpnService extends VpnService {
                 byte[] hi=NatPierceProtocol.control(true,client,server,xorKey);
                 byte[] lo=NatPierceProtocol.control(false,client,server,xorKey);
                 InetSocketAddress endpoint=NatPierceProtocol.endpoint(core.text("getHoleAddr"));
+                Diagnostics.recordEvent("natpierce_punch_endpoint_ready");
                 return new TunnelParams(client,server,core.serverCidr(),(int)localPort,xorKey,hi,lo,endpoint);
             }catch(Exception failure){
+                Diagnostics.recordEvent("natpierce_punch_failed");
                 lastError=failure;
             }
         }

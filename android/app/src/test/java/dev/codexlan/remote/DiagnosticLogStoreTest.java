@@ -152,6 +152,8 @@ public class DiagnosticLogStoreTest {
         assertTrue(recent.get(0).contains("duration_ms=11"));
         assertTrue(recent.get(recent.size() - 1).contains("duration_ms=74"));
         assertNull(store.noteEvent("private token-value"));
+        assertTrue(store.noteEvent("natpierce_punch_failed").contains("natpierce_punch_failed"));
+        assertNull(store.noteEvent("natpierce_punch_failed private-value"));
         assertNull(store.noteState("sync", "waiting_catalog private-token"));
         assertNull(store.notePhase("private-token", 42));
         assertTrue(store.readAll().length <= 2048);

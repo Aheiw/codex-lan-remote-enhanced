@@ -10,6 +10,53 @@ import { ConfigStore, validateConfig, assertNoSubnetConflict, dpapi, addresses }
 import { EasyTierManager } from '../desktop/easytier.mjs';
 const assets = new URL('../desktop/web/', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
 
+test('native connector fallback keeps the surviving node, hides foreign URLs and distinguishes relay paths',async()=>{
+  const peers=['tcp://one.invalid:11010','tcp://two.invalid:11010'];
+  let failed=false;
+  const manager=new EasyTierManager('.',{
+    runCommand:async(_,args)=>({stdout:JSON.stringify(args.includes('connector')?
+      [...peers,'tcp://unexpected.invalid'].map((url,i)=>({url:{url},status:failed&&i===0?1:0})):
+      [{cost:'Local'},{cost:'p2p',tunnel_proto:'tcp'},{cost:'Relay(2)',ipv4:'192.168.101.2',loss_rate:'1.5%'}])})
+  });
+  Object.assign(manager,{child:{},peers,lastProbe:Date.now()});
+  await manager.refreshPaths();
+  assert.deepEqual(manager.status().connectedPeers,peers);
+  failed=true;
+  await manager.refreshPaths();
+  assert.deepEqual(manager.status().connectedPeers,[peers[1]]);
+  assert.deepEqual(manager.paths.map(p=>p.route),['直连','中继']);
+  assert.equal(manager.paths[1].lossRate,1.5);
+  assert.doesNotMatch(JSON.stringify(manager.diagnostics()),/unexpected/);
+});
+
+test('adapter recovery tolerates brief loss, then restarts only the managed connection',async t=>{
+  const host=addresses().find(r=>!/\.(0|255)$/.test(r.address))?.address;
+  if(!host)return t.skip('No IPv4 interface');
+  const root=await mkdtemp(join(tmpdir(),'adapter-'));
+  const config={mode:'bundled',host,port:9443,allowSelectedChats:true,autoStart:true,
+    easytier:{name:'fixture',cidr:host+'/24',peers:['tcp://example.invalid:11010'],listenPort:11011,rpcPort:15899}};
+  const calls=[];
+  const easytier={child:{},status:()=>({}),stop:async()=>{calls.push('stop');easytier.child=null;},
+    start:async()=>{calls.push('start');easytier.child={};}};
+  const runtime={active:{config},status:()=>({running:!!runtime.active}),stop:async()=>{runtime.active=null;},
+    start:async config=>{runtime.active={config};}};
+  const store={load:async()=>config,public:async()=>config};
+  const manager=await createManager({root,port:0,assets,runtime,easytier,store});
+  t.after(()=>manager.close());
+  await manager.checkAdapter(()=>[],100);
+  await manager.checkAdapter(()=>[{address:host}],9000);
+  await manager.checkAdapter(()=>[],11000);
+  assert.deepEqual(calls,[]);
+  await manager.checkAdapter(()=>[],21100);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(calls,['stop','start']);
+  assert.equal((await manager.status()).recovery.state,'ready');
+  easytier.child=null;
+  await manager.checkAdapter(()=>[{address:host}],22000);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(calls,['stop','start','stop','start']);
+});
+
 async function recoveryFixture(t, { failCount = 2, autoStart = true } = {}) {
   const host = addresses()[0]?.address;
   if (!host) { t.skip('No IPv4 interface'); return; }

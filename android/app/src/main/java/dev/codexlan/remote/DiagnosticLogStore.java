@@ -24,6 +24,9 @@ final class DiagnosticLogStore {
     private static final int MAX_STACK_FRAMES = 80;
     private static final Set<String> EVENTS = new HashSet<>(Arrays.asList(
         "diagnostics.started",
+        "natpierce_punch_start",
+        "natpierce_punch_endpoint_ready",
+        "natpierce_punch_failed",
         "main_thread.recovered",
         "chat.selected",
         "sync.route_changed",

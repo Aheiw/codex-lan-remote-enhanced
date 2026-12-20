@@ -6,7 +6,6 @@ import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import java.io.*;
-import java.util.Collection;
 import java.util.function.BooleanSupplier;
 import java.util.zip.*;
 import org.json.*;
@@ -49,13 +48,21 @@ final class FolderTransfer {
             }
         }
     }
-    static void fetch(RemoteApi api,String chat,Collection<JSONObject> rows,File target,BooleanSupplier canceled)throws Exception{
+    static void clear(File target){
+        File cache=new File(target+".entries");
+        File[] files=cache.listFiles();
+        if(files!=null)for(File file:files)file.delete();
+        cache.delete();
+    }
+    static void fetch(RemoteApi api,String chat,JSONArray rows,File target,BooleanSupplier canceled,RemoteApi.DownloadProgress progress)throws Exception{
+        File cache=new File(target+".entries");
+        if(!cache.isDirectory()&&!cache.mkdirs())throw new FileNotFoundException("无法建立文件夹缓存");
         try(ZipOutputStream zip=new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(target)))){
             zip.setLevel(Deflater.NO_COMPRESSION);
-            for(JSONObject row:rows)fetchEntry(api,chat,row,"",target.getParentFile(),zip,canceled,0);
+            for(int i=0;i<rows.length();i++)fetchEntry(api,chat,rows.getJSONObject(i),"",cache,zip,canceled,progress,0);
         }
     }
-    private static void fetchEntry(RemoteApi api,String chat,JSONObject row,String prefix,File cache,ZipOutputStream zip,BooleanSupplier canceled,int depth)throws Exception{
+    private static void fetchEntry(RemoteApi api,String chat,JSONObject row,String prefix,File cache,ZipOutputStream zip,BooleanSupplier canceled,RemoteApi.DownloadProgress progress,int depth)throws Exception{
         if(depth>64)throw new IOException("文件夹层级过多");
         if(canceled.getAsBoolean())throw new InterruptedIOException();
         String id=row.getString("id"),name=prefix+segment(row.getString("name"));
@@ -66,17 +73,19 @@ final class FolderTransfer {
                 JSONObject body=new JSONObject().put("threadId",chat).put("id",id).put("offset",offset);
                 JSONObject page=api.call("POST","/v1/computer-files/list",body,null);
                 JSONArray files=page.getJSONArray("entries");
-                for(int i=0;i<files.length();i++)fetchEntry(api,chat,files.getJSONObject(i),name+"/",cache,zip,canceled,depth+1);
+                for(int i=0;i<files.length();i++)fetchEntry(api,chat,files.getJSONObject(i),name+"/",cache,zip,canceled,progress,depth+1);
                 offset=page.optInt("next",-1);
             }while(offset>0);
             return;
         }
-        File part=File.createTempFile("folder-",".tmp",cache);
-        try{
-            api.downloadTo(part,chat,id,false,(n,total)->{},"&computer=1");
-            zip.putNextEntry(new ZipEntry(name));
-            try(InputStream input=new FileInputStream(part)){copy(input,zip,canceled);}
-            zip.closeEntry();
-        }finally{part.delete();new File(part+".etag").delete();}
+        if(!id.matches("[a-f0-9]{64}"))throw new IOException("电脑文件编号无效");
+        File part=new File(cache,id+".part"),complete=new File(cache,id);
+        if(!complete.isFile()){
+            api.downloadTo(part,chat,id,false,progress,"&computer=1");
+            if(!part.renameTo(complete))throw new FileNotFoundException("无法保存文件夹内容");
+        }
+        zip.putNextEntry(new ZipEntry(name));
+        try(InputStream input=new FileInputStream(complete)){copy(input,zip,canceled);}
+        zip.closeEntry();
     }
 }

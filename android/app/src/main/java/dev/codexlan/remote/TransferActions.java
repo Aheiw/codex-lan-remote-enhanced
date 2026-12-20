@@ -5,10 +5,18 @@ import android.content.*;
 import android.os.SystemClock;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.io.File;
+import org.json.JSONArray;
 
 public final class TransferActions extends BroadcastReceiver {
     private static final String CHANNEL="file-transfers";
     private static final Map<String,Task> tasks=new ConcurrentHashMap<>();
+    static void clearStale(Context context){
+        NotificationManager manager=context.getSystemService(NotificationManager.class);
+        for(var entry:manager.getActiveNotifications()){
+            if(CHANNEL.equals(entry.getNotification().getChannelId()))manager.cancel(entry.getTag(),entry.getId());
+        }
+    }
     static final class Task {
         final Context app;
         final String id,name;
@@ -56,17 +64,26 @@ public final class TransferActions extends BroadcastReceiver {
             paused=value;started=0;
             show(value?"已暂停":"正在继续",0,!value);
         }
-        synchronized void finish(String state){
+        void finish(String state){finish(state,null);}
+        synchronized void finish(String state,File file){
             if(!tasks.remove(id,this))return;
             manager().cancel(id,1);
             if(state.isEmpty())return;
             SharedPreferences prefs=app.getSharedPreferences(CHANNEL,Context.MODE_PRIVATE);
             synchronized(TransferActions.class){
-                List<String> recent=new ArrayList<>(Arrays.asList(prefs.getString("recent","").split("\n")));
-                recent.add(0,state+" · "+name.replace('\n',' '));
-                prefs.edit().putString("recent",String.join("\n",recent.subList(0,Math.min(25,recent.size())))).apply();
+                JSONArray recent=history(prefs);
+                JSONArray next=new JSONArray().put(new JSONArray().put(state+" · "+name.replace('\n',' ')).put(file==null?"":file.getName()));
+                for(int i=0;i<recent.length()&&next.length()<25;i++)next.put(recent.optJSONArray(i));
+                prefs.edit().putString("history",next.toString()).remove("recent").apply();
             }
         }
+    }
+    private static JSONArray history(SharedPreferences prefs){
+        try{if(prefs.contains("history"))return new JSONArray(prefs.getString("history","[]"));}
+        catch(org.json.JSONException ignored){}
+        JSONArray rows=new JSONArray();
+        for(String label:prefs.getString("recent","").split("\n"))if(!label.isEmpty())rows.put(new JSONArray().put(label));
+        return rows;
     }
     @Override public void onReceive(Context context,Intent intent){
         Task task=tasks.get(intent.getStringExtra("id"));
@@ -78,11 +95,17 @@ public final class TransferActions extends BroadcastReceiver {
         List<Task> snapshot=new ArrayList<>(tasks.values());
         List<String> labels=new ArrayList<>();
         for(Task task:snapshot)labels.add(task.name+"\n"+task.label);
-        String recent=activity.getSharedPreferences(CHANNEL,Context.MODE_PRIVATE).getString("recent","").trim();
-        if(!recent.isEmpty())labels.addAll(Arrays.asList(recent.split("\n")));
+        JSONArray recent=history(activity.getSharedPreferences(CHANNEL,Context.MODE_PRIVATE));
+        for(int i=0;i<recent.length();i++)labels.add(recent.optJSONArray(i).optString(0));
         if(labels.isEmpty())labels.add("暂无传输任务");
         new AlertDialog.Builder(activity).setTitle("传输任务").setItems(labels.toArray(new String[0]),(d,i)->{
-            if(i>=snapshot.size())return;
+            if(i>=snapshot.size()){
+                JSONArray row=recent.optJSONArray(i-snapshot.size());
+                String file=row==null?"":row.optString(1);
+                if(activity instanceof MainActivity main&&file.matches("[a-f0-9]{64}-[^/\\\\]+"))
+                    main.openCachedTransfer(new File(new File(activity.getCacheDir(),"previews"),file));
+                return;
+            }
             Task task=snapshot.get(i);
             new AlertDialog.Builder(activity).setTitle(task.name).setMessage(task.label)
                 .setPositiveButton(task.paused?"继续":"暂停",(dialog,which)->task.toggle.run())
