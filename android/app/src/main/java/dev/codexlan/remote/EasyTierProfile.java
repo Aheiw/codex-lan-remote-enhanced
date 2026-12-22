@@ -1,6 +1,7 @@
 package dev.codexlan.remote;
 
 import java.net.URI;
+import org.json.JSONObject;
 
 /** Configuration and narrow virtual-subnet routing, independent of Android UI. */
 public final class EasyTierProfile {
@@ -55,6 +56,31 @@ public final class EasyTierProfile {
         return (dhcp || !address.equals(host)) && (ip & mask) == ipv4(subnet)
             && ip != ipv4(subnet) && ip != (ipv4(subnet) | (~mask & 0xffffffffL));
     }
+    private static long integer(Object value, String field) throws Exception {
+        if (value instanceof Number) {
+            double number = ((Number) value).doubleValue();
+            long result = ((Number) value).longValue();
+            if (Double.isFinite(number) && number == result) return result;
+        } else if (value instanceof String && ((String) value).trim().matches("[0-9]+")) {
+            try { return Long.parseLong(((String) value).trim()); } catch (NumberFormatException ignored) {}
+        }
+        throw new Exception("虚拟地址字段 " + field + " 格式无效");
+    }
+    private static String address(Object value) throws Exception {
+        if (value instanceof JSONObject) {
+            JSONObject object = (JSONObject) value;
+            long ip = integer(object.opt("addr"), "addr");
+            if (ip < 0 || ip > 0xffffffffL) throw new Exception("虚拟地址字段 addr 超出范围");
+            return ((ip >>> 24)&255)+"."+((ip >>> 16)&255)+"."+((ip >>> 8)&255)+"."+(ip&255);
+        }
+        if (value instanceof String) {
+            String text = ((String) value).trim();
+            if (text.contains("/")) text = text.substring(0, text.indexOf('/'));
+            ipv4(text);
+            return text;
+        }
+        throw new Exception("虚拟地址字段 address 格式无效");
+    }
     private static long ipv4(String value) throws Exception {
         String[] octets = value.split("\\.", -1); if (octets.length != 4) throw new Exception("IPv4 地址格式不正确");
         long ip = 0;
@@ -84,14 +110,13 @@ public final class EasyTierProfile {
             .append(kcpProxy).append('\n').toString();
     }
     public EasyTierProfile assigned(org.json.JSONObject value) throws Exception {
-        org.json.JSONObject raw = value.getJSONObject("address");
-        Object number = raw.get("addr"), length = value.get("network_length");
-        if (!(number instanceof Number) || !(length instanceof Number)) throw new Exception("虚拟地址格式无效");
-        long ip = ((Number)number).longValue(); int bits = ((Number)length).intValue();
-        if (ip < 0 || ip > 0xffffffffL || ((Number)number).doubleValue() != ip || ((Number)length).doubleValue() != bits) throw new Exception("虚拟地址格式无效");
-        String host = ((ip >>> 24)&255)+"."+((ip >>> 16)&255)+"."+((ip >>> 8)&255)+"."+(ip&255);
+        String host = address(value.opt("address"));
+        int bits = (int) integer(value.opt("network_length"), "network_length");
         EasyTierProfile assigned = new EasyTierProfile(name,secret,host+"/"+bits,peers,false,kcpProxy);
-        if (assigned.prefix != prefix || !assigned.subnet.equals(subnet)) throw new Exception("分配地址不在电脑虚拟子网中");
+        if (assigned.prefix != prefix || !assigned.subnet.equals(subnet)) {
+            throw new Exception("分配地址 " + assigned.address + "/" + assigned.prefix
+                + " 不在配置子网 " + subnet + "/" + prefix + " 内");
+        }
         return assigned;
     }
 }

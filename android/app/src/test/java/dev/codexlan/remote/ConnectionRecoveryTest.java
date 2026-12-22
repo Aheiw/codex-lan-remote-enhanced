@@ -29,6 +29,12 @@ public class ConnectionRecoveryTest {
         assertEquals(2202, ChatFiles.imageWidth(2560,1600));
         assertEquals(1015, ChatFiles.imageWidth(1080,2400));
     }
+    @Test public void staleListViewPositionsAreRejectedInsteadOfCrashingTheAdapter() {
+        assertEquals(-1, MainActivity.safeListPosition(97, 9));
+        assertEquals(0, MainActivity.safeListPosition(0, 9));
+        assertEquals(8, MainActivity.safeListPosition(8, 9));
+        assertEquals(-1, MainActivity.safeListPosition(-1, 9));
+    }
     @Test public void handoverWaitsForReplacementAndSurvivesLongVpnSessions() {
         ReconnectPolicy policy = new ReconnectPolicy();
         assertTrue(policy.claim(100));

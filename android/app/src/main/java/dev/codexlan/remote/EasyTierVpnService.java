@@ -154,7 +154,12 @@ public final class EasyTierVpnService extends VpnService {
                 getSystemService(NotificationManager.class).notify(7, notification());
             }
         } catch (Throwable error) {
-            stopNetwork(Status.ERROR, stage + "失败（" + error.getClass().getSimpleName() + "）");
+            String detail = error.getMessage();
+            if (detail == null || !(detail.startsWith("分配地址") || detail.startsWith("虚拟地址字段")
+                    || detail.startsWith("虚拟地址格式") || detail.startsWith("IPv4 地址"))) {
+                detail = error.getClass().getSimpleName();
+            }
+            stopNetwork(Status.ERROR, stage + "失败：" + detail);
         }
     }
     public static void disconnect(android.content.Context context){

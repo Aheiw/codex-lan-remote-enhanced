@@ -65,6 +65,9 @@ import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
     private static final int REQUEST_EXPORT_DIAGNOSTICS = 210;
+    static int safeListPosition(int position, int size) {
+        return position >= 0 && position < size ? position : -1;
+    }
     private final ExecutorService worker = Executors.newFixedThreadPool(3);
     private final ExecutorService submissions = Executors.newFixedThreadPool(2);
     private final ChatFiles chatFiles = new ChatFiles(this);
@@ -2446,9 +2449,14 @@ public final class MainActivity extends Activity {
         }
 
         @Override public int getCount() { return rows.size(); }
-        @Override public ChatRows.Row getItem(int position) { return rows.get(position); }
+        @Override public ChatRows.Row getItem(int position) {
+            int safe = safeListPosition(position, rows.size());
+            return safe < 0 ? null : rows.get(safe);
+        }
         @Override public long getItemId(int position) {
-            String key = getItem(position).key;
+            ChatRows.Row row = getItem(position);
+            if (row == null) return -1;
+            String key = row.key;
             Long id = ids.get(key);
             if (id == null) {
                 id = ++nextId;
@@ -2458,12 +2466,19 @@ public final class MainActivity extends Activity {
         }
         @Override public boolean hasStableIds() { return true; }
         @Override public boolean areAllItemsEnabled() { return false; }
-        @Override public boolean isEnabled(int position) { return "question".equals(getItem(position).type); }
+        @Override public boolean isEnabled(int position) {
+            ChatRows.Row row = getItem(position);
+            return row != null && "question".equals(row.type);
+        }
         @Override public int getViewTypeCount() { return 2; }
-        @Override public int getItemViewType(int position) { return "question".equals(getItem(position).type) ? 1 : 0; }
+        @Override public int getItemViewType(int position) {
+            ChatRows.Row row = getItem(position);
+            return row != null && "question".equals(row.type) ? 1 : 0;
+        }
 
         @Override public View getView(int position, View recycled, ViewGroup parent) {
             ChatRows.Row row = getItem(position);
+            if (row == null) return recycled != null ? recycled : ui.vertical();
             LinearLayout wrapper = recycled instanceof LinearLayout ? (LinearLayout) recycled : ui.vertical();
             String bound = row.key + ":" + row.signature + ":" + expandedTools.contains(row.key) + ":" + (api != null ? api.fingerprint : "");
             if ("process".equals(row.type)) bound += ":" + ProcessRows.expanded(row, processChoices);

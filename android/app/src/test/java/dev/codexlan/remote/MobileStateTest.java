@@ -393,7 +393,12 @@ public class MobileStateTest {
         assertTrue(profile.toml().contains("dhcp = true"));assertFalse(profile.toml().contains("\nipv4 ="));
         JSONObject ip=new JSONObject().put("address",new JSONObject().put("addr",173670402L)).put("network_length",24);
         assertEquals("10.90.0.2",profile.assigned(ip).address);ip.getJSONObject("address").put("addr",173670403L);assertEquals("10.90.0.3",profile.assigned(ip).address);
-        ip.getJSONObject("address").put("addr",173735938L);try{profile.assigned(ip);fail("unexpected subnet");}catch(Exception expected){}
+        ip.put("address",new JSONObject().put("addr","173670402")).put("network_length","24");
+        assertEquals("10.90.0.2",profile.assigned(ip).address);
+        ip.put("address","10.90.0.2/24");
+        assertEquals("10.90.0.2",profile.assigned(ip).address);
+        ip.put("address",new JSONObject().put("addr",173735938L));
+        try{profile.assigned(ip);fail("unexpected subnet");}catch(Exception expected){}
         et.put("cidr","10.90.0.2/24");try{PairingInfo.parse(payload.toString(),0);fail("ambiguous address mode");}catch(Exception expected){}
         et.remove("cidr");et.put("dhcp","true");try{PairingInfo.parse(payload.toString(),0);fail("non-boolean DHCP");}catch(Exception expected){}
     }
