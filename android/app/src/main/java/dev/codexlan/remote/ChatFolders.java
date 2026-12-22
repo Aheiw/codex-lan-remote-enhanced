@@ -347,6 +347,7 @@ final class ChatFolders extends ListView {
                     signature = "";
                 }
                 rows = ChatCatalog.rows(state);
+                statuses.applySnapshot(rows, SystemClock.elapsedRealtime());
                 String active = state.optString("selectedThreadId");
                 if (!active.isEmpty() || rows.isEmpty()) selected = active;
                 rebuild(false);
@@ -391,7 +392,8 @@ final class ChatFolders extends ListView {
 
     private void scheduleStatus(long delay) {
         removeCallbacks(refreshStatus);
-        if (!legacyGateway && isAttachedToWindow() && getWindowVisibility() == VISIBLE && statusChannel == null) {
+        if (!legacyGateway && isAttachedToWindow() && getWindowVisibility() == VISIBLE
+                && statusChannel == null && statuses.needsRefresh()) {
             postDelayed(refreshStatus, delay);
         }
     }
@@ -415,10 +417,7 @@ final class ChatFolders extends ListView {
         }
         List<String> ids = statuses.next(catalog, visibleIds());
         if (owner == null || !computer.equals(owner.fingerprint) || ids.isEmpty()) {
-            boolean changed = !statuses.working.isEmpty();
-            statuses.clear();
-            if (changed) adapter.notifyDataSetChanged();
-            scheduleStatus(1000);
+            if (!ids.isEmpty()) scheduleStatus(2000);
             return;
         }
         RemoteApi channel = owner.readChannel();
@@ -448,12 +447,14 @@ final class ChatFolders extends ListView {
                 boolean current = owner == onlineApi.get();
                 legacyGateway = current && legacy;
                 if (!current || legacyGateway) {
-                    statuses.clear();
-                    adapter.notifyDataSetChanged();
+                    if (current && legacyGateway) {
+                        statuses.clear();
+                        adapter.notifyDataSetChanged();
+                    }
                 } else if (statuses.merge(result, SystemClock.elapsedRealtime())) {
                     adapter.notifyDataSetChanged();
                 }
-                scheduleStatus(result.isEmpty() ? 1000 : statuses.more() ? 80 : 1500);
+                if (statuses.more()) scheduleStatus(result.isEmpty() ? 1000 : 80);
             });
         });
     }
@@ -462,7 +463,6 @@ final class ChatFolders extends ListView {
         removeCallbacks(refreshStatus);
         if (statusChannel != null) statusChannel.retireReadChannel();
         statusChannel = null;
-        statuses.clear();
     }
 
     @Override protected void onWindowVisibilityChanged(int visibility) {
@@ -513,6 +513,7 @@ final class ChatFolders extends ListView {
 
     private void rebuild(boolean force) {
         PendingArchives archives = SessionService.archives;
+        statuses.applySnapshot(rows, SystemClock.elapsedRealtime());
         String progress = archives.label(computer);
         StringBuilder next = new StringBuilder(query).append('|').append(selected).append('|').append(progress);
         for (JSONObject row : rows) {

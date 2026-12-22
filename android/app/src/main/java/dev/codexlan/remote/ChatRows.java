@@ -316,7 +316,16 @@ final class ChatRows {
                 }
             }
         }
-        if(terminalStatusPending && activeId.isEmpty()){
+        // A usable reply is already visible. History backfill must not cover it
+        // with a yellow "status pending" card.
+        boolean hasVisibleReply = false;
+        for (Row row : rows) {
+            if ("message".equals(row.type) || "summaries".equals(row.type)) {
+                hasVisibleReply = true;
+                break;
+            }
+        }
+        if(terminalStatusPending && activeId.isEmpty() && !hasVisibleReply){
             rows.removeIf(row->row.type.equals("welcome"));
             rows.add(new Row(chat+":sync-status","notice",new JSONObject().put("error",false).put("title","任务状态待确认").put("detail","正在同步聊天状态…")));
         }

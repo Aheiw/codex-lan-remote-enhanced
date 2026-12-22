@@ -6,6 +6,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.json.JSONObject;
 import org.junit.Test;
 
 public class SidebarStatusTest {
@@ -23,7 +24,7 @@ public class SidebarStatusTest {
             batch = status.next(catalog, seen.size() < 30 ? List.of("chat72") : List.of());
         }
         assertEquals(new HashSet<>(catalog), seen);
-        assertEquals("chat72", status.next(catalog, List.of("chat72")).get(0));
+        assertTrue(status.next(catalog, List.of("chat72")).isEmpty());
     }
 
     @Test public void mergeIsIncrementalAndIdleIsImmediate() {
@@ -32,13 +33,35 @@ public class SidebarStatusTest {
         assertTrue(status.merge(Map.of("b", true), 1000));
         assertFalse(status.merge(Map.of(), 3000));
         assertEquals(Set.of("a","b"), status.working.keySet());
-        assertTrue(status.merge(Map.of("a", false), 4000));
-        assertEquals(Set.of("b"), status.working.keySet());
+        assertFalse(status.merge(Map.of("a", false), 4000));
+        assertEquals(Set.of("a","b"), status.working.keySet());
         assertTrue(status.merge(Map.of(), 16000));
-        assertTrue(status.working.isEmpty());
+        assertEquals(Set.of("b"), status.working.keySet());
         status.merge(Map.of("b", true), 17000);
         status.clear();
         assertFalse(status.merge(Map.of(), 18000));
         assertTrue(status.working.isEmpty());
+    }
+
+    @Test public void incompleteSnapshotsKeepWorkingUntilAnExplicitIdleSnapshot() throws Exception {
+        SidebarStatus status = new SidebarStatus();
+        status.applySnapshot(List.of(new JSONObject()
+            .put("id", "chat").put("ready", true).put("activeTurnId", "turn-1")), 0);
+        assertEquals(Set.of("chat"), status.working.keySet());
+
+        // A metadata-only/partial row must not make the sidebar flicker idle.
+        status.applySnapshot(List.of(new JSONObject().put("id", "chat").put("ready", false)), 1000);
+        assertEquals(Set.of("chat"), status.working.keySet());
+
+        status.applySnapshot(List.of(new JSONObject()
+            .put("id", "chat").put("ready", true).put("activeTurnId", "")), 2000);
+        assertTrue(status.working.isEmpty());
+    }
+
+    @Test public void completedRoundDoesNotStartAnotherPollingRoundOnScroll() {
+        SidebarStatus status = new SidebarStatus();
+        assertEquals(1, status.next(List.of("chat"), List.of("chat")).size());
+        assertFalse(status.needsRefresh());
+        assertTrue(status.next(List.of("chat"), List.of("chat")).isEmpty());
     }
 }

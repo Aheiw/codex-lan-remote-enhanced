@@ -1119,6 +1119,29 @@ public class MobileStateTest {
         assertTrue(MobileState.liveStatusReady(thread));
         assertFalse(MobileState.terminalStatusReady(thread));
     }
+    @Test public void visibleReplySuppressesPendingStatusCardDuringHistoryBackfill() throws Exception {
+        JSONObject thread = new JSONObject()
+            .put("id", "chat")
+            .put("ready", true)
+            .put("historyReady", false)
+            .put("historyPending", true)
+            .put("turns", new JSONArray().put(new JSONObject()
+                .put("id", "turn")
+                .put("status", "interrupted")
+                .put("timeline", new JSONArray()
+                    .put(new JSONObject().put("type", "user").put("text", "问题"))
+                    .put(new JSONObject().put("type", "message").put("text", "已经有回复")))));
+
+        java.util.List<ChatRows.Row> rows = ChatRows.build(thread);
+        boolean pending = false;
+        boolean reply = false;
+        for (ChatRows.Row row : rows) {
+            pending |= "任务状态待确认".equals(row.data.optString("title"));
+            reply |= "message".equals(row.type);
+        }
+        assertTrue(reply);
+        assertFalse(pending);
+    }
     @Test public void summaryRevealAdvancesAndNeverSplitsSurrogatePairs() {
         String text = "A\uD83D\uDE00B";
         assertEquals(3, SummaryReveal.boundary(text, 2));
