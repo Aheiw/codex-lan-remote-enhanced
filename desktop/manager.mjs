@@ -18,6 +18,25 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
   const startedAt=new Date().toISOString();
   let restoreTimer, restoreGeneration = 0, closed = false;
   let recovery = { state: 'idle', attempts: 0, nextRetryAt: null };
+  const networkPath = () => {
+    const paths = Array.isArray(easytier.status?.().paths) ? easytier.status().paths : [];
+    const direct = paths.filter(row => row?.route === '直连');
+    const relay = paths.filter(row => row?.route === '中继');
+    const route = direct.length && relay.length ? 'mixed' : direct.length ? 'direct' : relay.length ? 'relay' : 'unknown';
+    return {
+      mode: runtime.active?.config?.mode === 'bundled' ? 'easytier' : 'lan',
+      route,
+      label: route === 'direct' ? '直连' : route === 'relay' ? '中转' : route === 'mixed' ? '直连/中转候选' : '路径确认中',
+      paths: paths.slice(0, 8).map(row => ({
+        route: row?.route || '未知',
+        transport: row?.transport || '',
+        latencyMs: Number.isFinite(row?.latencyMs) ? row.latencyMs : null,
+        lossRate: Number.isFinite(row?.lossRate) ? row.lossRate : null,
+      })),
+      updatedAt: new Date().toISOString(),
+    };
+  };
+  runtime.connectionPathProvider = networkPath;
   const cancelRestore = () => { ++restoreGeneration; clearTimeout(restoreTimer); restoreTimer = null; recovery = { state: 'idle', attempts: 0, nextRetryAt: null }; };
   const enqueue = operation => { const pending = mutation.catch(() => {}).then(operation); mutation = pending; return pending; };
   const record = message => { events.push({ at: new Date().toISOString(), message:message.slice(0,512) }); if (events.length > 50) events.shift(); };

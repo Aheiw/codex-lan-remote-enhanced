@@ -27,7 +27,7 @@ async function createCertificate(input) {
   });
 }
 export class GatewayRuntime {
-  constructor(root) { this.root = root; this.active = null; }
+  constructor(root) { this.root = root; this.active = null; this.connectionPathProvider = () => ({}); }
   async prepareIdentity() {
     const secrets = join(this.root, 'secrets'); await mkdir(secrets, { recursive: true, mode: 0o700 });
     const identityPath = join(secrets, 'gateway-identity.local.json');
@@ -53,7 +53,9 @@ export class GatewayRuntime {
     const lanHost = config.lanHost || (config.mode === 'existing' ? config.host : '');
     const directHosts=[lanHost,...(config.overlayNoPair?[config.host,config.natHost]:[])].filter(Boolean);
     const uploadStore=new UploadStore(join(this.root,'uploads'));await uploadStore.ready;
-    const gateway = createGateway({ tls: this.tls, bridge, uploadStore, desktopVersion, deviceId: this.identity.deviceId, deviceName: config.name, connectionAddresses, lanNoPair: config.lanNoPair, lanHost, directHosts, devices, saveDevices: value => atomicJson(devicesPath, value) });
+    const gateway = createGateway({ tls: this.tls, bridge, uploadStore, desktopVersion, deviceId: this.identity.deviceId, deviceName: config.name, connectionAddresses,
+      networkPathProvider: () => this.connectionPathProvider?.() || {},
+      lanNoPair: config.lanNoPair, lanHost, directHosts, devices, saveDevices: value => atomicJson(devicesPath, value) });
     const servers=[gateway.server];
     this.uploadFailures ??= [];
     gateway.server.on('uploadFailure', event => {

@@ -417,7 +417,8 @@ final class RemoteApi {
         }
         // A normal gateway poll can wait 20s. Bound the entire response, including a stalled body.
         boolean longPoll = !after.isEmpty();
-        return call("GET", "/v1/state?delta=1" + (offerStream ? "&stream=1" : longPoll ? "&after=" + after : ""),
+        String streamAfter = offerStream && !after.isEmpty() ? "&after=" + after : "";
+        return call("GET", "/v1/state?delta=1" + (offerStream ? "&stream=1" + streamAfter : longPoll ? "&after=" + after : ""),
             null, null, 4000, longPoll || offerStream ? 26000 : 12000, longPoll && !offerStream ? 30000 : 45000);
     }
     private JSONObject call(String method, String path, JSONObject body, String operationId, int connectTimeout,
@@ -459,7 +460,10 @@ final class RemoteApi {
                     && "application/x-codex-state-v1".equals(connection.getContentType())) {
                 frames = new java.io.DataInputStream(input);
                 JSONObject first = readFrame(frames);
-                if (first == null || !"full".equals(first.optString("sync"))) throw new java.io.IOException("缺少初始状态");
+                boolean full = first != null && "full".equals(first.optString("sync"));
+                boolean resumed = first != null && "delta".equals(first.optString("sync"))
+                    && first.has("baseVersion");
+                if (!full && !resumed) throw new java.io.IOException("缺少初始状态");
                 streamConnection = connection;
                 requestStage = "complete";
                 return first;

@@ -802,12 +802,16 @@ public final class SessionService extends Service {
                 int fetched=0,limit=Math.min(rows.length(),MAX_PREFETCH_THREADS);
                 for(int i=0;i<limit&&!stopped&&owner==api&&epoch==refreshVersion&&revision==catalogRevision&&selectedSynchronized();i++){
                     JSONObject row=rows.getJSONObject(i);String id=row.getString("id");JSONObject cached=cachedById.get(id);
-                    if(cached!=null&&(id.equals(selection)&&cached.optBoolean("ready")||cached.optBoolean("historyReady")&&cached.optLong("historyUpdatedAt",-1)==row.optLong("updatedAt")))continue;
+                    if(cached!=null&&((id.equals(selection)&&cached.optBoolean("ready")&&!cached.optBoolean("historyPending"))
+                        || (cached.optBoolean("historyReady")&&!cached.optBoolean("historyPending")
+                        &&cached.optLong("historyUpdatedAt",-1)==row.optLong("updatedAt"))))continue;
                     try{
                         long historyStarted = SystemClock.elapsedRealtime();
                         JSONObject history;
                         try {
-                            history = channel.call("GET","/v1/history?threadId="+java.net.URLEncoder.encode(id,"UTF-8"),null,null).getJSONObject("thread");
+                            String historyPath = "/v1/history?threadId=" + java.net.URLEncoder.encode(id,"UTF-8")
+                                + (id.equals(selection) ? "&limit=50" : "");
+                            history = channel.call("GET",historyPath,null,null).getJSONObject("thread");
                         } finally {
                             Diagnostics.recordPhase("sync.history_fetch", SystemClock.elapsedRealtime() - historyStarted);
                         }
@@ -889,7 +893,9 @@ public final class SessionService extends Service {
                         Diagnostics.recordState("sync", "offline");
                         broadcast();
                     }
-                    version = ""; opened = "";
+                    // Keep the last acknowledged version and selected chat. When the
+                    // tunnel returns, the gateway can send only the delta from that
+                    // baseline instead of replaying the recent history window.
                     waitForRetry(epoch, foreground || waitingOnNatPiercePage ? 350 : 2000, wake);
                     continue;
                 }

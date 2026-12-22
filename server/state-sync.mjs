@@ -14,7 +14,24 @@ function digestTurn(turn) {
 }
 
 export function prioritizeThreads(threads,selectedId){
-  const id=selectedId||threads[0]?.id;return [...threads].sort((a,b)=>(b.id===id?1:0)-(a.id===id?1:0)).map(thread=>thread.id===id?{...thread,metadataOnly:false}:{...thread,metadataOnly:true,turns:(thread.turns||[]).slice(-1).map(({id,status,startedAtMs,failureReason})=>({id,status,startedAtMs,failureReason}))});
+  const id=selectedId||threads[0]?.id;
+  return [...threads].sort((a,b)=>(b.id===id?1:0)-(a.id===id?1:0)).map(thread=>{
+    if(thread.id===id){
+      const source=thread.turns||[];
+      const turns=source.slice(-5);
+      return {
+        ...thread,
+        metadataOnly:false,
+        turns,
+        ...(source.length>turns.length ? { historyPartial:true } : {}),
+      };
+    }
+    return {
+      ...thread,
+      metadataOnly:true,
+      turns:(thread.turns||[]).slice(-1).map(({id,status,startedAtMs,failureReason})=>({id,status,startedAtMs,failureReason}))
+    };
+  });
 }
 
 // Keep only digests per authorized session, never copies of chat bodies.
@@ -36,8 +53,14 @@ export function mobileStateWindow(threads, previous, version, after) {
       if (!delta || prevThreadSignatures?.get(turn.id) !== digest) turns.push(turn);
     }
     const hasAuthoritativeOrder = !thread.metadataOnly
+      && !thread.historyPartial
       && (thread.historyReady || (thread.ready !== false && !('historyReady' in thread)) || (sourceTurns.length > 0 && thread.historyReady !== false));
-    return { ...thread, turns, ...(hasAuthoritativeOrder ? { turnOrder: sourceTurns.map(turn => turn.id) } : {}) };
+    return {
+      ...thread,
+      turns,
+      ...(thread.historyPartial ? { historyPending:true } : {}),
+      ...(hasAuthoritativeOrder ? { turnOrder: sourceTurns.map(turn => turn.id) } : {})
+    };
   });
   return { payload: { sync: delta ? 'delta' : 'full', ...(delta ? { baseVersion: previous.version } : {}), threads: rows }, baseline: { version, signatures } };
 }

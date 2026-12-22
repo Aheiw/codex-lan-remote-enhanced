@@ -38,7 +38,7 @@ function reply(response, status, value) {
 }
 
 // No generic RPC proxy. Only explicitly configured chats and supported operations.
-export function createGateway({ tls, bridge, uploadStore, computerFiles = new ComputerFiles(), desktopVersion = '', deviceName = 'Codex 电脑', deviceId, connectionAddresses = {}, lanNoPair = false, lanHost = '', directHosts = [], devices = [], saveDevices = async () => {}, pairingCode = randomBytes(16).toString('hex'), pairingTtlMs = 600000, maxIdempotencyEntries = 2000, idempotencyTtlMs = 86400000, maxCommandBytes = 16 * 1024 * 1024, now = Date.now }) {
+export function createGateway({ tls, bridge, uploadStore, computerFiles = new ComputerFiles(), desktopVersion = '', deviceName = 'Codex 电脑', deviceId, connectionAddresses = {}, networkPathProvider = () => ({}), lanNoPair = false, lanHost = '', directHosts = [], devices = [], saveDevices = async () => {}, pairingCode = randomBytes(16).toString('hex'), pairingTtlMs = 600000, maxIdempotencyEntries = 2000, idempotencyTtlMs = 86400000, maxCommandBytes = 16 * 1024 * 1024, now = Date.now }) {
   const allowsDirect = request => lanNoPair && [lanHost,...directHosts].some(host => lanPeer(request.socket.remoteAddress,request.socket.localAddress,host));
   const sessions = new Map(devices.map(device => [device.tokenHash, device]));
   const syncWindows = new Map();
@@ -408,10 +408,16 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       if (request.method === 'GET' && url.pathname === '/v1/state') {
         if (url.searchParams.get('stream') === '1' && url.searchParams.get('delta') === '1') {
           streams.get(sessionHash)?.stop();
+          const requestedAfter = url.searchParams.get('after') || '';
+          const seeded = requestedAfter && syncWindows.get(sessionHash)?.version === requestedAfter
+            ? syncWindows.get(sessionHash)
+            : undefined;
           const stream = streamState(response, previous => {
             const threads = prioritizeThreads(bridge.snapshot(), selections.get(sessionHash));
-            const result = mobileStateWindow(threads, previous, version, String(previous?.version));
-            return { baseline: result.baseline, payload: { version, desktopVersion, deviceId, connectionAddresses, ...result.payload } };
+            const baseline = previous || seeded;
+            const result = mobileStateWindow(threads, baseline, version, String(baseline?.version));
+            syncWindows.set(sessionHash, result.baseline);
+            return { baseline: result.baseline, payload: { version, desktopVersion, deviceId, connectionAddresses, networkPath: networkPathProvider() || {}, ...result.payload } };
           }, () => {
             const device = sessions.get(sessionHash);
             if (!device) return false;
@@ -434,8 +440,8 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         if (url.searchParams.get('delta') === '1') {
           const result = mobileStateWindow(prioritizeThreads(bridge.snapshot(),selections.get(sessionHash)), syncWindows.get(sessionHash), version, url.searchParams.get('after'));
           syncWindows.set(sessionHash, result.baseline);
-          reply(response, 200, { version, desktopVersion, deviceId, connectionAddresses, ...result.payload });
-        } else reply(response, 200, { version, desktopVersion, deviceId, connectionAddresses, threads: prioritizeThreads(bridge.snapshot(),selections.get(sessionHash)) });
+          reply(response, 200, { version, desktopVersion, deviceId, connectionAddresses, networkPath: networkPathProvider() || {}, ...result.payload });
+        } else reply(response, 200, { version, desktopVersion, deviceId, connectionAddresses, networkPath: networkPathProvider() || {}, threads: prioritizeThreads(bridge.snapshot(),selections.get(sessionHash)) });
         return;
       }
       if (request.method === 'POST' && url.pathname === '/v1/command') {

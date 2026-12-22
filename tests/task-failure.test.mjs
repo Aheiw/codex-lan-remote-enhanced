@@ -64,6 +64,16 @@ test('mobileStateWindow delta detects frozen cached turns and mutable in-place u
   assert.deepEqual(deltaMutated.payload.threads[0].turns.map(t => t.id), ['t2']);
 });
 
+test('selected chat sends a small recent window and marks older history for background hydration', () => {
+  const turns = Array.from({length: 8}, (_, index) => ({id: `t${index}`, input: `message-${index}`}));
+  const rows = prioritizeThreads([{id: 'c1', ready: true, historyReady: true, turns}], 'c1');
+  assert.equal(rows[0].turns.length, 5);
+  assert.equal(rows[0].historyPartial, true);
+  const wire = mobileStateWindow(rows, null, 1, null).payload.threads[0];
+  assert.equal(wire.historyPending, true);
+  assert.equal('turnOrder' in wire, false);
+});
+
 test('native error notifications surface retrying activity and terminal failures', () => {
   const state = { id: 'c1', turns: [], requests: [] };
   applyNativeEvent(state, 'turn/started', { turn: { id: 't1', status: 'inProgress', items: [] } });

@@ -1465,19 +1465,31 @@ public final class MainActivity extends Activity {
         if (state == null || !state.optBoolean("online")) {
             return SessionService.message + " · 显示本地保存记录";
         }
+        String route = networkPathText(state);
         if (thread == null) {
-            return SessionService.message.isEmpty() ? "正在加载所选聊天历史…" : SessionService.message;
+            return (SessionService.message.isEmpty() ? "正在加载所选聊天历史…" : SessionService.message) + route;
         }
         if (!thread.optBoolean("ready")) {
-            return SessionService.message.isEmpty() ? "聊天状态同步中 · 任务状态待确认" : SessionService.message;
+            return (SessionService.message.isEmpty() ? "聊天状态同步中 · 任务状态待确认" : SessionService.message) + route;
         }
         String stopSummary = MobileState.turnStopSummary(thread);
-        if (thread.optJSONArray("approvals") != null && thread.optJSONArray("approvals").length() > 0) return "等待审批";
-        if (thread.optJSONArray("questions") != null && thread.optJSONArray("questions").length() > 0) return "等待回复";
-        if (!MobileState.activeTurnId(thread).isEmpty()) return "正在处理";
-        if (!MobileState.terminalStatusReady(thread)) return "正在同步聊天状态…";
-        if (!stopSummary.isEmpty()) return stopSummary;
-        return "已连接电脑";
+        if (thread.optJSONArray("approvals") != null && thread.optJSONArray("approvals").length() > 0) return "等待审批" + route;
+        if (thread.optJSONArray("questions") != null && thread.optJSONArray("questions").length() > 0) return "等待回复" + route;
+        if (!MobileState.activeTurnId(thread).isEmpty()) return "正在处理" + route;
+        if (!MobileState.terminalStatusReady(thread)) return "正在同步聊天状态…" + route;
+        if (!stopSummary.isEmpty()) return stopSummary + route;
+        return "已连接电脑" + route;
+    }
+
+    private String networkPathText(JSONObject state) {
+        JSONObject path = state == null ? null : state.optJSONObject("networkPath");
+        if (path == null) return "";
+        String route = path.optString("route");
+        if ("direct".equals(route)) return " · 线路直连";
+        if ("relay".equals(route)) return " · 线路中转";
+        if ("mixed".equals(route)) return " · 线路直连/中转候选";
+        if ("unknown".equals(route) && "easytier".equals(path.optString("mode"))) return " · 线路确认中";
+        return "";
     }
 
     private boolean bridgeUnavailable(JSONObject thread) {

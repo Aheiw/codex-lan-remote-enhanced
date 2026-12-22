@@ -266,10 +266,11 @@ final class MobileState {
                 JSONArray incomingTurns=thread.optJSONArray("turns");
                 boolean unhydratedPlaceholder=old!=null&&!thread.optBoolean("ready")&&!thread.optBoolean("historyReady")&&(incomingTurns==null||incomingTurns.length()==0);
                 boolean partialLiveOverHistory=old!=null&&old.optBoolean("historyReady")&&!thread.optBoolean("historyReady");
-                if(source==incoming&&(unhydratedPlaceholder||partialLiveOverHistory)){
-                    if(old.optBoolean("historyReady")){
+                boolean partialHistory=source==incoming&&thread.optBoolean("historyPartial");
+                if(source==incoming&&(unhydratedPlaceholder||partialLiveOverHistory||(partialHistory&&(old==null||!old.optBoolean("historyReady"))))){
+                    thread.put("historyPending", true);
+                    if(old!=null&&old.optBoolean("historyReady")){
                         // Retained turns are readable, but cannot confirm this live snapshot.
-                        thread.put("historyPending", true);
                         thread.put("historyReady",true);
                         if(!thread.has("historyUpdatedAt")&&old.has("historyUpdatedAt"))thread.put("historyUpdatedAt",old.get("historyUpdatedAt"));
                     }
@@ -284,6 +285,7 @@ final class MobileState {
         if (incoming != null) result.put("version", incoming.optLong("version")).put("savedAt", System.currentTimeMillis());
         if(incoming!=null&&incoming.has("desktopVersion"))result.put("desktopVersion",incoming.optString("desktopVersion"));else if(previous!=null)result.put("desktopVersion",previous.optString("desktopVersion"));
         JSONObject connections=incoming==null?null:incoming.optJSONObject("connectionAddresses");if(connections==null&&previous!=null)connections=previous.optJSONObject("connectionAddresses");if(connections!=null)result.put("connectionAddresses",connections);
+        JSONObject networkPath=incoming==null?null:incoming.optJSONObject("networkPath");if(networkPath==null&&previous!=null)networkPath=previous.optJSONObject("networkPath");if(networkPath!=null)result.put("networkPath",networkPath);
         return result;
     }
     static JSONObject offline(JSONObject value) throws Exception {
