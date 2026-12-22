@@ -99,7 +99,7 @@ public final class MainActivity extends Activity {
 
     private LaunchAnimationView launchAnimation;
     private LinearLayout root;
-    private TextView status, usageStrip;
+    private TextView status, networkPathStatus, usageStrip;
     private ProgressBar connectionProgress;
     private ComposerStatusView sendStatus;
     private UsageRingsView usageRings;
@@ -595,7 +595,15 @@ public final class MainActivity extends Activity {
         status.setSingleLine(true);
         status.setEllipsize(TextUtils.TruncateAt.END);
         status.setContentDescription("切换连接方式");
-        statusLine.addView(status);
+        statusLine.addView(status, new LinearLayout.LayoutParams(0, -2, 1));
+        networkPathStatus = ui.text("线路确认中", 11, ui.accent);
+        networkPathStatus.setTextIsSelectable(false);
+        networkPathStatus.setSingleLine(true);
+        networkPathStatus.setGravity(Gravity.CENTER_VERTICAL | Gravity.RIGHT);
+        networkPathStatus.setPadding(ui.dp(6), 0, ui.dp(4), 0);
+        networkPathStatus.setContentDescription("当前网络线路");
+        networkPathStatus.setOnClickListener(v -> connection.connectionModeDialog(v));
+        statusLine.addView(networkPathStatus, new LinearLayout.LayoutParams(-2, ui.dp(25)));
         heading.addView(statusLine);
         connectionProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         connectionProgress.setIndeterminate(true);
@@ -1465,31 +1473,39 @@ public final class MainActivity extends Activity {
         if (state == null || !state.optBoolean("online")) {
             return SessionService.message + " · 显示本地保存记录";
         }
-        String route = networkPathText(state);
         if (thread == null) {
-            return (SessionService.message.isEmpty() ? "正在加载所选聊天历史…" : SessionService.message) + route;
+            return SessionService.message.isEmpty() ? "正在加载所选聊天历史…" : SessionService.message;
         }
         if (!thread.optBoolean("ready")) {
-            return (SessionService.message.isEmpty() ? "聊天状态同步中 · 任务状态待确认" : SessionService.message) + route;
+            return SessionService.message.isEmpty() ? "聊天状态同步中 · 任务状态待确认" : SessionService.message;
         }
         String stopSummary = MobileState.turnStopSummary(thread);
-        if (thread.optJSONArray("approvals") != null && thread.optJSONArray("approvals").length() > 0) return "等待审批" + route;
-        if (thread.optJSONArray("questions") != null && thread.optJSONArray("questions").length() > 0) return "等待回复" + route;
-        if (!MobileState.activeTurnId(thread).isEmpty()) return "正在处理" + route;
-        if (!MobileState.terminalStatusReady(thread)) return "正在同步聊天状态…" + route;
-        if (!stopSummary.isEmpty()) return stopSummary + route;
-        return "已连接电脑" + route;
+        if (thread.optJSONArray("approvals") != null && thread.optJSONArray("approvals").length() > 0) return "等待审批";
+        if (thread.optJSONArray("questions") != null && thread.optJSONArray("questions").length() > 0) return "等待回复";
+        if (!MobileState.activeTurnId(thread).isEmpty()) return "正在处理";
+        if (!MobileState.terminalStatusReady(thread)
+                && (thread.optBoolean("historyPending") || !thread.optBoolean("historyReady", true))) {
+            return "已连接电脑 · 历史补充中";
+        }
+        if (!stopSummary.isEmpty()) return stopSummary;
+        return "已连接电脑";
     }
 
-    private String networkPathText(JSONObject state) {
+    private String networkPathLabel(JSONObject state) {
         JSONObject path = state == null ? null : state.optJSONObject("networkPath");
-        if (path == null) return "";
+        if (path == null) return "线路确认中";
         String route = path.optString("route");
-        if ("direct".equals(route)) return " · 线路直连";
-        if ("relay".equals(route)) return " · 线路中转";
-        if ("mixed".equals(route)) return " · 线路直连/中转候选";
-        if ("unknown".equals(route) && "easytier".equals(path.optString("mode"))) return " · 线路确认中";
-        return "";
+        if ("direct".equals(route)) return "直连";
+        if ("relay".equals(route)) return "中转";
+        if ("mixed".equals(route)) return "直连/中转候选";
+        return "线路确认中";
+    }
+
+    private void updateNetworkPathIndicator(JSONObject state) {
+        if (networkPathStatus == null) return;
+        boolean online = state != null && state.optBoolean("online");
+        networkPathStatus.setVisibility(online ? View.VISIBLE : View.GONE);
+        if (online) networkPathStatus.setText(networkPathLabel(state));
     }
 
     private boolean bridgeUnavailable(JSONObject thread) {
@@ -1569,6 +1585,7 @@ public final class MainActivity extends Activity {
 
         if (currentThread == null) {
             status.setText(connectionStatusText(state, null));
+            updateNetworkPathIndicator(state);
             setButtons(false);
             updateUsageStrip();
             ChatRows.Row pending = ChatRows.awaitingThread(state, selectedThreadId);
@@ -1596,7 +1613,7 @@ public final class MainActivity extends Activity {
         selectChat.setText(currentThread.optString("name", "Codex"));
         status.setText(connectionStatusText(state, currentThread));
         if (!SessionService.cacheFailure.isEmpty()) status.append(" · " + SessionService.message);
-        status.append(" · " + connection.networkModeLabel());
+        updateNetworkPathIndicator(state);
 
         setButtons(currentThread.optBoolean("ready"));
         updateUsageStrip();

@@ -1106,6 +1106,19 @@ public class MobileStateTest {
         assertFalse(rows.get(0).data.getBoolean("error"));
         assertEquals("任务已停止", rows.get(0).data.getString("title"));
     }
+    @Test public void liveReadyChatCanBeConnectedWhileHistoryBackfills() throws Exception {
+        JSONObject thread = new JSONObject()
+            .put("id", "chat")
+            .put("ready", true)
+            .put("historyReady", false)
+            .put("historyPending", true)
+            .put("turns", new JSONArray().put(new JSONObject()
+                .put("id", "turn")
+                .put("status", "completed")));
+
+        assertTrue(MobileState.liveStatusReady(thread));
+        assertFalse(MobileState.terminalStatusReady(thread));
+    }
     @Test public void summaryRevealAdvancesAndNeverSplitsSurrogatePairs() {
         String text = "A\uD83D\uDE00B";
         assertEquals(3, SummaryReveal.boundary(text, 2));

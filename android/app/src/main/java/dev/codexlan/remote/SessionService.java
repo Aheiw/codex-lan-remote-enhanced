@@ -99,13 +99,8 @@ public final class SessionService extends Service {
             syncWait.waiting(selection, refreshVersion, SystemClock.elapsedRealtime());
             Diagnostics.recordState("sync", catalogSynced ? "waiting_chat" : "waiting_catalog");
             setConnecting(catalogSynced ? "已连接电脑，正在等待所选聊天…" : "已连接电脑，正在同步会话列表…");
-        } else if (thread.optBoolean("ready") && !MobileState.terminalStatusReady(thread)
-            && MobileState.activeTurnId(thread).isEmpty()) {
-            syncWait.waiting(selection, refreshVersion, SystemClock.elapsedRealtime());
-            Diagnostics.recordState("sync", "syncing_history");
-            setConnecting("正在同步聊天状态…");
-        } else if (thread.optBoolean("ready")) {
-            Diagnostics.recordState("sync", "ready");
+        } else if (MobileState.liveStatusReady(thread)) {
+            Diagnostics.recordState("sync", MobileState.terminalStatusReady(thread) ? "ready" : "ready_history_pending");
             long waitMillis = syncWait.ready(selection, refreshVersion, SystemClock.elapsedRealtime());
             if (waitMillis >= 0) Diagnostics.recordPhase("sync.await_desktop_ready", waitMillis);
             phase = ConnectionPhase.CONNECTED;

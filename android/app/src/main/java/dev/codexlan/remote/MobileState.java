@@ -223,6 +223,14 @@ final class MobileState {
         if (thread == null || !thread.optBoolean("ready") || thread.optBoolean("historyPending")) return false;
         return thread.has("historyReady") ? thread.optBoolean("historyReady") : thread.optJSONArray("turns") != null;
     }
+    /**
+     * The live desktop bridge is usable as soon as the selected thread is ready.
+     * History may still be backfilled in the background and must not keep the
+     * whole connection in a syncing state.
+     */
+    static boolean liveStatusReady(JSONObject thread) {
+        return thread != null && thread.optBoolean("ready");
+    }
     static String unavailableReason(JSONObject state, JSONObject thread, boolean sending) {
         if (sending) return "正在提交，请稍候…";
         if (state == null || !state.optBoolean("online")) return "连接中断，正在等待电脑连接";
