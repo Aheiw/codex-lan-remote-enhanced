@@ -45,6 +45,11 @@ final class ReconnectPolicy {
         return Math.min(10000L, 650L << Math.max(0, Math.min(4, failures - 1)));
     }
 
+    // DHCP may precede the first usable relay or direct route by tens of seconds.
+    static boolean waitForEasyTier(Exception error, long elapsedMs) {
+        return elapsedMs >= 0 && elapsedMs < 45000 && transportFailed(error);
+    }
+
     private static final long[] SYNC_DELAYS = {0, 1000, 3000, 8000, 15000, 30000};
 
     static long syncDelay(int failures, boolean foreground, boolean busy) {

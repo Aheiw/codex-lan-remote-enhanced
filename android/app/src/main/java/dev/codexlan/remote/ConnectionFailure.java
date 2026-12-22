@@ -28,7 +28,7 @@ final class ConnectionFailure {
             }
             if(cause instanceof java.net.SocketTimeoutException)return "电脑响应超时，请检查组网链路、插件端口和防火墙";
             if(cause instanceof java.net.ConnectException)return "电脑聊天端口无法连接，请检查插件是否启动以及端口设置";
-            if(cause instanceof java.net.NoRouteToHostException)return "电脑地址无法到达，请检查皎月连及虚拟 IP";
+            if(cause instanceof java.net.NoRouteToHostException)return "暂时无法到达电脑，请检查组网状态和电脑虚拟 IP";
             if(cause instanceof java.net.UnknownHostException)return "电脑地址无法解析，请检查连接地址";
             if(cause instanceof org.json.JSONException)return "电脑返回的数据格式不兼容，请检查插件版本";
         }

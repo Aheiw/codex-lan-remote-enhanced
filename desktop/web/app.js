@@ -138,7 +138,7 @@ function renderDevices(devices) {
       deviceRows.set(device.id, row);
     }
     row.deviceName.textContent = device.name;
-    row.deviceNote.textContent = device.recentlyOnline ? '最近 45 秒内有连接' : '已授权';
+    row.deviceNote.textContent = (device.direct ? '免授权连接 · ' : '') + (device.recentlyOnline ? '最近 45 秒内有连接' : '已授权');
     const current = container.children[index];
     if (current !== row) container.insertBefore(row, current || null);
   });

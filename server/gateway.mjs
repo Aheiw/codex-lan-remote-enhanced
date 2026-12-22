@@ -9,6 +9,8 @@ import { lanPeer } from './lan-access.mjs';
 import { streamState } from './state-stream.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
+const MAX_PAIRED_DEVICES = 16;
+const MAX_DIRECT_DEVICES = 128;
 function fail(status, message) { return Object.assign(new Error(message), { status }); }
 async function body(request,maxBytes=65536) {
   if (!request.headers['content-type']?.startsWith('application/json')) throw fail(415, '需要 JSON 请求');
@@ -150,10 +152,13 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         const input = await body(request);
         if (!direct && (typeof input.code !== 'string' || !timingSafeEqual(Buffer.from(hash(input.code)), Buffer.from(hash(pairingCode))))) throw fail(403, '配对码不正确');
         const token = randomBytes(32).toString('hex');
-        const device = { tokenHash: hash(token), name: String(input.name || 'Android').slice(0, 60), createdAt: now() };
+        const device = { tokenHash: hash(token), name: String(input.name || 'Android').slice(0, 60), createdAt: now(), direct };
         // Persist hashes only. Never log tokens or put them in URLs.
         try { await mutateSessions(() => {
-          if (sessions.size >= 16) throw fail(409, '设备数量已达上限，请在电脑清理授权');
+          // Older records have no admission type. Preserve them in the original pool.
+          const count = [...sessions.values()].filter(row => (row.direct === true) === direct).length;
+          if (direct && count >= MAX_DIRECT_DEVICES) throw fail(409, '免授权设备数量已达上限，请在电脑清理不用的设备');
+          if (!direct && count >= MAX_PAIRED_DEVICES) throw fail(409, '扫码配对设备数量已达上限，请在电脑清理授权');
           sessions.set(device.tokenHash, device);
         }); } catch (error) { throw error.status ? error : fail(500, '保存配对失败'); }
         reply(response, 200, { token, deviceId, deviceName, protocol: 1 }); return;
@@ -162,6 +167,9 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       const sessionHash = token && hash(token);
       if (!sessionHash || !sessions.has(sessionHash)) throw fail(401, '请先配对');
       sessions.get(sessionHash).lastSeen = now();
+      if (request.method === 'GET' && url.pathname === '/v1/session') {
+        reply(response, 200, { authenticated: true }); return;
+      }
       if (request.method === 'POST' && ['/v1/computer-files/list', '/v1/computer-files/attach'].includes(url.pathname)) {
         if (!uploadStore) throw fail(503, '电脑端尚未启用附件');
         const { threadId, id, offset,query,descending } = await body(request);
@@ -487,7 +495,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
     get pairingCode() { return pairingCode; },
     get pairingUntil() { return pairingUntil; },
     rotatePairing() { pairingCode = randomBytes(16).toString('hex'); pairingUntil = now() + pairingTtlMs; attempts.clear(); return { code: pairingCode, expiresAt: pairingUntil }; },
-    listDevices() { return [...sessions.values()].map(device => ({ id: device.tokenHash.slice(0, 24), name: device.name, createdAt: device.createdAt, lastSeen: device.lastSeen, recentlyOnline: !!device.lastSeen && now() - device.lastSeen < 45000 })); },
+    listDevices() { return [...sessions.values()].map(device => ({ id: device.tokenHash.slice(0, 24), name: device.name, direct: device.direct === true, createdAt: device.createdAt, lastSeen: device.lastSeen, recentlyOnline: !!device.lastSeen && now() - device.lastSeen < 45000 })); },
     async revokeDevice(id) {
       const key = [...sessions.keys()].find(key => key.slice(0, 24) === id);
       if (!key) throw fail(404, '设备不存在');

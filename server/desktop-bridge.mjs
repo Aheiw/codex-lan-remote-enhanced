@@ -146,6 +146,16 @@ export class DesktopBridge extends EventEmitter {
   }
   async refreshCatalog({ force = false } = {}) {
     if (!this.historyReader || (!force && this.catalogAt && Date.now() - this.catalogAt <= 15000)) return;
+    // Selecting a chat and refreshing the sidebar can arrive together after a reconnect.
+    if (this.catalogRead) {
+      if (!force) return this.catalogRead;
+      await this.catalogRead;
+      return this.refreshCatalog({ force: true });
+    }
+    this.catalogRead = this.readCatalog().finally(() => { this.catalogRead = null; });
+    return this.catalogRead;
+  }
+  async readCatalog() {
     try {
       const listed = await this.historyReader.list();
       const previousRows = new Map(this.catalogRows.map(row => [row.id, row]));

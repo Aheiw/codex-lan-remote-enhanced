@@ -418,7 +418,7 @@ final class RemoteApi {
         // A normal gateway poll can wait 20s. Bound the entire response, including a stalled body.
         boolean longPoll = !after.isEmpty();
         return call("GET", "/v1/state?delta=1" + (offerStream ? "&stream=1" : longPoll ? "&after=" + after : ""),
-            null, null, 4000, longPoll || offerStream ? 26000 : 12000, longPoll && !offerStream ? 30000 : 16000);
+            null, null, 4000, longPoll || offerStream ? 26000 : 12000, longPoll && !offerStream ? 30000 : 45000);
     }
     private JSONObject call(String method, String path, JSONObject body, String operationId, int connectTimeout,
                             int readTimeout, int totalTimeout) throws Exception {

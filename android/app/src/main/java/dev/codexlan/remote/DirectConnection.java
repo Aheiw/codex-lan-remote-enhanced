@@ -14,16 +14,30 @@ final class DirectConnection {
         return ConnectionHistory.addresses(candidates);
     }
 
-    static JSONObject verify(RemoteApi candidate, boolean easyTier) throws Exception {
-        JSONObject verified = easyTier ? candidate.probe("/v1/threads", 10000)
-            : candidate.call("GET", "/v1/state?delta=1", null, null, 3000, 10000);
-        if (!easyTier) verified.getLong("version");
+    static JSONObject verifyLan(RemoteApi candidate) throws Exception {
+        JSONObject verified = candidate.call("GET", "/v1/state?delta=1", null, null, 3000, 10000);
+        verified.getLong("version");
         verified.getJSONArray("threads");
         return verified;
     }
 
+    interface Probe {
+        JSONObject get(String path, int timeoutMs) throws Exception;
+    }
+
     static void verifyEasyTier(RemoteApi candidate) throws Exception {
-        candidate.probe("/v1/info", 3500);
-        verify(candidate, true);
+        verifySession(candidate::probe);
+    }
+
+    static void verifySession(Probe probe) throws Exception {
+        try {
+            if (!probe.get("/v1/session", 4500).getBoolean("authenticated")) {
+                throw new RemoteApi.ApiException(401, "电脑未确认授权");
+            }
+        } catch (RemoteApi.ApiException error) {
+            // Plugins before render.60 only support DELETE on /v1/session.
+            if (error.status != 404) throw error;
+            probe.get("/v1/threads", 15000).getJSONArray("threads");
+        }
     }
 }

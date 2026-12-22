@@ -424,6 +424,23 @@ test('mobileStateWindow omits turnOrder for unhydrated empty snapshots', () => {
   assert.deepEqual(second.payload.threads[0].turnOrder, ['t1']);
 });
 
+test('simultaneous sync requests share a catalog read and recover after a failed read', async t => {
+  const { bridge } = fixture([]);
+  t.after(() => bridge.close());
+  let reads = 0;
+  bridge.historyReader.list = async () => {
+    if (++reads === 1) throw Error('desktop busy');
+    return [{ id:'active' }];
+  };
+  await Promise.all([bridge.catalog(), bridge.catalog()]);
+  assert.equal(reads, 1);
+  const lists = await Promise.all([bridge.catalog(), bridge.catalog()]);
+  assert.equal(reads, 2);
+  for (const list of lists) assert.equal(list[0].id, 'active');
+  await bridge.refreshCatalog({force:true});
+  assert.equal(reads, 3);
+});
+
 test('catalog and openThread prune entries archived or deleted on desktop', async t => {
   let listed = [
     { id: 'active', name: 'Active', groupId: 'project:p', groupName: 'Project', groupOrder: 0, order: 0 },

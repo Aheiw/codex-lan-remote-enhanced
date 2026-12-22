@@ -162,6 +162,24 @@ test('tool detail lookup requires a visible tool in the same chat and turn', asy
   assert.deepEqual((await f.request('GET', route+'edit', undefined, headers)).data, item);
 });
 
+test('session verification checks authorization without loading chats or consuming a pairing slot', async t => {
+  const f = await fixture(t);
+  let reads = 0;
+  f.bridge.catalog = async () => { reads++; return []; };
+  f.bridge.snapshot = () => { reads++; return []; };
+  assert.equal((await f.request('GET', '/v1/session')).status, 401);
+  const auth = {authorization:'Bearer '+await f.pair()};
+  for (let i = 0; i < 2; i++) {
+    const result = await f.request('GET', '/v1/session', undefined, auth);
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.data, {authenticated:true});
+  }
+  assert.equal(reads, 0);
+  assert.equal(f.gateway.listDevices().length, 1);
+  await f.gateway.revokeDevice(f.gateway.listDevices()[0].id);
+  assert.equal((await f.request('GET', '/v1/session', undefined, auth)).status, 401);
+});
+
 test('account quota is available only to paired clients',async t=>{
   const f=await fixture(t);f.bridge.usage=async()=>({available:true,primary:{remainingPercent:60,windowDurationMins:300,resetsAt:12345},secondary:null,updatedAt:1,stale:false});
   assert.equal((await f.request('GET','/v1/usage')).status,401);
@@ -502,6 +520,33 @@ test('LAN direct admission is opt-in, subnet restricted, TLS encrypted and revoc
   const optedIn=await fixture(t,{testHost:host,lanHost:'192.168.199.1',directHosts:[host],lanNoPair:true});
   assert.equal((await optedIn.request('GET','/v1/info')).data.lanNoPair,true);
   assert.equal((await optedIn.request('POST','/v1/lan-connect',{name:'overlay-phone'})).status,200);
+});
+
+test('direct admission works with all 16 legacy slots occupied and remains separate after restart', async t => {
+  const host = Object.values(networkInterfaces()).flat().find(row => privateV4(row.address))?.address;
+  if (!host) { t.skip('No private LAN interface'); return; }
+  const options = {testHost:host, directHosts:[host], lanNoPair:true};
+  const devices = Array.from({length:16}, (_, i) => ({
+    name:'legacy', tokenHash:createHash('sha256').update(String(i)).digest('hex'), createdAt:1,
+  }));
+  const f = await fixture(t, {...options, devices});
+  const pair = {code:'test-pairing-code', direct:true};
+  assert.equal((await f.request('POST','/v1/pair',pair)).status,409);
+  const direct = await f.request('POST','/v1/lan-connect',{name:'phone'});
+  assert.equal(direct.status,200);
+  const saved = f.saved.at(-1);
+  assert.deepEqual(saved.slice(0,16),devices);
+  assert.equal(saved[16].direct,true);
+  const restored = await fixture(t, {...options,devices:saved});
+  const auth = {authorization:'Bearer '+direct.data.token};
+  assert.equal((await restored.request('GET','/v1/session',undefined,auth)).status,200);
+  await restored.gateway.revokeDevice(restored.gateway.listDevices()[0].id);
+  assert.equal((await restored.request('POST','/v1/pair',pair)).status,200);
+  assert.equal((await restored.request('POST','/v1/pair',pair)).status,409);
+  const rows = restored.gateway.listDevices();
+  assert.equal(rows.filter(row=>row.direct).length,1);
+  await restored.gateway.revokeDevice(rows.find(row=>row.direct).id);
+  assert.equal((await restored.request('GET','/v1/session',undefined,auth)).status,401);
 });
 
 test('TLS and pairing protect private chat state; persisted credentials contain hashes only', async t => {

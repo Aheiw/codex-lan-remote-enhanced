@@ -6,6 +6,42 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class ConnectionRecoveryTest {
+    @Test public void easyTierProbesOnlyThePairedSessionUnlessThePluginIsOlder() throws Exception {
+        java.util.List<String> paths = new java.util.ArrayList<>();
+        DirectConnection.verifySession((path, timeout) -> {
+            paths.add(path);
+            return new JSONObject().put("authenticated", true);
+        });
+        assertEquals(java.util.List.of("/v1/session"), paths);
+        paths.clear();
+        DirectConnection.verifySession((path, timeout) -> {
+            paths.add(path);
+            if (path.equals("/v1/session")) throw new RemoteApi.ApiException(404, "old plugin");
+            return new JSONObject().put("threads", new JSONArray());
+        });
+        assertEquals(java.util.List.of("/v1/session", "/v1/threads"), paths);
+        for (int status : new int[]{401,403,429,503}) {
+            RemoteApi.ApiException error = assertThrows(RemoteApi.ApiException.class, () ->
+                DirectConnection.verifySession((path, timeout) -> {
+                    assertEquals("/v1/session", path);
+                    throw new RemoteApi.ApiException(status, "denied");
+                }));
+            assertEquals(status, error.status);
+        }
+        assertThrows(RemoteApi.ApiException.class, () -> DirectConnection.verifySession(
+            (path, timeout) -> new JSONObject().put("authenticated", false)));
+    }
+
+    @Test public void lateEasyTierRoutesMaySettleWithoutResettingTheVpn() {
+        Exception timeout = new java.net.SocketTimeoutException();
+        assertTrue(ReconnectPolicy.waitForEasyTier(timeout, 30000));
+        assertTrue(ReconnectPolicy.waitForEasyTier(new java.net.NoRouteToHostException(), 44000));
+        assertFalse(ReconnectPolicy.waitForEasyTier(timeout, 45000));
+        assertFalse(ReconnectPolicy.waitForEasyTier(new RemoteApi.ApiException(401,"denied"), 100));
+        assertFalse(ReconnectPolicy.waitForEasyTier(new javax.net.ssl.SSLPeerUnverifiedException("pin"), 100));
+        assertTrue(ConnectionFailure.describe(timeout).contains("超时"));
+    }
+
     @Test public void reopeningRetriesInterruptedSyncButLeavesPauseAndHealthySessionsAlone() {
         assertTrue(SessionService.restartOnForeground(SessionService.ConnectionPhase.ERROR, false));
         assertTrue(SessionService.restartOnForeground(SessionService.ConnectionPhase.WAITING, false));

@@ -34,6 +34,8 @@ public final class EasyTierVpnService extends VpnService {
     private EasyTierProfile profile;
     private volatile EasyTierProfile assignedProfile;
     private static volatile long interfaceVersion;
+    private static volatile long interfaceReadyAt;
+    static long interfaceAgeMs() { return android.os.SystemClock.elapsedRealtime() - interfaceReadyAt; }
     static long interfaceVersion() { return interfaceVersion; }
     static boolean ownsAddress(String address) {
         EasyTierVpnService service = instance;
@@ -145,7 +147,10 @@ public final class EasyTierVpnService extends VpnService {
             int peers = instance.optJSONArray("routes") == null ? 0 : instance.optJSONArray("routes").length();
             if (stopping) return;
             assignedProfile = assigned;
-            if (changed) interfaceVersion++;
+            if (changed) {
+                interfaceReadyAt = android.os.SystemClock.elapsedRealtime();
+                interfaceVersion++;
+            }
             status = Status.CONNECTED;
             state = "虚拟接口 " + cidr + (profile.dhcp?" · DHCP":"") + " · 路由节点 " + peers;
             if (changed) SessionService.easyTierReady();

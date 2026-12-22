@@ -573,19 +573,22 @@ final class ConnectionController {
                 // Only retry read-only requests, never repeat an authorization POST.
                 RemoteApi candidate = original == null ? null
                     : new RemoteApi(MobileState.connectionAddress(target), original.fingerprint, original.token);
+                long started = android.os.SystemClock.elapsedRealtime();
                 for (int attempt = 0; ; attempt++) {
                     if (detached || !EasyTierVpnService.ownsAddress(target)) throw new Exception("EasyTier 连接已取消");
                     try {
                         if (candidate == null) candidate = LanDiscovery.candidate(target, 3000);
-                        candidate.probe("/v1/info", 3500);
+                        if (candidate.token != null) DirectConnection.verifyEasyTier(candidate);
+                        else candidate.probe("/v1/info", 3500);
                         return candidate;
                     } catch (Exception error) {
-                        if (attempt >= ReconnectPolicy.LIMIT || !ReconnectPolicy.transportFailed(error)) throw error;
+                        long elapsed = android.os.SystemClock.elapsedRealtime() - started;
+                        if (!ReconnectPolicy.waitForEasyTier(error, elapsed)) throw error;
                         int retry = attempt + 1;
                         activity.runOnUiThread(() -> {
-                            if (visible()) status(true, "正在等待电脑响应… " + retry + "/" + ReconnectPolicy.LIMIT);
+                            if (visible()) status(true, "正在等待 EasyTier 连接电脑，已等 " + elapsed / 1000 + " 秒");
                         });
-                        Thread.sleep(ReconnectPolicy.lanDelay(retry));
+                        Thread.sleep(Math.min(1500, ReconnectPolicy.lanDelay(retry)));
                     }
                 }
             }
@@ -620,7 +623,10 @@ final class ConnectionController {
                                 .setOnCancelListener(d -> status(false, "请选择电脑")).show();
                         });
                     } catch (Exception error) {
-                        activity.runOnUiThread(() -> { if (visible()) status(false, ui.error(error)); });
+                        String reason = easyTier && (error instanceof java.io.IOException
+                            || error instanceof RemoteApi.ApiException || error instanceof org.json.JSONException)
+                            ? ConnectionFailure.describe(error) : ui.error(error);
+                        activity.runOnUiThread(() -> { if (visible()) status(false, reason); });
                     }
                 });
             }
@@ -643,7 +649,9 @@ final class ConnectionController {
                             JSONObject result = candidate.call("POST", "/v1/lan-connect", new JSONObject().put("name", Build.MODEL), null);
                             pending = PairingHandshake.Pending.issued(candidate, result);
                         }
-                        JSONObject verified = DirectConnection.verify(candidate, easyTier);
+                        // Paired EasyTier sessions were already verified by waitForComputer.
+                        if (easyTier && newPairing) DirectConnection.verifyEasyTier(candidate);
+                        JSONObject verified = easyTier ? null : DirectConnection.verifyLan(candidate);
                         PairingHandshake.Pending issued = pending;
                         activity.runOnUiThread(() -> {
                             try (issued) {
@@ -949,7 +957,7 @@ final class ConnectionController {
                 try {
                     RemoteApi candidate = new RemoteApi(address, original.fingerprint, original.token);
                     candidate.probe("/v1/info", 1500);
-                    JSONObject verified = DirectConnection.verify(candidate, false);
+                    JSONObject verified = DirectConnection.verifyLan(candidate);
                     activity.runOnUiThread(() -> {
                         if (!currentRequest(original, request)) return;
                         try {

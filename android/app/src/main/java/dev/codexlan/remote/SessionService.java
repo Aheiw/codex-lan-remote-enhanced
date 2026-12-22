@@ -179,6 +179,7 @@ public final class SessionService extends Service {
     private volatile JSONArray catalogRows=new JSONArray();
     private volatile boolean catalogSynced;
     private volatile long catalogFetchedAt;
+    private volatile long catalogRefreshDelay = 30000;
     private volatile long catalogRevision;
     private volatile RemoteApi catalogApi;
     private volatile long lastFailover;
@@ -642,6 +643,15 @@ public final class SessionService extends Service {
                 }
                 try {
                     DirectConnection.verifyEasyTier(candidate);
+                } catch (Exception error) {
+                    long age = EasyTierVpnService.interfaceAgeMs();
+                    if (stopped || owner != api || epoch != refreshVersion || !EasyTierVpnService.isReady()
+                            || version != EasyTierVpnService.interfaceVersion()) return false;
+                    if (!ReconnectPolicy.waitForEasyTier(error, age)) throw error;
+                    Diagnostics.recordState("tunnel", "retrying");
+                    setConnecting("正在等待 EasyTier 连接电脑，已等 " + age / 1000 + " 秒");
+                    waitForRetry(epoch, 750);
+                    return false;
                 } finally {
                     synchronized (pollLock) { if (pollApi == candidate) pollApi = null; }
                 }
@@ -709,7 +719,7 @@ public final class SessionService extends Service {
         return false;
     }
     private boolean selectedSynchronized(){
-        if(foregroundSyncedEpoch!=refreshVersion||!foregroundSyncedSelection.equals(selection))return false;
+        if(phase!=ConnectionPhase.CONNECTED||foregroundSyncedEpoch!=refreshVersion||!foregroundSyncedSelection.equals(selection))return false;
         JSONArray threads=latest==null?null:latest.optJSONArray("threads");if(threads==null||selection==null||selection.isEmpty())return false;
         for(int i=0;i<threads.length();i++){JSONObject row=threads.optJSONObject(i);if(row!=null&&selection.equals(row.optString("id")))return historyReady(row);}return false;
     }
@@ -752,11 +762,13 @@ public final class SessionService extends Service {
     private static final int MAX_PREFETCH_THREADS = 40;
     private void refreshCatalog(RemoteApi owner,long epoch){
         long revision = catalogRevision;
-        if(stopped||(catalogFetchedAt!=0&&System.currentTimeMillis()-catalogFetchedAt<30000)||!catalogLoading.compareAndSet(false,true))return;
+        if(stopped||(catalogFetchedAt!=0&&SystemClock.elapsedRealtime()-catalogFetchedAt<catalogRefreshDelay)||!catalogLoading.compareAndSet(false,true))return;
         if (owner == api && phase != ConnectionPhase.CONNECTED && latest != null && latest.optBoolean("online")) {
             setConnecting(catalogSynced ? "正在同步会话列表…" : "已连接电脑，正在同步会话列表…");
         }
-        catalogWorker.execute(()->{RemoteApi channel=owner.readChannel();catalogApi=channel;try{
+        catalogWorker.execute(()->{RemoteApi channel=owner.readChannel();catalogApi=channel;
+        boolean received = false;
+        try{
             long catalogStarted = SystemClock.elapsedRealtime();
             JSONObject response;
             try {
@@ -773,6 +785,7 @@ public final class SessionService extends Service {
                     catalogSynced=true;
                     catalogRows=rows;
                     latest=MobileState.pruneCatalog(latest,rows);
+                    received=true;
                     latest.put("canManageThreads",response.optBoolean("canManageThreads",latest.optBoolean("canManageThreads")));
                     if(!selection.isEmpty()&&!MobileState.catalogContains(rows,selection)){
                         recoveredSelectionFrom=selection;selection=latest.optString("selectedThreadId");refreshVersion++;switched=true;
@@ -809,7 +822,22 @@ public final class SessionService extends Service {
                 }
                 if(fetched>0&&!stopped&&owner==api){saveHistory();broadcast();}
             }
-        }catch(Exception ignored){}finally{if(owner==api&&epoch==refreshVersion&&revision==catalogRevision)catalogFetchedAt=System.currentTimeMillis();channel.cancel();catalogApi=null;catalogLoading.set(false);}});
+        } catch (Exception ignored) {
+            // RemoteApi records the request failure. A missing catalog must not delay the next poll.
+        } finally {
+            boolean current = !stopped && owner == api && epoch == refreshVersion && revision == catalogRevision;
+            if (current) {
+                catalogRefreshDelay = received ? 30000 : 3000;
+                catalogFetchedAt = SystemClock.elapsedRealtime();
+            }
+            channel.cancel();
+            catalogApi = null;
+            catalogLoading.set(false);
+            if (current && !received) networkHandler.postDelayed(() -> {
+                if (!stopped && owner == api && epoch == refreshVersion && revision == catalogRevision
+                        && latest != null && latest.optBoolean("online")) refreshCatalog(owner, epoch);
+            }, catalogRefreshDelay);
+        }});
     }
     private void restoreHistory() {
         long start = SystemClock.elapsedRealtime();
