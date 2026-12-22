@@ -141,7 +141,11 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
       }
       lastConnected=connected;
       const routes=(easytier.paths||[]).map(row=>`${row.ipv4||'公共节点'} ${row.route} ${row.transport}`).sort().join('、');
-      if(routes!==lastRoutes){record('组网路径：'+(routes||'等待节点'));lastRoutes=routes;}
+      if(routes!==lastRoutes){
+        record('组网路径：'+(routes||'等待节点'));
+        lastRoutes=routes;
+        runtime.active?.gateway?.publishNetworkPath?.();
+      }
     });
     if (!needsAdapter(list(),now)) return;
     await enqueue(async () => {

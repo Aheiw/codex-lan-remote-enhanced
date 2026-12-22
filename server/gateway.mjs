@@ -498,6 +498,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
   return {
     createListener() { return manageStreams(https.createServer(listenerOptions, server.listeners('request')[0])); },
     server,
+    publishNetworkPath() { changed(true); },
     get pairingCode() { return pairingCode; },
     get pairingUntil() { return pairingUntil; },
     rotatePairing() { pairingCode = randomBytes(16).toString('hex'); pairingUntil = now() + pairingTtlMs; attempts.clear(); return { code: pairingCode, expiresAt: pairingUntil }; },
