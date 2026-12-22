@@ -28,6 +28,37 @@ test('explicit selection wins, automatic and group routes only use successful an
   }
 });
 
+test('synthetic Codex++ route ids do not override the provider that actually answered', async t => {
+  const home = makeTempHome();
+  t.after(() => rmSync(home, {recursive:true,force:true}));
+  const tokenStats = new TokenStatsReader({codexHome:home,requestLogPath:''});
+  const queries = [];
+  const balances = {forProvider:async provider => {
+    queries.push(provider);
+    return {amount:19.87, currency:'USD'};
+  }};
+  const bridge = new DesktopBridge([{id:'a'}],{tokenStats,balances});
+  t.after(() => bridge.close());
+  const model = 'cpx-route-0123456789abcdef/gpt-6.3-astra';
+  bridge.entries.get('a').store.state = {latestThreadSettings:{model}};
+  tokenStats.ingestRequestLogEntries([
+    {threadId:'b',success:true,timestampMs:1,relayName:'other'},
+    {threadId:'a',success:false,timestampMs:2,relayName:'failed'},
+  ]);
+  const pending = await bridge.usage(undefined,'a');
+  assert.equal(pending.currentProvider, '');
+  assert.deepEqual(queries, []);
+  tokenStats.ingestRequestLogEntries([
+    {threadId:'a',success:true,timestampMs:3,route:{steps:[{outcome:'answered',relayName:'test relay'}]}},
+  ]);
+  const result = await bridge.usage(undefined,'a');
+  assert.equal(result.currentProvider, 'test relay');
+  assert.equal(result.selectedModel, model);
+  assert.equal(result.currentModel, 'gpt-6.3-astra');
+  assert.equal(result.balance.amount, 19.87);
+  assert.deepEqual(queries, ['test relay']);
+});
+
 test('provider balances only query the configured provider and preserve zero, currency and quota units', async t => {
   const home = makeTempHome();
   t.after(() => rmSync(home, {recursive:true,force:true}));

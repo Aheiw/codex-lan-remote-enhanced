@@ -71,7 +71,26 @@ final class ModelPresentation {
         if (persistent) result.put("persistent");
         return result;
     }
+    static boolean isRouteId(String value) {
+        return value.matches("(?i)cpx-route-[a-z0-9-]+");
+    }
+
+    static String displayModel(String value, String routedProvider) {
+        int slash = value.indexOf('/');
+        boolean routed = slash > 0 && isRouteId(value.substring(0, slash));
+        if (routed) value = value.substring(slash + 1);
+        int suffix = value.lastIndexOf('（');
+        if (suffix > 0 && value.endsWith("）")) {
+            if (!isRouteId(value.substring(suffix + 1, value.length() - 1))) return value;
+            value = value.substring(0, suffix).trim();
+            routed = true;
+        }
+        if (!routed || routedProvider.isEmpty() || isRouteId(routedProvider)) return value;
+        return value + "（" + routedProvider + "）";
+    }
+
     static String compactName(String value) {
+        value = displayModel(value, "");
         int suffix = value.indexOf('（');
         int slash = value.indexOf('/');
         String model = suffix < 0 ? value : value.substring(0, suffix).trim();
@@ -82,7 +101,7 @@ final class ModelPresentation {
         }
         return name(model).replaceFirst("^GPT-(?=\\d)", "") + provider;
     }
-    static String name(String value){return value.replaceFirst("(?i)^gpt-","GPT-").replaceFirst("-(?i:sol|astra|luna|terra)$"," "+family(value));}
+    static String name(String value){return displayModel(value, "").replaceFirst("(?i)^gpt-","GPT-").replaceFirst("-(?i:sol|astra|luna|terra)$"," "+family(value));}
     private static String family(String value){String last=value.substring(value.lastIndexOf('-')+1);return last.isEmpty()?last:Character.toUpperCase(last.charAt(0))+last.substring(1).toLowerCase(java.util.Locale.ROOT);}
     static String effort(String value){switch(value){case "none":return "无";case "minimal":return "最低";case "low":return "轻度";case "medium":return "中";case "high":return "高";case "xhigh":return "极高";case "max":return "Max";case "ultra":return "Ultra";default:return value;}}
     static String speed(String description){return description.contains("2x")?"2 倍速度，用量更高":"1.5 倍速，增加使用量";}

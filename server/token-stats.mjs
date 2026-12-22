@@ -41,13 +41,18 @@ export function localDateKey(ms = Date.now()) {
   return `${y}-${m}-${day}`;
 }
 
+export function isRouteId(provider) {
+  return /^cpx-route-[a-z0-9-]+$/i.test(provider);
+}
+
 export function parseModelSetting(raw) {
   const value = String(raw || '').trim();
   if (!value) return { provider: '', model: '' };
   const slash = value.indexOf('/');
   if (slash > 0 && slash < value.length - 1) {
     if (/^(?:group|auto|自动)\//i.test(value)) return { provider: '', model: value.split('/').at(-1).trim() };
-    return { provider: value.slice(0, slash).trim(), model: value.slice(slash + 1).trim() };
+    const provider = value.slice(0, slash).trim();
+    return { provider: isRouteId(provider) ? '' : provider, model: value.slice(slash + 1).trim() };
   }
   return { provider: '', model: value };
 }

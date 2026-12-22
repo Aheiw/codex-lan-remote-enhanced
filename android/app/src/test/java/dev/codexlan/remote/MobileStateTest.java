@@ -117,6 +117,7 @@ public class MobileStateTest {
         assertEquals("编辑失败 3 个文件", ChatRows.toolLabel(edit.put("status", "failed")));
         JSONObject usage = new JSONObject().put("currentProvider", "测试").put("primary", new JSONObject().put("remainingPercent", 90));
         assertEquals("测试 --", UsagePresentation.balanceBadgeText(usage));
+        assertEquals("余额 --", UsagePresentation.balanceBadgeText(new JSONObject().put("currentProvider", "cpx-route-0123456789abcdef")));
         JSONObject balance = new JSONObject().put("amount", 0).put("currency", "USD");
         usage.put("balance", balance);
         assertEquals("余额 $0.00", UsagePresentation.balanceBadgeText(usage));
@@ -482,6 +483,12 @@ public class MobileStateTest {
         assertEquals("persistent", ModelPresentation.effort(slider.getString(3)));
         assertEquals("6.3 Astra（公益2）", ModelPresentation.compactName("GPT-6.3-Astra（公益2）"));
         assertEquals("6.3 Astra（公益2）", ModelPresentation.compactName("公益2/gpt-6.3-astra"));
+        String routed = "cpx-route-0123456789abcdef/gpt-6.3-astra";
+        assertEquals("6.3 Astra", ModelPresentation.compactName(routed));
+        assertEquals("6.3 Astra（测试）", ModelPresentation.compactName(ModelPresentation.displayModel(routed, "测试")));
+        assertEquals("6.3 Astra", ModelPresentation.compactName("GPT-6.3-Astra（cpx-route-0123456789abcdef）"));
+        assertEquals("GPT-6.3 Astra", ModelPresentation.name(routed));
+        assertEquals("route-personal/gpt-test", ModelPresentation.displayModel("route-personal/gpt-test", "测试"));
         assertEquals("vendor/custom-model", ModelPresentation.compactName("vendor/custom-model"));
     }
     @Test public void officialModelLabelsKeepUltraDistinctAndUseCatalogSpeed(){

@@ -1586,9 +1586,6 @@ public final class MainActivity extends Activity {
         if (!SessionService.cacheFailure.isEmpty()) status.append(" · " + SessionService.message);
         status.append(" · " + connection.networkModeLabel());
 
-        String selectedModel = currentThread.optString("model");
-        String effort = currentThread.optString("reasoningEffort");
-        ((PowerLabel) modelChoice).showModel(selectedModel, effort, "priority".equals(currentThread.optString("serviceTier")));
         setButtons(currentThread.optBoolean("ready"));
         updateUsageStrip();
         modelPicker.loadModels(false);
@@ -1758,12 +1755,17 @@ public final class MainActivity extends Activity {
 
     private void updateUsageIndicator() {
         JSONObject value = visibleUsage();
+        String provider = UsagePresentation.currentProvider(value);
+        if (currentThread != null && modelChoice != null) {
+            String label = ModelPresentation.displayModel(currentThread.optString("model"), provider);
+            ((PowerLabel) modelChoice).showModel(label, currentThread.optString("reasoningEffort"),
+                "priority".equals(currentThread.optString("serviceTier")));
+        }
         boolean online = currentState != null && currentState.optBoolean("online");
         if (usageRings != null) usageRings.setVisibility(View.GONE);
         if (usageBadge != null) {
             usageBadge.setVisibility(View.VISIBLE);
             usageBadge.setText(UsagePresentation.balanceBadgeText(value));
-            String provider = UsagePresentation.currentProvider(value);
             usageBadge.setContentDescription((provider.isEmpty() ? "查看余额" : "查看" + provider + "余额") + "与 Token 消耗统计");
             usageBadge.setAlpha(!online || value == null || value.optBoolean("stale") ? 0.65f : 1f);
         }

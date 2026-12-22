@@ -5,7 +5,7 @@ import { messageFiles } from './chat-files.mjs';
 import { turnTimeline } from './turn-timeline.mjs';
 import { ThreadState, getTurns, summarizeThread, activeTurn } from './thread-state.mjs';
 import { pendingQuestions, validateAnswers } from './user-questions.mjs';
-import { TokenStatsReader, parseModelSetting } from './token-stats.mjs';
+import { TokenStatsReader, parseModelSetting, isRouteId } from './token-stats.mjs';
 import { ProviderBalanceReader } from './provider-balance.mjs';
 import { CodexXPromptStore } from './codexx-prompts.mjs';
 import { randomUUID } from 'node:crypto';
@@ -242,9 +242,10 @@ export class DesktopBridge extends EventEmitter {
     const state = entry?.store.state;
     const selectedModel = state?.latestThreadSettings?.model || state?.latestModel || entry?.modelSettings?.model || '';
     const selected = parseModelSetting(selectedModel);
-    const routed = currentThread?.routedProvider || this.tokenStats?.lastRoutes?.get(threadId)?.provider;
-    const currentProvider = selected.provider || routed || (!selectedModel ? currentThread?.latestProvider : '')
-      || (currentThread?.latestProvider === 'openai' ? 'openai' : '');
+    const currentProvider = [
+      selected.provider, currentThread?.routedProvider, this.tokenStats?.lastRoutes?.get(threadId)?.provider,
+      !selectedModel || currentThread?.latestProvider === 'openai' ? currentThread?.latestProvider : '',
+    ].find(provider => provider && !isRouteId(provider)) || '';
     const balance = currentProvider ? await this.balances.forProvider(currentProvider).catch(() => null) : null;
     return {
       ...quota,

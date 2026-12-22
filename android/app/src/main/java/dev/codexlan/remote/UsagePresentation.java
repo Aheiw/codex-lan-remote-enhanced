@@ -97,7 +97,8 @@ final class UsagePresentation {
     }
 
     static String currentProvider(JSONObject usageResponse) {
-        return usageResponse == null ? "" : usageResponse.optString("currentProvider").trim();
+        String provider = usageResponse == null ? "" : usageResponse.optString("currentProvider").trim();
+        return ModelPresentation.isRouteId(provider) ? "" : provider;
     }
 
     static boolean isCodexProvider(String provider) {
