@@ -105,7 +105,15 @@ export class HistoryReader {
   }
   async turns(threadId, {limit=50} = {}) {
     const data = await this.rawTurns(threadId,limit);
-    return data.reverse().map(turn => ({
+    return this.projectTurns(data);
+  }
+  async page(threadId,{limit,cursor}){
+    await this.connect();
+    const result=await this.request('thread/turns/list',{threadId,limit,sortDirection:'desc',itemsView:'full',...(cursor?{cursor}:{})});
+    return {turns:this.projectTurns(result.data||[]),nextCursor:result.nextCursor||null};
+  }
+  projectTurns(data){
+    return data.slice().reverse().map(turn => ({
       id: turn.id, status: turn.status, startedAtMs: turn.startedAt ? turn.startedAt * 1000 : undefined,failureReason:taskFailure(turn),
       failureDetail: taskFailureDetail(turn),
       ...projectTurnItems(turn),

@@ -1,9 +1,43 @@
 // AppServerManager capability lookup follows Codex++'s 91-extension-runtime.js:
 // https://github.com/BigPizzaV3/CodexPlusPlus (read-only discovery, local host).
 codexPlus.extension((ctx) => {
+  const receiptKey='codex-lan-reload';
+  let receipt,canReload=false;
+  try {
+    receipt=sessionStorage.getItem(receiptKey);
+    sessionStorage.removeItem(receiptKey);
+    canReload=true;
+  }catch{/* Desktop storage may be unavailable. */}
   let client, subscription, handle, disposed=false, timer, busy=false, atom;
   let outgoing=[], results=[], connecting, lastLogFetchAt=0, fetchingLogs=false, pendingLogs;
   let watched = new Set();
+  const children = new Map();
+  function trackChildren(threadId,items) {
+    for(const item of items||[]){
+      if(item.type!=='collabAgentToolCall'||item.senderThreadId!==threadId)continue;
+      for(const id of item.receiverThreadIds||[]){
+        if(id===threadId)continue;
+        children.set(id,threadId);
+        if(children.size>256)children.delete(children.keys().next().value);
+      }
+    }
+  }
+  async function taskState(owner,threadId){
+    const metadata=await owner.getConversationHistoryMetadata(threadId);
+    const requests=(metadata?.requests||[]).filter(r=>r.method==='item/tool/requestUserInput'&&r.params?.threadId===threadId)
+      .map(({method,id,params})=>({method,id,params:{turnId:params.turnId,questions:params.questions}}));
+    const history=await owner.getLoadedConversationHistory(threadId,{omitFileDiffs:true});
+    const latest=history?.turns?.at(-1);
+    const steps=latest?.plan?.plan??latest?.plan;
+    return {requests,model:metadata?.latestModel,effort:metadata?.latestReasoningEffort,
+      ...(Array.isArray(steps)?{steps,turnId:latest.turnId}:{})};
+  }
+  async function answer(owner,{threadId,requestId,answers}){
+    const pending=await taskState(owner,threadId);
+    if(!pending.requests.some(r=>r.id===requestId))throw Error('问题已处理或已过期');
+    await owner.replyWithUserInputResponse(threadId,requestId,{answers});
+    return {accepted:true};
+  }
   let urgent = false;
   // Codex++ serializes the entire exchange through its extension transport.
   // Bound each queue separately, including after a long disconnection.
@@ -33,6 +67,7 @@ codexPlus.extension((ctx) => {
       });
       return {data};
     }
+    if (method === 'thread/fork') return {thread:{id:value.thread.id,name:value.thread.name}};
     if (method === 'thread/resume' || method === 'thread/read') {
       const {thread, model, reasoningEffort, serviceTier, threadSettings, settings} = value;
       const {id, cwd, status} = thread;
@@ -44,7 +79,35 @@ codexPlus.extension((ctx) => {
     return value;
   }
   const methods=new Set(['thread/read','thread/archive','thread/resume','thread/turns/list','thread/settings/update','turn/start','turn/steer','turn/interrupt','thread/queue/start','thread/queue/list','thread/queue/add','thread/queue/delete']);
-  const notifications=['turn/started','turn/completed','item/started','item/completed','item/agentMessage/delta','item/reasoning/summaryTextDelta','item/reasoning/summaryPartAdded','item/commandExecution/outputDelta','thread/settings/updated','thread/status/changed','thread/queue/changed','thread/reverted','error'];
+  for (const name of ['thread/goal/get','thread/goal/set','thread/goal/clear','thread/fork','thread/compact/start']) methods.add(name);
+  const notifications=['turn/started','turn/completed','item/started','item/completed','item/agentMessage/delta','item/reasoning/summaryTextDelta','item/reasoning/summaryPartAdded','item/commandExecution/outputDelta','thread/settings/updated','thread/status/changed','thread/queue/changed','thread/reverted','error',
+    'thread/goal/updated','thread/goal/cleared','item/plan/delta','turn/plan/updated','thread/compacted','thread/tokenUsage/updated','serverRequest/resolved'];
+
+  // Limit changes to the two Codex++ status labels, never model IDs or chat text.
+  function presentRoute(node) {
+    if (!node?.matches?.('.codex-plus-proxy-meta,.rt-model')) return;
+    const text=node.textContent;
+    const label=text.replace(/cpx-route-[a-z0-9-]+\/([^\s·]+)/ig,(_,model)=>model
+      .replace(/^gpt-/i,'GPT-').replace(/-(astra|luna|terra|sol)$/i,(_,family)=>' '+family[0].toUpperCase()+family.slice(1)));
+    if(label!==text)node.textContent=label;
+  }
+  function watchRouteLabels() {
+    if(typeof MutationObserver==='undefined'||!document.body)return;
+    const selector='.codex-plus-proxy-meta,.rt-model';
+    document.querySelectorAll(selector).forEach(presentRoute);
+    const observer=new MutationObserver(records=>{
+      for(const record of records){
+        presentRoute(record.target);
+        for(const node of record.addedNodes){
+          if(node.nodeType!==1)continue;
+          presentRoute(node);
+          if(node.childElementCount)node.querySelectorAll(selector).forEach(presentRoute);
+        }
+      }
+    });
+    observer.observe(document.body,{childList:true,subtree:true});
+    return observer;
+  }
   function replaceRequest(original, text) {
     // Keep the desktop's attachment references and replace only the visible request.
     if (!/^\s*# Files (?:mentioned|pasted) by the user:[ \t]*\r?\n/.test(original)) return text;
@@ -149,7 +212,15 @@ codexPlus.extension((ctx) => {
     connecting=(async()=>{
       const found=await findClient();
       const pending=found.subscribe({type:'notification',key:{hostId:'local'},methods:notifications,listener:({method,params})=>{
-        if(disposed || !watched.has(params?.threadId))return;
+        if(disposed||!params?.threadId)return;
+        const parent=children.get(params.threadId);
+        if(watched.has(parent)&&['thread/status/changed','turn/started','turn/completed'].includes(method)){
+          outgoing.push({method:'lan/agent',params:{threadId:parent,id:params.threadId,
+            status:params.turn?.status?.type||params.turn?.status||params.status?.type,
+            message:params.turn?.items?.filter(row=>row.type==='agentMessage').at(-1)?.text?.slice(-8000)}});
+        }
+        if(!watched.has(params.threadId))return;
+        if(params.item)trackChildren(params.threadId,[params.item]);
         const event={method,params};
         if(JSON.stringify(event).length > batchLimit){
           outgoing.push({method:'lan/refresh',params:{threadId:params.threadId}});
@@ -209,15 +280,21 @@ codexPlus.extension((ctx) => {
       const requestLogs=pendingLogs;
       let work;
       try{
-        work=await ctx.backend.call('exchange',{ready:!!client,historyEdit:true,events:eventBatch,results:resultBatch,requestLogs});
+        work=await ctx.backend.call('exchange',{ready:!!client,historyEdit:true,tasks:true,canReload,receipt,events:eventBatch,results:resultBatch,requestLogs});
       }catch(error){
         results.unshift(...resultBatch);
         outgoing.unshift(...eventBatch);
         throw error;
       }
       if(disposed)return;
+      if(canReload && /^[a-f0-9]{32}$/.test(work.reload)){
+        sessionStorage.setItem(receiptKey,work.reload);
+        location.reload();
+        return;
+      }
       if(pendingLogs===requestLogs)pendingLogs=undefined;
       watched=new Set(work.watched||[]);
+      for(const [child,parent] of children)if(!watched.has(parent))children.delete(child);
       for(const command of work.commands||[]){
         void(async()=>{try{
           if (command.method === 'lan/history-edit') {
@@ -225,13 +302,19 @@ codexPlus.extension((ctx) => {
             results.push({id:command.id,result});
             return;
           }
+          if(command.method==='lan/task-state'||command.method==='lan/answer'){
+            const result=command.method==='lan/task-state'?await taskState(client,command.params.threadId):await answer(client,command.params);
+            results.push({id:command.id,result:smallResult(command.method,result)});
+            return;
+          }
           if(!methods.has(command.method))throw Error('不支持的桌面操作');
           const result=await client.sendRequest(command.method,command.params);
+          if(command.method==='thread/turns/list')for(const turn of result.data||[])trackChildren(command.params.threadId,turn.items);
           results.push({id:command.id,result:smallResult(command.method,result)});
         }catch(error){results.push({id:command.id,error:String(error?.message||error).slice(0,500)});}})();
       }
     }catch{/* The desktop adapter reports unavailability; do not log chat content. */}
     finally{busy=false;if(!disposed)timer=setTimeout(exchange,urgent ? 0 : 150);urgent=false;}
   }
-  ctx.effect(()=>{void exchange();return()=>{disposed=true;clearTimeout(timer);handle?.[Symbol.dispose]?.();subscription?.[Symbol.dispose]?.();};});
+  ctx.effect(()=>{const labels=watchRouteLabels();void exchange();return()=>{labels?.disconnect();disposed=true;clearTimeout(timer);handle?.[Symbol.dispose]?.();subscription?.[Symbol.dispose]?.();};});
 });

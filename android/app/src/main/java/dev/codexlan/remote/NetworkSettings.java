@@ -8,6 +8,18 @@ import org.json.JSONObject;
 
 /** One network preference store shared by the Activity and background services. */
 final class NetworkSettings {
+    static String connectionLabel(String status, String mode, boolean online, JSONObject path) {
+        String name = "easytier".equals(mode) ? "EasyTier" : "natpierce".equals(mode) ? "皎月连" : "局域网";
+        String prefix = ("已连接电脑".equals(status) ? "已连接" : status) + " · " + name;
+        if (!online) return prefix;
+        if ("lan".equals(mode)) return prefix + " · 直连";
+        // The desktop reports EasyTier peers even when the phone uses a different transport.
+        String route = path != null && mode.equals(path.optString("mode", "easytier")) ? path.optString("route") : "";
+        if ("direct".equals(route)) return prefix + " · 直连";
+        if ("relay".equals(route)) return prefix + " · 中转";
+        if ("mixed".equals(route)) return prefix + " · 多线路";
+        return prefix + ("natpierce".equals(mode) ? " · 路径未知" : " · 线路确认中");
+    }
     static synchronized SharedPreferences preferences(Context context){
         SharedPreferences unified=context.getSharedPreferences("network-settings",Context.MODE_PRIVATE);
         if(!unified.contains("networkMode")){

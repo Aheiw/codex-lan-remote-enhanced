@@ -29,6 +29,7 @@ export function prioritizeThreads(threads,selectedId){
     return {
       ...thread,
       metadataOnly:true,
+      tasks:undefined,
       turns:(thread.turns||[]).slice(-1).map(({id,status,startedAtMs,failureReason})=>({id,status,startedAtMs,failureReason}))
     };
   });
@@ -38,6 +39,7 @@ export function prioritizeThreads(threads,selectedId){
 export function mobileStateWindow(threads, previous, version, after) {
   const delta = !!previous && String(previous.version) === after;
   const signatures = new Map();
+  const taskVersions = new Map();
   const rows = threads.map(thread => {
     const prevThreadSignatures = delta ? previous.signatures.get(thread.id) : undefined;
     let threadSignatures = signatures.get(thread.id);
@@ -46,6 +48,9 @@ export function mobileStateWindow(threads, previous, version, after) {
       signatures.set(thread.id, threadSignatures);
     }
     const turns = [];
+    const taskVersion=thread.tasks?.version;
+    if(taskVersion)taskVersions.set(thread.id,taskVersion);
+    const sameTasks=delta && taskVersion && previous.taskVersions?.get(thread.id)===taskVersion;
     const sourceTurns = thread.turns || [];
     for (const turn of sourceTurns) {
       const digest = digestTurn(turn);
@@ -57,10 +62,11 @@ export function mobileStateWindow(threads, previous, version, after) {
       && (thread.historyReady || (thread.ready !== false && !('historyReady' in thread)) || (sourceTurns.length > 0 && thread.historyReady !== false));
     return {
       ...thread,
+      ...(sameTasks?{tasks:undefined,tasksUnchanged:true}:{}),
       turns,
-      ...(thread.historyPartial ? { historyPending:true } : {}),
+      ...(thread.historyPartial ? { historyPending:true, recentTurnOrder:sourceTurns.map(turn=>turn.id) } : {}),
       ...(hasAuthoritativeOrder ? { turnOrder: sourceTurns.map(turn => turn.id) } : {})
     };
   });
-  return { payload: { sync: delta ? 'delta' : 'full', ...(delta ? { baseVersion: previous.version } : {}), threads: rows }, baseline: { version, signatures } };
+  return { payload: { sync: delta ? 'delta' : 'full', ...(delta ? { baseVersion: previous.version } : {}), threads: rows }, baseline: { version, signatures, taskVersions } };
 }

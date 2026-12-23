@@ -37,6 +37,7 @@ final class RequestStatus {
     static String modelAndTime(JSONObject request, long now) {
         ArrayList<String> parts = new ArrayList<>();
         String model = request.optString("model").trim();
+        if (!model.equals(ModelPresentation.displayModel(model, ""))) model = ModelPresentation.name(model);
         if (!model.isEmpty()) parts.add(model);
         long start = request.optLong("startedAtMs");
         if (start > 0) parts.add(duration(now - start, false));

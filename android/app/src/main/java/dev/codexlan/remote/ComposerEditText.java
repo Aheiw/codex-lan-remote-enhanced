@@ -25,6 +25,13 @@ final class ComposerEditText extends EditText {
 
     private static final String[] IMAGE_MIMES = {"image/*", "image/png", "image/jpeg", "image/webp", "image/gif"};
     private final ImageReceiver receiver;
+    java.util.function.BooleanSupplier dismissMenu;
+
+    @Override public boolean onKeyPreIme(int code, android.view.KeyEvent event) {
+        if (code == android.view.KeyEvent.KEYCODE_BACK && event.getAction() == android.view.KeyEvent.ACTION_UP
+                && dismissMenu != null && dismissMenu.getAsBoolean()) return true;
+        return super.onKeyPreIme(code, event);
+    }
 
     ComposerEditText(Context context, ImageReceiver receiver) {
         super(context);

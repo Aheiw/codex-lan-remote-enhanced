@@ -1,7 +1,7 @@
 {
   "id": "codex-lan-live-bridge",
   "name": "手机实时聊天兼容桥",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "description": "将已授权的手机连接接入当前 Codex 的会话与实时事件接口。",
   "engines": { "codexpp": 1 },
   "permissions": {

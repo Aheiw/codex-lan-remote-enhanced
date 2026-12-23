@@ -46,6 +46,7 @@ final class SettingsDialogs {
     private TextView connectionLabel;
     private TextView syncLabel;
     private boolean checkingSync;
+    private boolean reloading;
 
     SettingsDialogs(Activity activity, UiKit ui, Host host) {
         this.activity = activity;
@@ -171,6 +172,37 @@ final class SettingsDialogs {
             }));
     }
 
+    private void reload(RemoteApi current) {
+        if(reloading)return;
+        new AlertDialog.Builder(activity).setTitle("重载 Codex++ 扩展？")
+            .setMessage("将刷新电脑上的 Codex 页面，重新加载已启用的扩展。连接会短暂中断，电脑上未保存的输入可能丢失。")
+            .setNegativeButton("取消",null)
+            .setPositiveButton("刷新并重载",(dialog,which)->{
+                if(reloading||current!=host.api())return;
+                reloading=true;
+                refresh();
+                RemoteApi channel=current.readChannel();
+                java.util.concurrent.CompletableFuture.supplyAsync(()->{
+                    try{
+                        return channel.call("POST","/v1/desktop/reload",TaskPanel.fields("confirm",true),
+                            java.util.UUID.randomUUID().toString()).optBoolean("reloaded") ? "" : "电脑未确认重载";
+                    }catch(RemoteApi.ApiException e){
+                        return e.status==404?"请先升级电脑插件":e.getMessage();
+                    }catch(Exception e){
+                        return "未收到重载回执，请检查电脑连接";
+                    }finally{channel.cancel();}
+                }).whenComplete((message,error)->activity.runOnUiThread(()->{
+                    reloading=false;
+                    boolean ok=error==null&&"".equals(message);
+                    Diagnostics.recordEvent(ok?"desktop.reload.ready":"desktop.reload.unconfirmed");
+                    if(activity.isDestroyed()||activity.isFinishing()||current!=host.api())return;
+                    refresh();
+                    ui.toast(ok?"电脑页面已重载，兼容桥已就绪":message==null?"重载未确认":message);
+                    if(ok)host.onPollNow();
+                }));
+            }).show();
+    }
+
     private void connections(LinearLayout items) {
         RemoteApi currentApi = host.api();
         section(items, "连接方式");
@@ -188,6 +220,7 @@ final class SettingsDialogs {
                 host.onPollNow();
                 ui.toast("正在重新同步");
             });
+            ui.settingRow(items,"重载 Codex++ 扩展",reloading?"正在等待电脑页面重新就绪…":"刷新电脑页面，重新加载扩展",()->reload(currentApi));
         }
         ui.settingRow(items, "连接引导", "扫码或手动配对电脑", () -> {
             close();

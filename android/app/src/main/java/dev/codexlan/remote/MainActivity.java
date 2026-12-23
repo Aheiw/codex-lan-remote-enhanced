@@ -70,6 +70,12 @@ public final class MainActivity extends Activity {
     }
     private final ExecutorService worker = Executors.newFixedThreadPool(3);
     private final ExecutorService submissions = Executors.newFixedThreadPool(2);
+    private final ExecutorService historyWorker = Executors.newSingleThreadExecutor();
+    private RemoteApi olderChannel;
+    private JSONObject olderPage;
+    private String historyKey="",olderCursor="";
+    private boolean historyEnd,historyFailed;
+    private TextView historyNotice;
     private final ChatFiles chatFiles = new ChatFiles(this);
     void openCachedTransfer(File local,JSONArray source){chatFiles.openCached(local,source);}
     void retryDownload(JSONObject row){
@@ -99,7 +105,7 @@ public final class MainActivity extends Activity {
 
     private LaunchAnimationView launchAnimation;
     private LinearLayout root;
-    private TextView status, networkPathStatus, usageStrip;
+    private TextView status, usageStrip;
     private ProgressBar connectionProgress;
     private ComposerStatusView sendStatus;
     private UsageRingsView usageRings;
@@ -114,6 +120,7 @@ public final class MainActivity extends Activity {
     private Button usageByProviderBtn, usageByModelBtn;
     private String usageMode = UsagePresentation.VIEW_TOKENS;
     private EditText composer;
+    private TaskPanel taskPanel;
     private ComposeAttachments attachments;
     private Button addAttachment;
     private Button send;
@@ -215,11 +222,13 @@ public final class MainActivity extends Activity {
         final int selectionGeneration = renderGate.selectionGeneration();
         if (thread == null || isDestroyed() || !renderGate.begin()) return;
         final ChatAdapter page = chatAdapter;
+        final JSONObject older=olderPage;
         final String chat = thread.optString("id");
         renderWorker.execute(() -> {
             try {
                 long renderStarted = SystemClock.elapsedRealtime();
-                List<ChatRows.Row> rows = ProcessRows.prepare(ChatRows.build(sentMessages.project(thread)));
+                JSONObject transcript=older==null?thread:MobileState.prependHistory(thread,older);
+                List<ChatRows.Row> rows = ProcessRows.prepare(ChatRows.build(sentMessages.project(transcript)));
                 Diagnostics.recordPhase("render.build_rows", SystemClock.elapsedRealtime() - renderStarted);
                 runOnUiThread(() -> {
                     boolean samePage = !isDestroyed()
@@ -522,6 +531,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
+        if (taskPanel != null && taskPanel.dismissMenu()) return;
         if (connectionGuideVisible && api != null) {
             leaveConnectionGuide();
             return;
@@ -592,18 +602,10 @@ public final class MainActivity extends Activity {
         status.setMinHeight(ui.dp(25));
         status.setGravity(Gravity.CENTER_VERTICAL);
         status.setTextIsSelectable(false);
-        status.setSingleLine(true);
+        status.setMaxLines(2);
         status.setEllipsize(TextUtils.TruncateAt.END);
         status.setContentDescription("切换连接方式");
         statusLine.addView(status, new LinearLayout.LayoutParams(0, -2, 1));
-        networkPathStatus = ui.text("线路确认中", 11, ui.accent);
-        networkPathStatus.setTextIsSelectable(false);
-        networkPathStatus.setSingleLine(true);
-        networkPathStatus.setGravity(Gravity.CENTER_VERTICAL | Gravity.RIGHT);
-        networkPathStatus.setPadding(ui.dp(6), 0, ui.dp(4), 0);
-        networkPathStatus.setContentDescription("当前网络线路");
-        networkPathStatus.setOnClickListener(v -> connection.connectionModeDialog(v));
-        statusLine.addView(networkPathStatus, new LinearLayout.LayoutParams(-2, ui.dp(25)));
         heading.addView(statusLine);
         connectionProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         connectionProgress.setIndeterminate(true);
@@ -635,6 +637,8 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(-2, ui.dp(34));
         badgeParams.gravity = Gravity.CENTER_VERTICAL;
         header.addView(usageBadge, badgeParams);
+        Button tasks = ui.icon("tasks", "任务管理", false);
+        header.addView(tasks, new LinearLayout.LayoutParams(ui.dp(46), ui.dp(46)));
         updateUsageIndicator();
         root.addView(header);
 
@@ -667,6 +671,14 @@ public final class MainActivity extends Activity {
         LinearLayout historyArea = new LinearLayout(this);
         FrameLayout transcript = new FrameLayout(this);
         transcript.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
+        historyNotice=ui.text("",12,ui.foreground);
+        historyNotice.setTextIsSelectable(false);
+        historyNotice.setGravity(Gravity.CENTER);
+        historyNotice.setPadding(ui.dp(14),0,ui.dp(14),0);
+        historyNotice.setBackground(ui.pressable(ui.cardSurface(49,49,49,16),16,false));
+        historyNotice.setOnClickListener(v->loadOlder(true));
+        historyNotice.setVisibility(View.GONE);
+        transcript.addView(historyNotice,new FrameLayout.LayoutParams(-2,ui.dp(36),Gravity.TOP|Gravity.CENTER_HORIZONTAL));
 
         latestJump = ui.text("↓ 回到最新", 12, ui.foreground);
         latestJump.setTextIsSelectable(false);
@@ -700,10 +712,13 @@ public final class MainActivity extends Activity {
                 scroll.viewportMoved();
                 highlightJumpRail(first);
                 updateLatestJump();
+                if(first>3)historyNotice.setVisibility(View.GONE);
+                else if(total>0&&count>0&&listScrolling&&displayedChat.equals(selectedThreadId))loadOlder(false);
             }
             @Override public void onScrollStateChanged(AbsListView v, int state) {
                 scroll.scrollStateChanged(state);
                 listScrolling = state != SCROLL_STATE_IDLE;
+                if(listScrolling&&v.getFirstVisiblePosition()<=3&&v.getCount()>0)loadOlder(false);
                 if (listScrolling) messageActions.dismiss();
                 if (!listScrolling && deferredRows != null) {
                     renderHandler.removeCallbacks(flushRows);
@@ -733,9 +748,13 @@ public final class MainActivity extends Activity {
         dock.addView(queueChip);
 
         composer = ui.configureField(new ComposerEditText(this, (uris, onEachDone) -> attachments != null && attachments.addUris(uris, onEachDone)), "发送消息");
+        if (taskPanel != null) taskPanel.close();
+        taskPanel = new TaskPanel(ui, dock, (ComposerEditText) composer, tasks,
+            (payload, done) -> command(payload, false, null, null, done));
         composer.setBackgroundColor(Color.TRANSPARENT);
         composer.setSingleLine(false);
-        composer.setMaxLines(6);
+        boolean landscape=getResources().getConfiguration().orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+        composer.setMaxLines(landscape?2:6);
         composer.setMinLines(1);
         composer.setPadding(ui.dp(12), ui.dp(12), ui.dp(8), ui.dp(12));
         composer.setText(drafts.containsKey(selectedThreadId) ? drafts.get(selectedThreadId) : "");
@@ -780,7 +799,9 @@ public final class MainActivity extends Activity {
 
         send = ui.icon("send", "发送消息", true);
         controls.addView(send, new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
-        dock.addView(controls);
+        if(landscape&&getResources().getConfiguration().screenWidthDp>=600)
+            inputRow.addView(controls,new LinearLayout.LayoutParams(ui.dp(264),-2));
+        else dock.addView(controls);
 
         usageStrip = ui.text("", 11, ui.muted);
         usageStrip.setTextIsSelectable(false);
@@ -844,6 +865,7 @@ public final class MainActivity extends Activity {
         composer.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int c, int f) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                taskPanel.filter(s.toString());
                 if (!voiceUpdating && speechInput != null && speechInput.running()) cancelVoice();
                 setButtons(currentThread != null && currentThread.optBoolean("ready"));
             }
@@ -884,6 +906,70 @@ public final class MainActivity extends Activity {
         startForegroundService(service);
     }
 
+    private void resetHistory(String key){
+        if(olderChannel!=null)olderChannel.cancel();
+        olderChannel=null;
+        historyKey=key;
+        historyEnd=historyFailed=false;
+        olderCursor="";
+        olderPage=null;
+        if(historyNotice!=null)historyNotice.setVisibility(View.GONE);
+    }
+    private void loadOlder(boolean retry){
+        if(historyEnd||currentThread==null||api==null||currentState==null||!currentState.optBoolean("online")
+            ||!selectedThreadId.equals(currentThread.optString("id"))||currentThread.optBoolean("metadataOnly")
+            ||!currentThread.optBoolean("ready")||isDestroyed())return;
+        if(scroll.getFirstVisiblePosition()<=3){
+            historyNotice.setVisibility(View.VISIBLE);
+            historyNotice.setText(historyFailed&&!retry?"历史加载失败，点击重试":"正在加载更早的消息…");
+        }
+        if(olderChannel!=null||historyFailed&&!retry)return;
+        historyFailed=false;
+        String chat=selectedThreadId,cursor=olderCursor;
+        JSONObject previous=olderPage;
+        RemoteApi channel=olderChannel=api.readChannel();
+        historyWorker.execute(()->{
+            try{
+                String path="/v1/history?paged=1&limit=15&threadId="+Uri.encode(chat)
+                    +(cursor.isEmpty()?"":"&cursor="+Uri.encode(cursor));
+                JSONObject page=channel.call("GET",path,null,null).getJSONObject("thread");
+                if(!chat.equals(page.getString("id")))throw new IllegalStateException();
+                String next=page.isNull("nextCursor")?"":page.getString("nextCursor");
+                if(!next.isEmpty()&&next.equals(cursor))throw new IllegalStateException();
+                JSONObject merged=previous==null?page:MobileState.prependHistory(previous,page);
+                runOnUiThread(()->{
+                    if(channel!=olderChannel)return;
+                    olderChannel=null;
+                    historyNotice.setVisibility(View.GONE);
+                    JSONArray live=currentThread==null?null:currentThread.optJSONArray("turns");
+                    JSONArray incoming=page.optJSONArray("turns");
+                    boolean covered=false;
+                    if(live!=null&&incoming!=null&&incoming.length()>0){
+                        String first=incoming.optJSONObject(0).optString("id");
+                        for(int i=0;i<live.length();i++)if(first.equals(live.optJSONObject(i).optString("id"))){covered=true;break;}
+                    }
+                    olderPage=merged;
+                    olderCursor=next;
+                    historyEnd=next.isEmpty();
+                    if(covered&&!historyEnd&&scroll.getFirstVisiblePosition()<=3&&!scroll.followingResize()){
+                        loadOlder(false);
+                        return;
+                    }
+                    renderRevision++;
+                    scheduleRows();
+                });
+            }catch(Exception failure){
+                Diagnostics.recordEvent("history.page.failed "+failure.getClass().getSimpleName());
+                runOnUiThread(()->{
+                    if(channel!=olderChannel)return;
+                    olderChannel=null;
+                    historyFailed=true;
+                    historyNotice.setText("历史加载失败，点击重试");
+                    if(scroll.getFirstVisiblePosition()<=3)historyNotice.setVisibility(View.VISIBLE);
+                });
+            }finally{channel.cancel();}
+        });
+    }
     private void scheduleRows() {
         if (!isDestroyed() && currentThread != null && !renderHandler.hasCallbacks(prepareRows)) {
             renderHandler.post(prepareRows);
@@ -1101,8 +1187,17 @@ public final class MainActivity extends Activity {
     }
 
     private void command(JSONObject payload, boolean clearComposer, Runnable confirmed, Runnable failed) {
+        command(payload, clearComposer, confirmed, failed, null);
+    }
+
+    private void command(JSONObject payload, boolean clearComposer, Runnable confirmed, Runnable failed, java.util.function.Consumer<JSONObject> result) {
+        if (result != null && (currentThread == null || api == null || isSending())) {
+            ui.toast("请等待当前操作结束");
+            return;
+        }
         if (currentThread == null || api == null || isSending()) return;
         try {
+            if (clearComposer && taskPanel != null && !taskPanel.prepare(payload)) return;
             if (!payload.has("threadId")) payload.put("threadId", currentThread.getString("id"));
         } catch (Exception e) {
             return;
@@ -1126,17 +1221,23 @@ public final class MainActivity extends Activity {
         commandChannels.put(id, channel);
         worker.execute(() -> {
             try {
+                JSONObject response;
                 try {
-                    channel.call("POST", "/v1/command", payload, id);
+                    response = channel.call("POST", "/v1/command", payload, id);
                 } catch (java.net.ConnectException unavailable) {
                     // Only retry a message when the connection failed before sending the request.
                     if (!clearComposer || epoch != generation) throw unavailable;
                     Thread.sleep(ReconnectPolicy.lanDelay(1));
                     if (epoch != generation) throw unavailable;
-                    channel.call("POST", "/v1/command", payload, id);
+                    response = channel.call("POST", "/v1/command", payload, id);
                 }
+                JSONObject outcome = response;
                 runOnUiThread(() -> {
                     if (epoch == generation && client == api) {
+                        if (result != null && chat.equals(selectedThreadId)) {
+                            if ("fork".equals(payload.optString("op"))) selectBranch(chat, outcome);
+                            result.accept(outcome);
+                        }
                         if (clearComposer && ("start".equals(payload.optString("op")) || "steer".equals(payload.optString("op")))) {
                             sentMessages.accepted(chat, id, payload.optString("text"), before, sentFiles);
                             if (chat.equals(selectedThreadId)) {
@@ -1152,6 +1253,7 @@ public final class MainActivity extends Activity {
                     }
                 });
             } catch (Exception e) {
+                Diagnostics.recordEvent("command " + payload.optString("op") + " failed " + e.getClass().getSimpleName());
                 runOnUiThread(() -> {
                     if (epoch == generation && client == api) {
                         if (failed != null) failed.run();
@@ -1169,6 +1271,21 @@ public final class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    private void selectBranch(String source, JSONObject response) {
+        String id = response.optString("id");
+        if (id.isEmpty() || source.equals(id)) { ui.toast("电脑未返回分支"); return; }
+        chatChoice++;
+        drafts.put(source, composer.getText().toString());
+        selectedThreadId = openingChat = id;
+        composer.setText("");
+        String name = response.optString("name", "聊天分支");
+        try {
+            startForegroundService(new Intent(this, SessionService.class).setAction(SessionService.ACTION_THREAD_CREATED)
+                .putExtra("createdThreadId", id).putExtra("name", name).putExtra("baseThreadId", source));
+            render(MobileState.addCreatedThread(currentState, id, name, source));
+        } catch (Exception error) { beginPolling(true); }
     }
 
     private void setButtons(boolean ready) {
@@ -1491,21 +1608,17 @@ public final class MainActivity extends Activity {
         return "已连接电脑";
     }
 
-    private String networkPathLabel(JSONObject state) {
-        JSONObject path = state == null ? null : state.optJSONObject("networkPath");
-        if (path == null) return "线路确认中";
-        String route = path.optString("route");
-        if ("direct".equals(route)) return "直连";
-        if ("relay".equals(route)) return "中转";
-        if ("mixed".equals(route)) return "直连/中转候选";
-        return "线路确认中";
-    }
-
     private void updateNetworkPathIndicator(JSONObject state) {
-        if (networkPathStatus == null) return;
-        boolean online = state != null && state.optBoolean("online");
-        networkPathStatus.setVisibility(online ? View.VISIBLE : View.GONE);
-        if (online) networkPathStatus.setText(networkPathLabel(state));
+        String mode = NetworkSettings.preferences(this).getString("networkMode", "lan");
+        boolean online = state != null && state.optBoolean("online") &&
+            SessionService.phase != SessionService.ConnectionPhase.CONNECTING &&
+            SessionService.phase != SessionService.ConnectionPhase.WAITING &&
+            SessionService.phase != SessionService.ConnectionPhase.PAUSED &&
+            SessionService.phase != SessionService.ConnectionPhase.ERROR;
+        String label = NetworkSettings.connectionLabel(status.getText().toString(), mode, online,
+            state == null ? null : state.optJSONObject("networkPath"));
+        status.setText(label);
+        status.setContentDescription(label + "，切换连接方式");
     }
 
     private boolean bridgeUnavailable(JSONObject thread) {
@@ -1564,6 +1677,10 @@ public final class MainActivity extends Activity {
                 change.finish(null);
             }
         }
+        String nextHistoryKey=state.optString("computer")+"/"+selectedThreadId;
+        if(!historyKey.equals(nextHistoryKey))resetHistory(nextHistoryKey);
+        if(olderPage!=null&&currentThread!=null&&currentThread.has("turnOrder")
+                &&currentThread.optBoolean("historyReady")&&!currentThread.optBoolean("historyPartial"))resetHistory(nextHistoryKey);
         renderGate.selectChat(currentThread == null ? "" : currentThread.optString("id"));
         String diagnosticChat = currentThread == null ? "" : currentThread.optString("id");
         if (!diagnosticChat.equals(diagnosticSelectedChat)) {
@@ -1582,6 +1699,7 @@ public final class MainActivity extends Activity {
         }
         updateUsageIndicator();
         updateQuestionCards();
+        if (taskPanel != null) taskPanel.bind(api == null ? "" : api.fingerprint, selectedThreadId, currentThread, state.optBoolean("online"));
 
         if (currentThread == null) {
             status.setText(connectionStatusText(state, null));
@@ -1620,6 +1738,7 @@ public final class MainActivity extends Activity {
         modelPicker.loadModels(false);
 
         renderRevision++;
+        if(olderPage==null&&!historyFailed&&currentThread.optBoolean("historyPartial"))loadOlder(false);
         if (!currentThread.optString("id").equals(displayedChat)) {
             deferredRows = null;
             renderHandler.removeCallbacks(prepareRows);
@@ -3484,6 +3603,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override public boolean dispatchTouchEvent(android.view.MotionEvent event) {
+        if (taskPanel != null) taskPanel.touch(event);
         if (messageActions != null) messageActions.touch(event);
         return super.dispatchTouchEvent(event);
     }
@@ -3562,6 +3682,9 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        resetHistory("");
+        historyWorker.shutdownNow();
+        if (taskPanel != null) taskPanel.close();
         if (conversationDrawer != null) conversationDrawer.dismiss();
         if (attachments != null) attachments.close();
         RichMessageView.release(this);

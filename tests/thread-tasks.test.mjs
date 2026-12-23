@@ -1,0 +1,152 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {DesktopBridge} from '../server/desktop-bridge.mjs';
+import {HistoryReader} from '../server/history-reader.mjs';
+import {applyNativeEvent,ModernDesktopClient} from '../server/modern-desktop.mjs';
+import {projectTasks,goalChange} from '../server/thread-tasks.mjs';
+import {prioritizeThreads,mobileStateWindow} from '../server/state-sync.mjs';
+import createBridge from '../integrations/codexpp-live-bridge/backend.mjs';
+
+const fresh=()=>({id:'main',requests:[],turns:[{turnId:'t',status:'inProgress',items:[]}]});
+const tasks=state=>projectTasks(state).tasks;
+
+test('foreground history uses native opaque cursors without waiting for catalog or metrics',async t=>{
+  const reader=new HistoryReader();
+  reader.connect=async()=>{};
+  reader.request=async(method,params)=>{
+    assert.equal(method,'thread/turns/list');
+    assert.equal(params.limit,20);
+    assert.equal(params.cursor,'opaque+/=');
+    return {data:[{id:'b',items:[]},{id:'a',items:[]}],nextCursor:'earlier'};
+  };
+  const bridge=new DesktopBridge([{id:'main'}],{historyReader:reader});
+  t.after(()=>bridge.close());
+  const page=await bridge.history('main',{paged:true,cursor:'opaque+/=',limit:100});
+  assert.deepEqual(page.turns.map(r=>r.id),['a','b']);
+  assert.equal(page.nextCursor,'earlier');
+  await assert.rejects(bridge.history('other',{paged:true}),/打开聊天/);
+});
+
+test('goal events reject another conversation and an older snapshot, clear is explicit',()=>{
+  const state=fresh();
+  const update=(threadId,updatedAt)=>applyNativeEvent(state,'thread/goal/updated',{goal:{threadId,updatedAt,status:'active'}});
+  assert.equal(tasks(state).goalReady,false);
+  assert.equal(update('main',5),true);
+  assert.equal(update('main',4),false);
+  assert.equal(update('other',6),false);
+  assert.equal(tasks(state).goal.updatedAt,5);
+  assert.equal(applyNativeEvent(state,'thread/goal/cleared',{threadId:'main'}),true);
+  assert.equal(tasks(state).goal,null);
+  assert.equal(tasks(state).goalReady,true);
+  assert.deepEqual(goalChange({objective:' hi ',status:'paused',tokenBudget:null}),{origin:'user',objective:'hi',status:'paused',tokenBudget:null});
+  assert.throws(()=>goalChange({status:'complete'}));
+  assert.throws(()=>goalChange({tokenBudget:0}));
+});
+
+test('newer native goal beats a pending get and compact rejects repeated submission',async t=>{
+  const client=new ModernDesktopClient({controlThreadIds:['main'],descriptorPath:'unused'});
+  t.after(()=>client.close());
+  const state=fresh();
+  client.states.set('main',state);
+  client.tasksAvailable=true;
+  let resolve;
+  client.rpc=()=>new Promise(r=>{resolve=r;});
+  const read=client.readGoal('main');
+  applyNativeEvent(state,'thread/goal/updated',{goal:{threadId:'main',status:'paused'}});
+  resolve({goal:null});
+  await read;
+  assert.equal(state.goal.status,'paused');
+  const compact=client.compact('main');
+  await assert.rejects(client.compact('main'),/正在压缩/);
+  resolve({});
+  await compact;
+  applyNativeEvent(state,'thread/compacted',{turnId:'t'});
+  applyNativeEvent(state,'thread/tokenUsage/updated',{tokenUsage:{last:{totalTokens:25},modelContextWindow:200}});
+  assert.equal(tasks(state).compaction.status,'completed');
+  assert.equal(tasks(state).contextPercent,12.5);
+});
+
+test('final plan wins over late deltas and later progress cannot re-prompt the old proposal',()=>{
+  const state=fresh();
+  const delta=()=>applyNativeEvent(state,'item/plan/delta',{turnId:'t',itemId:'p',delta:'draft'});
+  delta();
+  assert.equal(tasks(state).plan.streaming,true);
+  applyNativeEvent(state,'item/completed',{turnId:'t',item:{id:'p',type:'plan',text:'final'}});
+  delta();
+  applyNativeEvent(state,'turn/completed',{turn:{id:'t',status:'completed'}});
+  assert.equal(tasks(state).plan.body,'final');
+  assert.equal(tasks(state).plan.awaitingApproval,true);
+  applyNativeEvent(state,'turn/started',{turn:{id:'next',status:'inProgress'}});
+  assert.equal(tasks(state).plan.awaitingApproval,false);
+  applyNativeEvent(state,'turn/plan/updated',{turnId:'next',plan:[{step:'A',status:'pending'}]});
+  assert.equal(applyNativeEvent(state,'turn/plan/updated',{turnId:'t',plan:[]}),false);
+  assert.equal(tasks(state).plan.steps[0].step,'A');
+  assert.equal(tasks(state).plan.body,undefined);
+});
+
+test('only children of the selected conversation have records and idle frames omit unchanged tasks',()=>{
+  const state=fresh();
+  for(const [sender,id] of [['main','a'],['main','b'],['other','c']]){
+    state.turns[0].items.push({type:'collabAgentToolCall',senderThreadId:sender,receiverThreadIds:[id],prompt:id,
+      agentsStates:{[id]:{status:'running'}}});
+  }
+  applyNativeEvent(state,'lan/agent',{id:'a',status:'completed',message:'done'});
+  applyNativeEvent(state,'lan/agent',{id:'b',status:'failed'});
+  const projected=tasks(state);
+  assert.deepEqual(projected.agents.map(r=>r.status),['completed','errored']);
+  assert.equal(projected.agents[0].result,'done');
+  const rows=prioritizeThreads([{id:'other',tasks:projected},{id:'main',tasks:projected}],'main');
+  assert.equal(rows[1].tasks,undefined);
+  const first=mobileStateWindow(rows,null,1);
+  const next=mobileStateWindow(rows,first.baseline,2,'1');
+  assert.equal(next.payload.threads[0].tasksUnchanged,true);
+  assert.equal(next.payload.threads[0].tasks,undefined);
+  assert.equal(mobileStateWindow(rows,first.baseline,3,'0').payload.threads[0].tasks.version,projected.version);
+});
+
+test('plan adjustments steer only a matching active turn, idle confirmations start default mode',async t=>{
+  const bridge=new DesktopBridge([{id:'main'}]);
+  t.after(()=>bridge.close());
+  const state=fresh(),entry=bridge.entries.get('main');
+  entry.ready=true;
+  entry.store.state=state;
+  const calls=[];
+  bridge.client={initialized:true,tasksAvailable:true,close(){},steerTurn(){calls.push('steer');},startTurn(id,text,options){calls.push(options.mode);}};
+  const submit=(turnId,version=tasks(state).plan.version)=>bridge.command('main',{op:'plan-apply',turnId,version,text:'adjust'});
+  await assert.rejects(submit('t','outdated'),/计划有更新/);
+  await assert.rejects(submit(''),/状态已变化/);
+  await assert.rejects(bridge.command('main',{op:'agent-records',agentId:'other'}),/不属于/);
+  await submit('t');
+  state.turns[0].status='completed';
+  await submit('');
+  assert.deepEqual(calls,['steer','default']);
+  bridge.client.tasksAvailable=false;
+  await assert.rejects(submit(''),/升级/);
+});
+
+test('page refresh requires a new renderer receipt and dispatches exactly once',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'codexlan-reload-'));
+  const backend=await createBridge({root});
+  const client=new ModernDesktopClient({descriptorPath:join(root,'secrets','live-bridge.local.json')});
+  t.after(async()=>{client.close();await backend.dispose();await rm(root,{recursive:true,force:true});});
+  backend.exchange({ready:true});
+  await client.readEndpoint();
+  client.initialized=true;
+  await assert.rejects(client.reloadDesktop(),/新版兼容桥/);
+  const current={ready:true,canReload:true,tasks:true};
+  backend.exchange(current);
+  const {id}=await client.http('/reload',{});
+  assert.equal(backend.exchange(current).reload,id);
+  assert.equal(backend.exchange(current).reload,undefined);
+  assert.notEqual((await client.http('/reload')).receipt,id);
+  backend.exchange({...current,receipt:id});
+  assert.equal((await client.http('/reload')).receipt,id);
+  const timer=setInterval(()=>{
+    const {reload}=backend.exchange(current);
+    if(reload)backend.exchange({...current,receipt:reload});
+  },30);
+  try{await client.reloadDesktop();}finally{clearInterval(timer);}
+});

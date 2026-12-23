@@ -9,6 +9,7 @@ import { TokenStatsReader, parseModelSetting, isRouteId } from './token-stats.mj
 import { ProviderBalanceReader } from './provider-balance.mjs';
 import { CodexXPromptStore } from './codexx-prompts.mjs';
 import { randomUUID } from 'node:crypto';
+import { projectTasks } from './thread-tasks.mjs';
 
 export class DesktopBridge extends EventEmitter {
   constructor(threads, { clientFactory = options => createDesktopClient(options), historyReader,backgroundHistoryReader=historyReader, allowSelectedChats = false,chatCreator, tokenStats, promptStore, providerCachePath, balances } = {}) {
@@ -365,7 +366,14 @@ export class DesktopBridge extends EventEmitter {
     try{await this.chatCreator.show(created.id);}catch{/* Keep the created chat; never create a duplicate because opening the window failed. */}
     await this.openThread(created.id);return {id:created.id,name:created.name};
   }
-  async history(threadId, { limit = 10 } = {}) {
+  async history(threadId, { limit = 10, paged=false, cursor } = {}) {
+    if(paged){
+      const entry=this.entries.get(threadId);
+      if(!entry||!this.historyReader?.page)throw Error('请先打开聊天并更新电脑插件');
+      const page=await this.historyReader.page(threadId,{limit:Math.max(1,Math.min(20,limit)),cursor});
+      if(this.entries.get(threadId)!==entry)throw Error('聊天已变化，请重新打开');
+      return {id:threadId,...page};
+    }
     const row=(await this.catalog()).find(row=>row.id===threadId);
     if(!row || !this.historyReader)throw Error('聊天不在可同步列表中');
     const bounded = Math.max(1, Math.min(50, Number(limit) || 10));
@@ -629,6 +637,7 @@ export class DesktopBridge extends EventEmitter {
       ready: entry.ready,
       queueSupported,
       historyEditSupported,
+      ...(this.client?.tasksAvailable && state ? {tasksSupported:true,tasks:projectTasks(state).tasks} : {}),
       queueResumeSupported,
       queuedMessages: (entry.nativeQueue || []).slice(0, 100).map(message => {
         const text = String(message.prompt || message.context?.prompt || '').slice(0, 16000);
@@ -720,6 +729,12 @@ export class DesktopBridge extends EventEmitter {
   snapshot() {
     return [...this.entries.values()].map(entry => this.snapshotEntry(entry));
   }
+  async reloadDesktop(){
+    if(!this.client?.reloadDesktop)throw Error('请升级电脑插件与 Codex++ 兼容桥');
+    await this.client.reloadDesktop();
+    if(!this.closed)void this.connect();
+    return {reloaded:true};
+  }
   async command(threadId, command, serialized = false) {
     if(!serialized&&['queue','queue-remove','queue-resume','queue-send-now','queue-edit'].includes(command.op)){
       const entry=this.entries.get(threadId);if(!entry)throw Error('聊天尚未就绪，请等待重新连接');
@@ -731,6 +746,51 @@ export class DesktopBridge extends EventEmitter {
     if (!entry.writable) throw new Error('此聊天仅允许读取，请在电脑授权后操作');
     const state = entry.store.state;
     const active = activeTurn(state);
+    if(['goal-set','goal-clear','fork','compact','agent-records','plan-apply'].includes(command.op)||command.mode){
+      if(!this.client.tasksAvailable)throw Error('请升级电脑端插件和实时兼容桥');
+      const {tasks,agents}=projectTasks(state);
+      if(command.op==='agent-records'){
+        const agent=agents.get(command.agentId);
+        if(!agent)throw Error('子代理不属于当前聊天');
+        const history=await this.historyReader?.rawTurns(agent.id,20).catch(()=>[]);
+        const records=(history||[]).reverse().flatMap(turn=>turnTimeline(turn.items||[]))
+          .map(item=>({type:item.type,text:String(item.text||item.title||item.command||item.summary||'').slice(0,3000)}))
+          .filter(row=>row.text).slice(-80);
+        return {records,calls:agent.records};
+      }
+      if(command.op.startsWith('goal-')){
+        if(!tasks.goalReady)throw Error('目标尚未同步，请稍后重试');
+        if(command.version!==tasks.goalVersion)throw Error('电脑目标已变化，请重新打开');
+        await this.client.readGoal(threadId,command);
+        return {accepted:true};
+      }
+      if(command.op==='plan-apply'){
+        if(tasks.plan.version!==command.version||tasks.plan.streaming)throw Error('计划有更新，请核对后再提交');
+        if((active?.turnId||'')!==command.turnId)throw Error('任务状态已变化，请重新确认');
+        if(active)await this.client.steerTurn(threadId,command.text,{ownerId:entry.owner});
+        else await this.client.startTurn(threadId,command.text,{mode:'default'});
+        return {accepted:true,steered:!!active};
+      }
+      if(command.op==='compact'){
+        if(active||state.threadRuntimeStatus?.type==='active')throw Error('电脑正在处理任务，完成后再压缩');
+        await this.client.compact(threadId);
+        return {accepted:true};
+      }
+      if(command.op==='fork'){
+        if(!this.allowSelectedChats)throw Error('请先允许手机新建会话');
+        if(this.entries.size>=24&&!Array.from(this.entries.values()).some(row=>!activeTurn(row.store.state)&&!row.loadingGeneration))throw Error('当前跟随的聊天过多，请稍后重试');
+        const fork=await this.client.fork(threadId);
+        const name=fork.name||`${entry.name||'聊天'} · 分支`;
+        const row={id:fork.id,name,groupId:entry.groupId,groupName:entry.groupName,groupOrder:entry.groupOrder,updatedAt:Date.now()/1000};
+        if(!this.catalogRows.some(r=>r.id===row.id))this.catalogRows.push(row);
+        this.catalogAt=Date.now();
+        await this.openThread(row.id).catch(()=>{});
+        const created=this.entries.get(row.id);
+        if(created)Object.assign(created,{createdAt:Date.now(),seenInCatalog:false});
+        this.emit('changed',true);
+        return {accepted:true,id:row.id,name};
+      }
+    }
     if (command.op === 'history-edit') {
       if (!this.client.historyEditAvailable) throw Error('电脑端需要更新手机实时聊天兼容桥');
       if (active || state?.threadRuntimeStatus?.type === 'active') throw Error('模型正在工作，请等待本轮完成');
@@ -810,7 +870,7 @@ export class DesktopBridge extends EventEmitter {
       this.emit('changed');
     } else if (command.op === 'start') {
       if (active) throw new Error('聊天正在执行，请等待完成或使用追加指令');
-      await this.client.startTurn(threadId, command.text, { ownerId: entry.owner, attachments:command.attachments||[] });
+      await this.client.startTurn(threadId, command.text, { ownerId: entry.owner, attachments:command.attachments||[],...(command.mode?{mode:command.mode}:{}) });
     } else if (command.op === 'steer') {
       if (!active) throw new Error('没有正在执行的任务');
       await this.client.steerTurn(threadId, command.text, { ownerId: entry.owner, cwd: state.cwd, attachments:command.attachments||[] });
@@ -826,7 +886,10 @@ export class DesktopBridge extends EventEmitter {
       entry.consumed.add(key);
       if (entry.consumed.size > 1000) entry.consumed.delete(entry.consumed.values().next().value);
       entry.consumedEpoch = (entry.consumedEpoch || 0) + 1;
-      if (request.kind === 'native') await this.client.replyUserInput(threadId, request.id, answers, entry.owner);
+      if (request.kind === 'native') {
+        try { await this.client.replyUserInput(threadId, request.id, answers, entry.owner); }
+        catch(error){entry.consumed.delete(key);entry.consumedEpoch++;this.emit('changed');throw error;}
+      }
       else {
         const replies = request.questions.map(q => ({ questionItemId: q.id, question: q.title, answer: answers[q.id].answers[0] }));
         await this.client.steerTurn(threadId, '<send_user_message_question_reply>\n' + JSON.stringify(replies) + '\n</send_user_message_question_reply>', { ownerId: entry.owner, cwd: state.cwd });

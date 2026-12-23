@@ -13,8 +13,8 @@ android {
         resValue 'string', 'app_label', suffix == '.render.preview' ? 'Codex LAN 测试版' : 'Codex LAN Enhanced'
         minSdk 28
         targetSdk 35
-        versionCode 95
-        versionName '0.5.0-render.64'
+        versionCode 96
+        versionName '0.5.0-render.65'
         def syncPin = providers.gradleProperty('liveSyncCertificate').getOrElse('')
         if (syncPin && !(syncPin ==~ /[a-f0-9]{64}/)) throw new GradleException('Invalid LiveSync certificate fingerprint')
         resValue 'string', 'live_sync_certificate', syncPin

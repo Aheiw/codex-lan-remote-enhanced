@@ -40,6 +40,33 @@ class FakeBridge extends EventEmitter {
   async command(id, command) { this.count++; await new Promise(resolve => setTimeout(resolve, 20)); return { accepted: true, text: command.text }; }
 }
 
+test('desktop reload requires confirmation and a session, deduplicates and rate limits',async t=>{
+  const f=await fixture(t);
+  let count=0;
+  f.bridge.reloadDesktop=async()=>{count++;return {reloaded:true};};
+  const post=(headers,input={confirm:true})=>f.request('POST','/v1/desktop/reload',input,headers);
+  assert.equal((await post()).status,401);
+  const headers={authorization:'Bearer '+await f.pair(),'idempotency-key':'mobile-test-0000001'};
+  assert.equal((await post(headers,{confirm:true,method:'other'})).status,400);
+  assert.equal((await post(headers)).data.reloaded,true);
+  assert.equal((await post(headers)).data.reloaded,true);
+  assert.equal((await post({...headers,'idempotency-key':'mobile-test-0000002'})).status,429);
+  assert.equal(count,1);
+});
+
+test('fork switches only the requesting phone and duplicate delivery creates one branch',async t=>{
+  const f=await fixture(t);
+  f.bridge.snapshot=()=>[{id:'allowed-chat',turns:[]},{id:'branch',turns:[]}];
+  let count=0;
+  f.bridge.command=async()=>{count++;return {accepted:true,id:'branch'};};
+  const auth={authorization:'Bearer '+await f.pair()};
+  const fork=()=>f.request('POST','/v1/command',{threadId:'allowed-chat',op:'fork'},{...auth,'idempotency-key':'branch-test-0000001'});
+  await Promise.all([fork(),fork()]);
+  assert.equal(count,1);
+  assert.equal((await f.request('GET','/v1/state',undefined,auth)).data.threads[0].id,'branch');
+  assert.equal((await f.request('GET','/v1/state',undefined,{authorization:'Bearer '+await f.pair()})).data.threads[0].id,'allowed-chat');
+});
+
 test('paired stream on secondary listener sends ordered updates and closes on revocation', {timeout:5000}, async t => {
   const f = await fixture(t);
   const path = '/v1/state?delta=1&stream=1';

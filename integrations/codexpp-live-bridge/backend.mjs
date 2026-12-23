@@ -9,6 +9,8 @@ export const allowedMethods = new Set([
   'thread/read', 'thread/archive', 'thread/resume', 'thread/turns/list', 'thread/settings/update',
   'turn/start', 'turn/steer', 'turn/interrupt', 'lan/history-edit',
   'thread/queue/start','thread/queue/list', 'thread/queue/add', 'thread/queue/delete',
+  'thread/goal/get','thread/goal/set','thread/goal/clear','thread/fork','thread/compact/start',
+  'lan/task-state','lan/answer',
 ]);
 
 export default async function createBridge({root:overrideRoot}={}) {
@@ -18,6 +20,8 @@ export default async function createBridge({root:overrideRoot}={}) {
   const authorization = Buffer.from('Bearer ' + token);
   const watched = new Set(), watchers = new Map(), pending = new Map();
   let events = [], sequence = 0, heartbeat = 0, reason='等待桌面接口', requestLogs = [], historyEdit = false;
+  let tasks = false;
+  let reloadRequest, reloadReceipt, canReload = false;
   const config = () => JSON.parse(fs.readFileSync(path.join(root, 'config.local.json'), 'utf8').replace(/^\uFEFF/, ''));
   function authorizeThread(id) {
     if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw Error('聊天标识无效');
@@ -30,7 +34,16 @@ export default async function createBridge({root:overrideRoot}={}) {
       const supplied = Buffer.from(request.headers.authorization || '');
       if (request.headers.origin || supplied.length !== authorization.length || !timingSafeEqual(supplied, authorization)) return reply(403, {error:'本机桥接未授权'});
       const url = new URL(request.url, 'http://127.0.0.1');
-      if (request.method === 'GET' && url.pathname === '/health') return reply(200, {ready:Date.now()-heartbeat<5000,transport:'codexpp-native',statusOnly:true,reason,methods:[...allowedMethods].filter(name => historyEdit || name !== 'lan/history-edit')});
+      if (url.pathname === '/reload' && request.method === 'POST') {
+        if (!canReload || Date.now()-heartbeat>=5000) throw Error('请先在电脑端热重载新版兼容桥');
+        if (reloadRequest?.expires>Date.now() || pending.size) throw Error('电脑正在处理操作，请稍后再试');
+        reloadRequest={id:randomBytes(16).toString('hex'),expires:Date.now()+4000};
+        return reply(200,{id:reloadRequest.id});
+      }
+      if (url.pathname === '/reload' && request.method === 'GET') {
+        return reply(200,{ready:canReload&&Date.now()-heartbeat<5000,receipt:reloadReceipt});
+      }
+      if (request.method === 'GET' && url.pathname === '/health') return reply(200, {ready:Date.now()-heartbeat<5000,transport:'codexpp-native',statusOnly:true,tasks,reason,methods:[...allowedMethods].filter(name => historyEdit || name !== 'lan/history-edit')});
       if (request.method === 'GET' && url.pathname === '/events') {
         const after = Number(url.searchParams.get('after') || 0);
         return reply(200, {events:events.filter(event => event.sequence>after),cursor:sequence,gap:events.length>0 && after>0 && after<events[0].sequence-1});
@@ -76,6 +89,9 @@ export default async function createBridge({root:overrideRoot}={}) {
     exchange(input={}) {
       if(input.ready) heartbeat=Date.now(); else heartbeat=0;
       historyEdit = input.historyEdit === true;
+      tasks = input.tasks === true;
+      canReload = input.canReload === true;
+      if(input.ready && canReload && /^[a-f0-9]{32}$/.test(input.receipt))reloadReceipt=input.receipt;
       reason=input.ready?'':String(input.reason||'等待桌面接口').slice(0,300);
       if (Array.isArray(input.requestLogs)) requestLogs = input.requestLogs.slice(0, 100);
       for(const result of input.results||[]) {
@@ -90,7 +106,9 @@ export default async function createBridge({root:overrideRoot}={}) {
       if(events.length>2048)events=events.slice(-2048);
       const commands=[];
       for(const entry of pending.values())if(input.ready&&!entry.delivered){entry.delivered=true;commands.push({id:entry.id,method:entry.method,params:entry.params});}
-      return {commands,watched:[...watched]};
+      const reload=input.ready&&canReload&&reloadRequest?.expires>Date.now()&&!pending.size ? reloadRequest.id : undefined;
+      if(reload)reloadRequest=undefined;
+      return {commands,watched:[...watched],reload};
     },
     async dispose(){for(const entry of pending.values()){clearTimeout(entry.timer);entry.reject(Error('实时桥已停止'));}pending.clear();await new Promise(resolve=>server.close(resolve));try{if(JSON.parse(fs.readFileSync(descriptor)).pid===process.pid)fs.unlinkSync(descriptor);}catch{}},
   };

@@ -60,6 +60,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
     return listener;
   }
   const selections=new Map();
+  let reloadBusy=false, nextReload=0;
   const sidebarReads = new Set();
   let pairingUntil = now() + pairingTtlMs;
   const attempts = new Map(); const idempotency = new Map(); const locks = new Map();
@@ -277,6 +278,28 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       if (request.method === 'GET' && url.pathname === '/v1/threads') {
         reply(response, 200, { threads: await bridge.catalog(),canCreateThreads:!!bridge.allowSelectedChats&&!!bridge.chatCreator,canManageThreads:!!bridge.allowSelectedChats&&!!bridge.chatCreator }); return;
       }
+      if(request.method==='POST'&&url.pathname==='/v1/desktop/reload'){
+        const input=await body(request,256),id=request.headers['idempotency-key'];
+        if(input.confirm!==true||Object.keys(input).length!==1||typeof id!=='string'||!/^[a-zA-Z0-9-]{16,80}$/.test(id))throw fail(400,'请确认刷新电脑页面');
+        try{
+          const result=await runIdempotent(`${sessionHash}:${id}`,hash('desktop-reload'),async()=>{
+            if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');
+            if(reloadBusy||now()<nextReload)throw fail(429,'已请求重载，请稍后再试');
+            if(!bridge.reloadDesktop)throw fail(409,'请升级电脑插件与 Codex++ 兼容桥');
+            reloadBusy=true;
+            nextReload=now()+15000;
+            const action={at:new Date().toISOString(),deviceName:sessions.get(sessionHash).name,op:'desktop-reload'};
+            try{
+              const outcome=await bridge.reloadDesktop();
+              server.emit('controlAction',{...action,ok:true});
+              return outcome;
+            }catch(error){server.emit('controlAction',{...action,ok:false});throw error;}
+            finally{reloadBusy=false;}
+          });
+          reply(response,200,result);
+        }catch(error){throw fail(error.status||409,error.message);}
+        return;
+      }
       if(request.method==='POST'&&url.pathname==='/v1/threads/new'){
         const input=await body(request),id=request.headers['idempotency-key'];
         if(typeof input.baseThreadId!=='string'||input.name!==undefined&&(typeof input.name!=='string'||input.name.length>80))throw fail(400,'请选择项目，会话名称最多 80 字符');
@@ -321,11 +344,16 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         }catch(error){throw fail(error.status||(error.code==='THREAD_NOT_FOUND'?404:409),error.message);}return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/history') {
-        if(historyReads>=2)throw fail(429,'历史正在同步，请稍后重试');historyReads++;
+        const paged=url.searchParams.get('paged')==='1';
+        const cursor=url.searchParams.get('cursor');
+        if(cursor&&(!paged||cursor.length>2048))throw fail(400,'历史分页位置无效');
+        if(historyReads>=(paged?3:2))throw fail(429,'历史正在同步，请稍后重试');historyReads++;
         try {
           const rawLimit=url.searchParams.get('limit');
           const limit=rawLimit?Math.max(1,Math.min(50,Number.parseInt(rawLimit,10)||10)):10;
-          const thread=limit===10?await bridge.history(url.searchParams.get('threadId')):await bridge.history(url.searchParams.get('threadId'),{limit});
+          const threadId=url.searchParams.get('threadId');
+          const thread=paged?await bridge.history(threadId,{limit,paged,cursor}):
+            limit===10?await bridge.history(threadId):await bridge.history(threadId,{limit});
           if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');reply(response,200,{thread});
         }
         catch(error){throw fail(error.status||403,error.message);}finally{historyReads--;}return;
@@ -446,7 +474,9 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       }
       if (request.method === 'POST' && url.pathname === '/v1/command') {
         const input = await body(request, maxCommandBytes);
-        if (typeof input.threadId !== 'string' || !['start', 'steer', 'queue', 'queue-remove', 'queue-resume', 'queue-send-now', 'queue-edit', 'history-edit', 'interrupt', 'approve', 'model', 'answer'].includes(input.op)) throw fail(400, '不支持的操作');
+        if (typeof input.threadId !== 'string' || !['start', 'steer', 'queue', 'queue-remove', 'queue-resume', 'queue-send-now', 'queue-edit', 'history-edit', 'interrupt', 'approve', 'model', 'answer','goal-set','goal-clear','fork','compact','agent-records','plan-apply'].includes(input.op)) throw fail(400, '不支持的操作');
+        if(input.mode!==undefined&&(input.op!=='start'||!['plan','default'].includes(input.mode)))throw fail(400,'协作模式无效');
+        if(input.op==='plan-apply'&&(typeof input.text!=='string'||!input.text.trim()||input.text.length>96000))throw fail(400,'计划为空或过长');
         if (input.op === 'history-edit') {
           if (['turnId','messageId','latestTurnId'].some(field => typeof input[field] !== 'string' || !input[field].trim() || input[field].length > 256)) throw fail(400, '缺少历史消息位置，请刷新后重试');
           if (input.confirmReplace !== true) throw fail(400, '请确认从这一轮重新生成');
@@ -474,6 +504,10 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
                 let command=input;
                 if(input.attachments?.length){if(!uploadStore)throw fail(503,'电脑端尚未启用附件上传');const files=await uploadStore.resolve(input.attachments,sessionHash,input.threadId);await uploadStore.commit(files);command={...input,attachments:files};}
                 const outcome = await bridge.command(input.threadId, command);
+                if(input.op==='fork'&&outcome?.id&&sessions.has(sessionHash)){
+                  selections.set(sessionHash,outcome.id);
+                  changed(true);
+                }
                 server.emit('controlAction', { ...action, ok: true }); return outcome;
               } catch (error) { server.emit('controlAction', { ...action, ok: false }); throw error; }
             }).finally(() => {

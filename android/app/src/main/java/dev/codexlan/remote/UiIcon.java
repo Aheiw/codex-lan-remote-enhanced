@@ -12,6 +12,11 @@ final class UiIcon extends Drawable {
     @Override public void draw(Canvas canvas) {
         canvas.save(); canvas.translate(getBounds().left, getBounds().top); canvas.scale(getBounds().width()/24f, getBounds().height()/24f);
         switch (name) {
+            case "tasks":
+                for (int y : new int[]{5,12,19}) {line(canvas,3,y,5,y+2);line(canvas,5,y+2,8,y-2);line(canvas,12,y,21,y);}
+                break;
+            case "goal": canvas.drawCircle(12,12,9,paint);canvas.drawCircle(12,12,5,paint);canvas.drawCircle(12,12,1,paint);break;
+            case "fork": canvas.drawCircle(6,5,2,paint);canvas.drawCircle(18,5,2,paint);canvas.drawCircle(6,19,2,paint);line(canvas,6,7,6,17);path.reset();path.moveTo(18,7);path.quadTo(18,14,6,14);canvas.drawPath(path,paint);break;
             case "compact":
                 path.reset();
                 path.moveTo(4,3); path.lineTo(4,16); path.quadTo(4,20,8,20); path.lineTo(10,20);
