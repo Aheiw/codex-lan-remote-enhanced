@@ -318,7 +318,7 @@ test('a request can arrive before the first snapshot and clears between model ca
   t.after(()=>bridge.close());
   await bridge.connect();
   const requests=[{threadId:'other',model:'different'},
-    {threadId:'local:chat',model:'example',phase:'waiting',autoRetries:2,attempts:4,relayName:'private',attemptDetails:[{message:'error token=private'}]},
+    {threadId:'local:chat',model:'example',phase:'waiting',autoRetries:2,attempts:4,relayName:'https://private',attemptDetails:[{message:'error token=private'}]},
     {threadId:'chat',model:'second'}];
   client.publishRequests(requests);
   assert.equal(bridge.thread('chat').requestStatus,undefined);
@@ -328,10 +328,18 @@ test('a request can arrive before the first snapshot and clears between model ca
   assert.equal(first.requestStatus.model,'example');
   assert.equal(first.requestStatus.additional,1);
   assert.equal(first.requestStatus.autoRetries,2);
-  assert.equal(first.requestStatus.relayName,undefined);
+  assert.equal(first.requestStatus.relayName,'');
   assert.doesNotMatch(first.requestStatus.lastError,/private/);
   client.publishRequests(requests);
   assert.equal(bridge.thread('chat').requestStatus,first.requestStatus);
+  Object.assign(requests[1],{relayName:'渠道甲',upstreamModel:'actual',firstTokenMs:410});
+  client.publishRequests(requests);
+  assert.equal(bridge.thread('chat').requestStatus.relayName,'渠道甲');
+  assert.equal(bridge.thread('chat').requestStatus.model,'actual');
+  assert.equal(bridge.thread('chat').requestStatus.firstTokenMs,410);
+  requests[1].relayName='渠道乙';
+  client.publishRequests(requests);
+  assert.equal(bridge.thread('chat').requestStatus.relayName,'渠道乙');
   client.publishRequests(requests.slice(0,1));
   assert.equal(bridge.thread('chat').requestStatus,null);
 });

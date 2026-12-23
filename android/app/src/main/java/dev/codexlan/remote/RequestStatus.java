@@ -36,12 +36,27 @@ final class RequestStatus {
 
     static String modelAndTime(JSONObject request, long now) {
         ArrayList<String> parts = new ArrayList<>();
+        String relay = request.optString("relayName").trim();
+        if (!relay.isEmpty() && !ModelPresentation.isRouteId(relay)) parts.add(relay);
         String model = request.optString("model").trim();
         if (!model.equals(ModelPresentation.displayModel(model, ""))) model = ModelPresentation.name(model);
         if (!model.isEmpty()) parts.add(model);
         long start = request.optLong("startedAtMs");
         if (start > 0) parts.add(duration(now - start, false));
         return String.join(" · ", parts);
+    }
+
+    static String details(JSONObject request, long now) {
+        ArrayList<String> lines = new ArrayList<>();
+        lines.add(phase(request));
+        lines.add(modelAndTime(request, now));
+        long first = request.optLong("firstTokenMs");
+        if (first > 0) lines.add(String.format(Locale.ROOT, "首 Token %.2f 秒", first / 1000d));
+        if (request.optInt("attempts") > 0) lines.add("请求 " + request.optInt("attempts") + " 次 · 自动重试 " + request.optInt("autoRetries") + " 次");
+        if (request.optLong("estimatedOutputTokens") > 0) lines.add("预计输出 " + request.optLong("estimatedOutputTokens") + " Token");
+        if (request.optInt("additional") > 0) lines.add("另有 " + request.optInt("additional") + " 个并行请求");
+        if (!request.optString("lastError").isEmpty()) lines.add("上次错误 " + request.optString("lastError"));
+        return String.join("\n", lines);
     }
 
     static String metadata(JSONObject request, long now) {

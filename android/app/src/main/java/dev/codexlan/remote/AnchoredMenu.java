@@ -34,8 +34,10 @@ final class AnchoredMenu {
         int width=Math.min(desiredWidth,frame.width()-margin*2),maxHeight=Math.max(1,frame.height()-margin*2);
         content.measure(View.MeasureSpec.makeMeasureSpec(width,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(maxHeight,View.MeasureSpec.AT_MOST));
         int height=Math.min(content.getMeasuredHeight(),maxHeight);int[] point=new int[2];anchor.getLocationOnScreen(point);
-        int left=Math.max(frame.left+margin,Math.min(point[0],frame.right-width-margin));
-        int below=point[1]+anchor.getHeight()+gap;boolean above=below+height>frame.bottom-margin;
+        boolean model=anchor instanceof PowerLabel;
+        int start=model?point[0]+anchor.getWidth()-width:point[0];
+        int left=Math.max(frame.left+margin,Math.min(start,frame.right-width-margin));
+        int below=point[1]+anchor.getHeight()+gap;boolean above=model||below+height>frame.bottom-margin;
         int top=Math.max(frame.top+margin,Math.min(above?point[1]-height-gap:below,frame.bottom-height-margin));
         PopupWindow popup=new PopupWindow(content,width,height,true);popup.setBackgroundDrawable(new ColorDrawable(android.graphics.Color.TRANSPARENT));popup.setElevation(12*density);popup.setOutsideTouchable(true);popup.setAnimationStyle(0);
         popup.setInputMethodMode(input?PopupWindow.INPUT_METHOD_NEEDED:PopupWindow.INPUT_METHOD_NOT_NEEDED);popup.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);

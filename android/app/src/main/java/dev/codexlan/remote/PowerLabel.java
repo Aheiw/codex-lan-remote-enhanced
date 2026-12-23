@@ -47,16 +47,21 @@ final class PowerLabel extends TextView {
         refresh();
     }
 
-    @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
-        super.onSizeChanged(width, height, oldWidth, oldHeight);
-        if (width != oldWidth) post(this::fitLabel);
+    private int availableWidth;
+    @Override protected void onMeasure(int widthSpec, int heightSpec) {
+        int limit = MeasureSpec.getMode(widthSpec) == MeasureSpec.UNSPECIFIED ? 0 : MeasureSpec.getSize(widthSpec);
+        if (limit != availableWidth) {
+            availableWidth = limit;
+            fitLabel();
+        }
+        super.onMeasure(widthSpec, heightSpec);
     }
 
     private void fitLabel() {
         String level = ModelPresentation.effort(effort);
         String gap = level.isEmpty() ? "" : "  ";
         String suffix = "  ⌄";
-        int width = getWidth() - getCompoundPaddingLeft() - getCompoundPaddingRight() - 2;
+        int width = availableWidth - getCompoundPaddingLeft() - getCompoundPaddingRight() - 2;
         String visible = name;
         if (width > 0 && getPaint().measureText(name + gap + level + suffix) > width) {
             suffix = "";

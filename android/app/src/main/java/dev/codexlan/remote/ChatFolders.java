@@ -146,7 +146,7 @@ final class ChatFolders extends ListView {
         box.setOrientation(LinearLayout.HORIZONTAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
         box.setPadding(dp(12), dp(8), dp(10), dp(8));
-        box.setMinimumHeight(dp(44));
+        box.setMinimumHeight(dp(52));
         GradientDrawable background = new GradientDrawable();
         background.setCornerRadius(dp(14));
         box.setBackground(background);
@@ -164,7 +164,7 @@ final class ChatFolders extends ListView {
         TextView title = text("", 14, palette.foreground);
         title.setMaxLines(1);
         title.setEllipsize(TextUtils.TruncateAt.END);
-        title.setTypeface(null, Typeface.NORMAL);
+        title.setTypeface(null, Typeface.BOLD);
         labels.addView(title);
 
         TextView count = text("", 12, palette.muted);
@@ -194,10 +194,10 @@ final class ChatFolders extends ListView {
     private void bindHeader(HeaderHolder holder, JSONObject row) {
         String group = row.optString("groupId");
         boolean emptyState = "empty".equals(group);
-        holder.background.setColor(Color.TRANSPARENT);
+        holder.background.setColor(emptyState ? Color.TRANSPARENT : palette.dark ? 0xff213931 : 0xffe6eee9);
         holder.folder.setImageDrawable(icon(
             emptyState ? "search" : ("pinned".equals(group) ? "pin" : "folder"),
-            palette.muted
+            emptyState ? palette.muted : palette.dark ? 0xff9ad8b8 : 0xff245b43
         ));
         String groupName = row.optString("groupName", "其他会话");
         holder.title.setText("chats".equals(group)?"最近":groupName);
@@ -257,8 +257,8 @@ final class ChatFolders extends ListView {
         LinearLayout box = new LinearLayout(activity);
         box.setOrientation(LinearLayout.HORIZONTAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
-        box.setPadding(dp(30), dp(2), dp(6), dp(2));
-        box.setMinimumHeight(dp(44));
+        box.setPadding(dp(38), dp(4), dp(10), dp(4));
+        box.setMinimumHeight(dp(56));
         GradientDrawable background = new GradientDrawable();
         background.setCornerRadius(dp(14));
         box.setBackground(background);
@@ -308,8 +308,7 @@ final class ChatFolders extends ListView {
     private void bindChat(ChatHolder holder, JSONObject row) {
         String id = row.optString("id");
         boolean isSelected = id.equals(selected);
-        holder.background.setCornerRadius(dp(8));
-        holder.background.setColor(isSelected ? (palette.dark ? 0xff343435 : 0xffededee) : Color.TRANSPARENT);
+        holder.background.setColor(isSelected ? (palette.dark ? 0xff24332d : 0xffeff4f1) : Color.TRANSPARENT);
         String name = row.optString("name", "桌面聊天");
         holder.title.setText(name);
         boolean isWorking = working(row);

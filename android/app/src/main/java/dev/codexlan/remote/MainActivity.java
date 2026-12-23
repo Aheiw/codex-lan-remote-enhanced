@@ -179,7 +179,7 @@ public final class MainActivity extends Activity {
     private String selectedThreadId = "";
     private Button selectChat;
     private TextView queueChip;
-    private TextView sendModeChoice;
+    private boolean voiceReady;
     private String pendingVpnMode = "";
     private boolean networkRestoreAttempted;
     private boolean firstForeground = true;
@@ -427,6 +427,10 @@ public final class MainActivity extends Activity {
             @Override public void onOpenNatPierce() { openNatPierce(); }
             @Override public void onOpenEasyTier() { connection.easyTierDialog(); }
             @Override public void onOpenVoiceModels() { openVoiceModels(false); }
+            @Override public void onComposerSettingsChanged() {
+                voiceReady = VoiceModels.ready(MainActivity.this) && getPreferences(MODE_PRIVATE).getBoolean("voiceEnabled", true);
+                setButtons(currentThread != null && currentThread.optBoolean("ready"));
+            }
             @Override public void onOpenPrompts() { promptManager.open(); }
             @Override public void onExportDiagnostics() {
                 new android.app.AlertDialog.Builder(MainActivity.this).setTitle("诊断日志")
@@ -742,10 +746,8 @@ public final class MainActivity extends Activity {
 
         LinearLayout dock = ui.vertical();
         dock.setPadding(ui.dp(10), ui.dp(4), ui.dp(10), ui.dp(8));
-        GradientDrawable paper=ui.rounded(palette.dark?0xff242424:Color.WHITE,20);
-        paper.setStroke(1,palette.dark?0xff484848:0xffe0e0e0);
-        dock.setBackground(paper);
-        dock.setElevation(ui.dp(2));
+        dock.setBackground(ui.cardSurface(38,38,38,24));
+        voiceReady = VoiceModels.ready(this) && getPreferences(MODE_PRIVATE).getBoolean("voiceEnabled", true);
 
         queueChip = ui.text("", 12, ui.accent);
         queueChip.setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(6));
@@ -801,15 +803,9 @@ public final class MainActivity extends Activity {
         modelChoice.setBackground(ui.pressable(ui.rounded(Color.TRANSPARENT, 12), 12, false));
         modelChoice.setContentDescription("选择模型与思考强度");
         modelChoice.setOnClickListener(v -> modelPicker.openDialog());
-        controls.addView(modelChoice,new LinearLayout.LayoutParams(0,-2,1));
-
-        sendModeChoice = ui.text("排队  ⌄", 12, ui.foreground);
-        sendModeChoice.setTextIsSelectable(false);
-        sendModeChoice.setGravity(Gravity.CENTER);
-        sendModeChoice.setBackground(ui.pressable(ui.rounded(Color.TRANSPARENT, 12), 12, false));
-        sendModeChoice.setPadding(ui.dp(8), 0, ui.dp(8), 0);
-        sendModeChoice.setOnClickListener(v -> chooseSendMode());
-        controls.addView(sendModeChoice, new LinearLayout.LayoutParams(ui.dp(58), ui.dp(44)));
+        FrameLayout modelSlot = new FrameLayout(this);
+        modelSlot.addView(modelChoice, new FrameLayout.LayoutParams(-2,-2,Gravity.END | Gravity.CENTER_VERTICAL));
+        controls.addView(modelSlot,new LinearLayout.LayoutParams(0,-2,1));
 
         send = ui.icon("send", "发送消息", true);
         controls.addView(send, new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
@@ -832,7 +828,7 @@ public final class MainActivity extends Activity {
 
         send.setOnLongClickListener(v -> {
             if (speechInput != null && speechInput.running()) speechInput.stop();
-            else if (composer.getText().toString().trim().isEmpty()) beginVoiceInput();
+            else if (voiceReady && composer.getText().toString().trim().isEmpty()) beginVoiceInput();
             else ui.toast("点击发送消息");
             return true;
         });
@@ -870,7 +866,7 @@ public final class MainActivity extends Activity {
                 }
             } else if (!"none".equals(action)) {
                 submit(action);
-            } else if (composer.getText().toString().trim().isEmpty() && !isSending()) {
+            } else if (voiceReady && composer.getText().toString().trim().isEmpty() && !isSending()) {
                 ui.toast("长按按钮，语音输入");
             }
         });
@@ -1036,43 +1032,13 @@ public final class MainActivity extends Activity {
     }
 
     private String sendMode() {
-        return getPreferences(MODE_PRIVATE).getString("sendMode:" + (api == null ? "" : api.fingerprint), "queue");
+        return getPreferences(MODE_PRIVATE).getString("chatSendMode", "steer");
     }
 
     private String composerAction() {
         String draft = composer.getText().toString();
         if (draft.trim().isEmpty() && attachments != null && attachments.hasFiles()) draft = "附件";
         return MobileState.composerAction(currentState, currentThread, isSending(), draft, sendMode());
-    }
-
-    private void chooseSendMode() {
-        LinearLayout choices = ui.vertical();
-        choices.setPadding(ui.dp(8), ui.dp(8), ui.dp(8), ui.dp(8));
-        choices.setBackground(ui.cardSurface(43, 43, 43, 18));
-        final PopupWindow[] menu = {null};
-        String[] modes = {"queue", "steer"};
-        String[] titles = {"排队发送", "立即插话"};
-        String[] details = {"当前任务完成后，按顺序执行", "将消息立即补充到正在执行的任务"};
-        for (int i = 0; i < modes.length; i++) {
-            String mode = modes[i];
-            boolean selected = mode.equals(sendMode());
-            LinearLayout row = ui.vertical();
-            row.setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10));
-            row.setBackground(ui.rounded(selected ? ui.surface(58, 58, 58) : Color.TRANSPARENT, 12));
-            TextView title = ui.text(titles[i] + (selected ? "  ✓" : ""), 15, ui.foreground);
-            title.setTextIsSelectable(false);
-            row.addView(title);
-            TextView detail = ui.text(details[i], 12, ui.muted);
-            detail.setTextIsSelectable(false);
-            row.addView(detail);
-            choices.addView(row);
-            row.setOnClickListener(v -> {
-                getPreferences(MODE_PRIVATE).edit().putString("sendMode:" + (api == null ? "" : api.fingerprint), mode).apply();
-                menu[0].dismiss();
-                setButtons(currentThread != null && currentThread.optBoolean("ready"));
-            });
-        }
-        menu[0] = AnchoredMenu.show(this, sendModeChoice, choices, ui.dp(290), false);
     }
 
     private void submit(String operation) {
@@ -1311,19 +1277,13 @@ public final class MainActivity extends Activity {
         ready = ready && reason.isEmpty();
         String action = composerAction();
 
-        if (sendModeChoice != null) {
-            sendModeChoice.setVisibility(active?View.VISIBLE:View.GONE);
-            sendModeChoice.setText("steer".equals(sendMode()) ? "插话  ⌄" : "排队  ⌄");
-            sendModeChoice.setContentDescription("发送模式：" + ("steer".equals(sendMode()) ? "立即插话" : "排队发送") + "，点击切换");
-        }
-
         boolean dictating = speechInput != null && speechInput.running();
         boolean hasFiles = attachments != null && attachments.hasFiles();
         boolean empty = composer.getText().toString().trim().isEmpty() && !hasFiles;
         boolean stop = "interrupt".equals(action) && !dictating;
-        boolean voice = empty && !stop && !isSending();
+        boolean voice = empty && !stop && !isSending() && (voiceReady || dictating);
 
-        send.setEnabled((ready && !"none".equals(action) || empty && !isSending()) && (!hasFiles || attachments.ready()));
+        send.setEnabled((ready && !"none".equals(action) || voice) && (!hasFiles || attachments.ready()));
         send.setAlpha(send.isEnabled() ? 1f : .35f);
         if (addAttachment != null) {
             addAttachment.setEnabled(api != null && !selectedThreadId.isEmpty() && !isSending());
@@ -1331,14 +1291,15 @@ public final class MainActivity extends Activity {
         }
 
         String iconName = stop ? "stop" : voice ? "voice" : "send";
-        String visualKey = iconName + ":" + stop + ":" + palette.dark;
+        String visualKey = iconName + ":" + empty + ":" + palette.dark;
         if (!visualKey.equals(lastSendVisualKey)) {
             lastSendVisualKey = visualKey;
             send.setStateListAnimator(null);
-            send.setBackground(new android.graphics.drawable.InsetDrawable(ui.pressable(ui.rounded(ui.foreground,18),18,true),ui.dp(4)));
+            int fill = voice || stop ? 0xff1e1f21 : empty ? ui.muted : palette.dark ? 0xff3478f6 : 0xff2867d7;
+            send.setBackground(new android.graphics.drawable.InsetDrawable(ui.pressable(ui.rounded(fill,18),18,true),ui.dp(4)));
             send.setPadding(ui.dp(12),0,ui.dp(12),0);
             send.setGravity(Gravity.CENTER);
-            UiIcon image = new UiIcon(iconName, ui.background);
+            UiIcon image = new UiIcon(iconName, Color.WHITE);
             image.setBounds(0, 0, ui.dp(20), ui.dp(20));
             send.setCompoundDrawables(image, null, null, null);
         }
@@ -1346,7 +1307,7 @@ public final class MainActivity extends Activity {
         send.setContentDescription(
             dictating && empty ? "正在语音输入，点击结束"
                 : isSending() ? "正在提交"
-                : stop ? "停止当前回复，长按语音输入"
+                : stop ? (voiceReady ? "停止当前回复，长按语音输入" : "停止当前回复")
                 : voice ? "语音输入，长按开始"
                 : "queue".equals(action) ? "排队发送"
                 : "steer".equals(action) ? "插话发送"
@@ -3085,6 +3046,7 @@ public final class MainActivity extends Activity {
     }
 
     private void chooseChat() {
+        if(split.reopen(0))return;
         if (conversationDrawer != null && conversationDrawer.isShowing()) {conversationDrawer.dismiss();return;}
         if (currentState == null) {
             ui.toast("尚无聊天列表，请先连接电脑");
@@ -3202,7 +3164,7 @@ public final class MainActivity extends Activity {
             LinearLayout.LayoutParams footerParams = new LinearLayout.LayoutParams(-1, -2);
             footerParams.topMargin = ui.dp(8);
 
-            Button promptsBtn = ui.icon("edit","提示词管理",false);
+            Button promptsBtn = ui.secondaryButton("提示词管理");
             LinearLayout.LayoutParams promptsBtnParams = new LinearLayout.LayoutParams(0, ui.dp(44), 1);
             promptsBtn.setLayoutParams(promptsBtnParams);
             promptsBtn.setOnClickListener(v -> {
@@ -3211,7 +3173,7 @@ public final class MainActivity extends Activity {
             });
             drawerFooter.addView(promptsBtn);
 
-            Button settingsBtn = ui.icon("settings","设置",false);
+            Button settingsBtn = ui.secondaryButton("设置");
             LinearLayout.LayoutParams settingsBtnParams = new LinearLayout.LayoutParams(0, ui.dp(44), 1);
             settingsBtnParams.leftMargin = ui.dp(8);
             settingsBtn.setLayoutParams(settingsBtnParams);

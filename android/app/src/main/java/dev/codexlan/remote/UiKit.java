@@ -163,7 +163,7 @@ final class UiKit {
         return new Dialog(activity, palette.dark ? R.style.AppTheme : R.style.AppThemeLight);
     }
 
-    void showChatDialog(AlertDialog.Builder builder) {
+    AlertDialog showChatDialog(AlertDialog.Builder builder) {
         AlertDialog dialog = builder.create();
         android.view.Window window = dialog.getWindow();
         if (window != null) {
@@ -175,6 +175,7 @@ final class UiKit {
             int width = activity.getResources().getDisplayMetrics().widthPixels;
             window.setLayout(Math.min(dp(420), width - dp(48)), WindowManager.LayoutParams.WRAP_CONTENT);
         }
+        return dialog;
     }
 
     LinearLayout panel(Dialog dialog, String title) {

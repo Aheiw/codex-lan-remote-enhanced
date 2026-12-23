@@ -22,6 +22,8 @@ test('quota failures are classified without exposing provider error bodies',()=>
   assert.equal(taskFailure({error:{message:'stream disconnected: ECONNRESET'}}),'network');
   assert.equal(taskFailure({error:{code:401,message:'unauthorized api key'}}),'auth');
   assert.equal(taskFailure({error:{code:502,message:'bad gateway'}}),'server');
+  assert.equal(taskFailure({error:{message:'HTTP 503 No selected group is currently available（网关上游：k站余额 · 模型 x）httpConnectionFailed'}}),'server');
+  assert.equal(taskFailure({error:{message:'连接超时（网关上游：k站余额 · 模型 x）'}}),'network');
   assert.equal(taskFailure({status:'failed'}),'failed');
   assert.equal(taskFailure({error:{message:'quota exceeded',willRetry:true}}),'');
   assert.equal(taskFailure({status:'interrupted'}),'');

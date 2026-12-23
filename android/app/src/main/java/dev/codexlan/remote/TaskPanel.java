@@ -60,6 +60,7 @@ final class TaskPanel {
         this.button=button;
         prefs=ui.activity.getSharedPreferences("task-panel",Context.MODE_PRIVATE);
         button.setOnClickListener(v->{
+            if(split.reopen(1)){refreshDrawer();return;}
             if(drawer!=null&&drawer.isShowing())drawer.dismiss();
             else open(hasProposal()&&running()==0);
         });
@@ -501,8 +502,6 @@ final class TaskPanel {
         int width=Math.min(ui.dp(460),ui.activity.getResources().getDisplayMetrics().widthPixels-ui.dp(16));
         drawer.getWindow().setLayout(width,-1);
         drawer.getWindow().setGravity(Gravity.END);
-        page.setTranslationX(width);
-        page.animate().translationX(0).setDuration(190).start();
         refreshDrawer();
     }
     private void refreshDrawer(){

@@ -32,6 +32,7 @@ final class SettingsDialogs {
         void onOpenNatPierce();
         void onOpenEasyTier();
         void onOpenVoiceModels();
+        void onComposerSettingsChanged();
         void onOpenPrompts();
         void onClearPairing();
         void onExportDiagnostics();
@@ -123,6 +124,30 @@ final class SettingsDialogs {
             () -> showDetail("通知与后台运行", this::notificationSettings));
         ui.settingRow(items, "外观", displayModeLabel(), this::displaySettings);
         section(items, "聊天");
+        SharedPreferences prefs = activity.getPreferences(Context.MODE_PRIVATE);
+        String[] modes = {"立即插话", "排队发送"};
+        TextView[] modeLabel = new TextView[1];
+        modeLabel[0] = ui.settingRow(items, "发送方式",
+            modes["queue".equals(prefs.getString("chatSendMode", "steer")) ? 1 : 0], () ->
+            ui.showChatDialog(new AlertDialog.Builder(activity).setTitle("发送方式")
+                .setSingleChoiceItems(modes, "queue".equals(prefs.getString("chatSendMode", "steer")) ? 1 : 0,
+                    (choice, index) -> {
+                        prefs.edit().putString("chatSendMode", index == 1 ? "queue" : "steer").apply();
+                        modeLabel[0].setText(modes[index]);
+                        host.onComposerSettingsChanged();
+                        choice.dismiss();
+                    })));
+        Switch voice = new Switch(activity);
+        voice.setText("语音输入");
+        voice.setTextColor(ui.foreground);
+        voice.setPadding(ui.dp(12),0,ui.dp(12),0);
+        voice.setChecked(prefs.getBoolean("voiceEnabled", VoiceModels.ready(activity)));
+        voice.setOnCheckedChangeListener((button, checked) -> {
+            prefs.edit().putBoolean("voiceEnabled",checked).apply();
+            host.onComposerSettingsChanged();
+            if (checked && !VoiceModels.ready(activity)) host.onOpenVoiceModels();
+        });
+        items.addView(voice,new LinearLayout.LayoutParams(-1,ui.dp(52)));
         if (host.api() != null) {
             ui.settingRow(items, "Codex-X 提示词", "管理系统指令模板与 AGENTS.md", () -> {
                 dialog.dismiss();
@@ -148,6 +173,7 @@ final class SettingsDialogs {
         ui.settingRow(items, "检测更新", "Codex LAN · " + appVersion(), host.appUpdates()::open);
         dialog.setOnDismissListener(d -> {
             if (activeDialog == dialog) {
+                host.onComposerSettingsChanged();
                 activeDialog = null;
                 connectionLabel = null;
                 syncLabel = null;
@@ -259,7 +285,7 @@ final class SettingsDialogs {
         if (p.getBoolean("solar", false)) {
             return "日出日落自动切换 · " + p.getString("city", "所选位置");
         }
-        return "light".equals(p.getString("mode", "dark")) ? "明亮模式" : "黑色模式";
+        return "light".equals(p.getString("mode", "light")) ? "明亮模式" : "黑色模式";
     }
 
     private void displaySettings() {
@@ -288,7 +314,7 @@ final class SettingsDialogs {
             item.setPadding(ui.dp(10), ui.dp(12), ui.dp(10), ui.dp(12));
             modes.addView(item);
         }
-        modes.check("light".equals(p.getString("mode", "dark")) ? light.getId() : dark.getId());
+        modes.check("light".equals(p.getString("mode", "light")) ? light.getId() : dark.getId());
         modeCard.addView(modes);
         LinearLayout.LayoutParams cardSpace = new LinearLayout.LayoutParams(-1, -2);
         cardSpace.topMargin = ui.dp(6);

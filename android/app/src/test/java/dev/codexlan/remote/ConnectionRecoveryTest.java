@@ -273,6 +273,16 @@ public class ConnectionRecoveryTest {
         assertFalse(MobileState.offline(live).getJSONArray("threads").getJSONObject(0).has("requestStatus"));
         assertTrue(live.getJSONArray("threads").getJSONObject(0).has("requestStatus"));
     }
+    @Test public void activeRelayComesFromThisRequestEvenWhenTheRouteStaysTheSame() throws Exception {
+        JSONObject request=new JSONObject().put("model","cpx-route-abc/gpt-6.3-astra").put("startedAtMs",1000)
+            .put("relayName","渠道甲").put("firstTokenMs",1250);
+        assertEquals("渠道甲 · GPT-6.3 Astra · 12s",RequestStatus.modelAndTime(request,13000));
+        assertTrue(RequestStatus.details(request,13000).contains("1.25 秒"));
+        request.put("relayName","渠道乙");
+        assertEquals("渠道乙 · GPT-6.3 Astra · 13s",RequestStatus.metadata(request,14000));
+        request.remove("relayName");
+        assertEquals("GPT-6.3 Astra · 14s",RequestStatus.metadata(request,15000));
+    }
     @Test public void lanDiscoveryAcceptsOnlyTheAdvertisingPeerAndCurrentQuery() throws Exception {
         JSONObject reply=new JSONObject().put("type","codex-lan-desktop").put("protocol",1).put("nonce","request")
             .put("address","https://192.168.1.8:9443").put("fingerprint","a".repeat(64));

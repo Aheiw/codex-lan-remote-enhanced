@@ -16,6 +16,11 @@ export function createDesktopClient(options) {
 export function normalizeTurn(turn) {
   return {...turn,turnId:turn.turnId||turn.id,turnStartedAtMs:turn.turnStartedAtMs??(turn.startedAt?turn.startedAt*1000:undefined),status:turn.status?.type||turn.status,items:turn.items||[]};
 }
+function requestRelayLabel(value) {
+  const label = typeof value === 'string' ? value.trim() : '';
+  if (/[:/@?=\\\r\n]|^(?:sk-|bearer |cpx-route-)/i.test(label)) return '';
+  return label.slice(0, 80);
+}
 function requestRoute(route) {
   const value = String(route || '');
   const path = value.split(/[?#]/, 1)[0];
@@ -200,7 +205,9 @@ export class ModernDesktopClient extends EventEmitter {
       const request=matches[0];
       const last=Array.isArray(request?.attemptDetails) ? request.attemptDetails.at(-1) : null;
       const status=request ? {
-        phase:String(request.phase || '').slice(0,32), model:String(request.model || '').slice(0,180),
+        phase:String(request.phase || '').slice(0,32), model:String(request.upstreamModel || request.model || '').slice(0,180),
+        relayName:requestRelayLabel(request.relayName),
+        firstTokenMs:Math.max(0, Number(request.firstTokenMs) || 0),
         startedAtMs:Number(request.startedAtMs)||0, autoRetries:Number(request.autoRetries)||0,
         attempts:Number(request.attempts)||0, estimatedOutputTokens:Number(request.estimatedOutputTokens)||0,
         additional:matches.length-1, lastError:taskFailureDetail({error:last?.code || last?.message}).slice(0,80),

@@ -25,6 +25,7 @@ final class ComposerStatusView extends FrameLayout {
     private String turnKey = "";
     private long turnStart;
     private String details = "";
+    private android.app.AlertDialog detailDialog;
     private boolean stacked;
     private final Runnable tick = this::updateClocks;
 
@@ -92,7 +93,7 @@ final class ComposerStatusView extends FrameLayout {
 
     @Override protected void onMeasure(int widthSpec, int heightSpec) {
         int width = MeasureSpec.getSize(widthSpec);
-        boolean narrow = width < ui.dp(320);
+        boolean narrow = width < ui.dp(390);
         if (narrow != stacked) {
             stacked = narrow;
             proxy.setOrientation(stacked ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
@@ -113,6 +114,7 @@ final class ComposerStatusView extends FrameLayout {
         request = null;
         turnKey = "";
         details = "";
+        closeDetails();
         processing.setVisibility(GONE);
         proxy.setVisibility(GONE);
         idle.setVisibility(VISIBLE);
@@ -126,6 +128,7 @@ final class ComposerStatusView extends FrameLayout {
         boolean persistent = !active.isEmpty() && "persistent".equalsIgnoreCase(thread.optString("reasoningEffort"));
         String key = thread.optString("id") + ":" + active;
         if (!key.equals(turnKey)) {
+            closeDetails();
             turnKey = key;
             turnStart = System.currentTimeMillis();
         }
@@ -137,6 +140,7 @@ final class ComposerStatusView extends FrameLayout {
         idle.setVisibility(GONE);
         processing.setVisibility(persistent ? VISIBLE : GONE);
         request = thread.optJSONObject("requestStatus");
+        if (request == null) closeDetails();
         proxy.setVisibility(request == null ? GONE : VISIBLE);
         if (request != null) {
             pulse.color = RequestStatus.color(request.optString("phase"));
@@ -161,7 +165,8 @@ final class ComposerStatusView extends FrameLayout {
             String full = RequestStatus.metadata(request, now);
             String value = stacked ? RequestStatus.modelAndTime(request, now) : full;
             if (!value.contentEquals(meta.getText())) meta.setText(value);
-            details = (phase.getText() + "  " + full + "  " + lastError.getText()).trim();
+            details = RequestStatus.details(request, now);
+            if (detailDialog != null) detailDialog.setMessage(details);
         }
         String description = details;
         if (!description.contentEquals(getContentDescription() == null ? "" : getContentDescription())) setContentDescription(description);
@@ -170,8 +175,17 @@ final class ComposerStatusView extends FrameLayout {
 
     boolean showDetails() {
         if (idle.getVisibility() == VISIBLE) return false;
-        if (!details.isEmpty()) ui.toast(details);
+        if (!details.isEmpty() && detailDialog == null) {
+            detailDialog = ui.showChatDialog(new android.app.AlertDialog.Builder(getContext()).setTitle("当前请求")
+                .setMessage(details).setPositiveButton("关闭", null));
+            detailDialog.setOnDismissListener(d -> { if (detailDialog == d) detailDialog = null; });
+        }
         return true;
+    }
+
+    private void closeDetails() {
+        if (detailDialog != null) detailDialog.dismiss();
+        detailDialog = null;
     }
 
     @Override public void onVisibilityAggregated(boolean visible) {
@@ -181,6 +195,7 @@ final class ComposerStatusView extends FrameLayout {
     }
 
     @Override protected void onDetachedFromWindow() {
+        closeDetails();
         removeCallbacks(tick);
         super.onDetachedFromWindow();
     }

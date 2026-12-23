@@ -12,7 +12,7 @@ final class UiPalette {
     final int background, foreground, muted, accent;
     UiPalette(Context context) {
         SharedPreferences p=context.getSharedPreferences("display",Context.MODE_PRIVATE);
-        dark=SolarTheme.dark(p.getString("mode","dark"),p.getBoolean("solar",false),p.contains("latitude"),
+        dark=SolarTheme.dark(p.getString("mode","light"),p.getBoolean("solar",false),p.contains("latitude"),
             Double.longBitsToDouble(p.getLong("latitude",0)),Double.longBitsToDouble(p.getLong("longitude",0)),System.currentTimeMillis());
         background=dark?Color.rgb(18,18,18):Color.rgb(250,250,250);
         foreground=dark?Color.rgb(242,242,242):Color.rgb(29,31,33);

@@ -5,7 +5,8 @@ export function classifyError(error) {
     ? error
     : JSON.stringify({ code: error.codexErrorInfo ?? error.code, message: error.message, details: error.additionalDetails });
   if (/context.?window|context.?length|maximum.*tokens|too many tokens|上下文/i.test(message)) return 'contextLimit';
-  if (/usage.?limit|insufficient.?quota|quota.?exceed|credit|balance|billing|payment|额度|余额|token.{0,12}(?:exhaust|deplet|insufficient)/i.test(message)) return 'quota';
+  if (/\b503\b|no selected group is currently available|service.?unavailable/i.test(message)) return 'server';
+  if (/usage.?limit|insufficient.?quota|quota.?exceed|credit|balance|billing|payment|额度|余额|token.{0,12}(?:exhaust|deplet|insufficient)/i.test(message.replace(/网关上游[：:][^·）\n]+/g,''))) return 'quota';
   if (/rate.?limit|too many requests|\b429\b|限流/i.test(message)) return 'rateLimit';
   if (/\b401\b|\b403\b|unauthorized|unauthenticated|invalid.?api.?key|token.?expired|auth|login|登录|鉴权|认证/i.test(message)) return 'auth';
   if (/network|timeout|timed out|econnrefused|econnreset|enotfound|etimedout|socket|stream disconnected|connection|fetch failed|网络|超时|断开/i.test(message)) return 'network';
