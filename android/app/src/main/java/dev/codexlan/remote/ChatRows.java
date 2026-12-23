@@ -250,6 +250,8 @@ final class ChatRows {
                         tool.put("live", active && "inProgress".equals(tool.optString("status")));
                     }
                     rows.add(new Row(prefix+"tool:"+item.optString("id", String.valueOf(j)), "tool", tool));
+                } else if("plan".equals(type)&&!item.optString("text").trim().isEmpty()){
+                    rows.add(new Row(prefix+"plan:"+item.optString("id",String.valueOf(j)),"plan",item));
                 } else if(("user".equals(type)||"message".equals(type))&&(!item.optString("text").isEmpty()||item.optJSONArray("files")!=null&&item.optJSONArray("files").length()>0)) {
                     JSONObject display=item;
                     boolean finalFiles="completed".equals(turn.optString("status"))&&("final_answer".equals(item.optString("phase"))||j==lastMessage&&!"commentary".equals(item.optString("phase")));

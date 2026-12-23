@@ -100,12 +100,15 @@ public final class MainActivity extends Activity {
     private ModelPickerController modelPicker;
     private SettingsDialogs settingsDialogs;
     private Dialog conversationDrawer;
+    private SplitHost split;
+    private TextView access;
+    private android.widget.ProgressBar contextRing;
     private PromptManagerDialog promptManager;
     private ApprovalAndQuestionUi approvalAndQuestionUi;
 
     private LaunchAnimationView launchAnimation;
     private LinearLayout root;
-    private TextView status, usageStrip;
+    private TextView status;
     private ProgressBar connectionProgress;
     private ComposerStatusView sendStatus;
     private UsageRingsView usageRings;
@@ -494,7 +497,8 @@ public final class MainActivity extends Activity {
             }
             return insets;
         });
-        setContentView(root);
+        split=new SplitHost(ui,root);
+        setContentView(split);
         if (!title.isEmpty()) {
             LinearLayout titleBar = new LinearLayout(this);
             titleBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -532,6 +536,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onBackPressed() {
         if (taskPanel != null && taskPanel.dismissMenu()) return;
+        if (split != null && split.back()) return;
         if (connectionGuideVisible && api != null) {
             leaveConnectionGuide();
             return;
@@ -637,7 +642,7 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(-2, ui.dp(34));
         badgeParams.gravity = Gravity.CENTER_VERTICAL;
         header.addView(usageBadge, badgeParams);
-        Button tasks = ui.icon("tasks", "任务管理", false);
+        Button tasks = ui.icon("side", "任务管理", false);
         header.addView(tasks, new LinearLayout.LayoutParams(ui.dp(46), ui.dp(46)));
         updateUsageIndicator();
         root.addView(header);
@@ -737,7 +742,10 @@ public final class MainActivity extends Activity {
 
         LinearLayout dock = ui.vertical();
         dock.setPadding(ui.dp(10), ui.dp(4), ui.dp(10), ui.dp(8));
-        dock.setBackground(ui.cardSurface(38, 38, 38, 24));
+        GradientDrawable paper=ui.rounded(palette.dark?0xff242424:Color.WHITE,20);
+        paper.setStroke(1,palette.dark?0xff484848:0xffe0e0e0);
+        dock.setBackground(paper);
+        dock.setElevation(ui.dp(2));
 
         queueChip = ui.text("", 12, ui.accent);
         queueChip.setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(6));
@@ -749,7 +757,7 @@ public final class MainActivity extends Activity {
 
         composer = ui.configureField(new ComposerEditText(this, (uris, onEachDone) -> attachments != null && attachments.addUris(uris, onEachDone)), "发送消息");
         if (taskPanel != null) taskPanel.close();
-        taskPanel = new TaskPanel(ui, dock, (ComposerEditText) composer, tasks,
+        taskPanel = new TaskPanel(ui, split, dock, (ComposerEditText) composer, tasks,
             (payload, done) -> command(payload, false, null, null, done));
         composer.setBackgroundColor(Color.TRANSPARENT);
         composer.setSingleLine(false);
@@ -767,29 +775,42 @@ public final class MainActivity extends Activity {
         dock.addView(attachmentScroll);
         attachmentScroll.setVisibility(View.GONE);
 
-        LinearLayout inputRow = new LinearLayout(this);
-        inputRow.setGravity(Gravity.BOTTOM);
-        addAttachment = ui.icon("plus", "添加图片或文件", false);
-        inputRow.addView(addAttachment, new LinearLayout.LayoutParams(ui.dp(44), ui.dp(48)));
-        addAttachment.setOnClickListener(v -> attachments.choose(v));
-        inputRow.addView(composer, new LinearLayout.LayoutParams(0, -2, 1));
-        dock.addView(inputRow);
-
+        composer.setGravity(Gravity.TOP|Gravity.START);
+        dock.addView(composer,new LinearLayout.LayoutParams(-1,-2));
         LinearLayout controls = new LinearLayout(this);
         controls.setGravity(Gravity.CENTER_VERTICAL);
+        addAttachment = ui.icon("plus", "添加图片或文件", false);
+        controls.addView(addAttachment, new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
+        addAttachment.setOnClickListener(v -> attachments.choose(v));
+        access=ui.text("",12,palette.dark?0xffffb499:0xff98533b);
+        access.setTextIsSelectable(false);
+        access.setVisibility(View.GONE);
+        controls.addView(access);
+        controls.addView(new View(this),new LinearLayout.LayoutParams(0,1,1));
+        contextRing=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal){
+            final android.graphics.Paint pen=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            @Override protected void onDraw(android.graphics.Canvas canvas){
+                float x=getWidth()/2f,y=getHeight()/2f,r=ui.dp(7);
+                pen.setStyle(android.graphics.Paint.Style.STROKE);
+                pen.setStrokeWidth(ui.dp(2));
+                pen.setColor(0x40888888);
+                canvas.drawCircle(x,y,r,pen);
+                pen.setColor(ui.muted);
+                canvas.drawArc(x-r,y-r,x+r,y+r,-90,3.6f*getProgress(),false,pen);
+            }
+        };
+        controls.addView(contextRing,new LinearLayout.LayoutParams(ui.dp(36),ui.dp(44)));
         modelChoice = ui.powerText("选择模型  ⌄", 12, ui.muted);
         modelChoice.setTextIsSelectable(false);
-        modelChoice.setMaxLines(2);
-        modelChoice.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        modelChoice.setSingleLine(true);
+        modelChoice.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         modelChoice.setMinHeight(ui.dp(48));
         modelChoice.setEllipsize(TextUtils.TruncateAt.END);
         modelChoice.setPadding(ui.dp(6), ui.dp(3), ui.dp(2), ui.dp(3));
         modelChoice.setBackground(ui.pressable(ui.rounded(Color.TRANSPARENT, 12), 12, false));
         modelChoice.setContentDescription("选择模型与思考强度");
         modelChoice.setOnClickListener(v -> modelPicker.openDialog());
-        boolean wideComposer = landscape && getResources().getConfiguration().screenWidthDp >= 600;
-        if (wideComposer) inputRow.addView(modelChoice, 1, new LinearLayout.LayoutParams(ui.dp(152), -2));
-        else controls.addView(modelChoice, new LinearLayout.LayoutParams(0, -2, 1));
+        controls.addView(modelChoice,new LinearLayout.LayoutParams(-2,-2));
 
         sendModeChoice = ui.text("排队  ⌄", 12, ui.foreground);
         sendModeChoice.setTextIsSelectable(false);
@@ -797,26 +818,25 @@ public final class MainActivity extends Activity {
         sendModeChoice.setBackground(ui.pressable(ui.rounded(Color.TRANSPARENT, 12), 12, false));
         sendModeChoice.setPadding(ui.dp(8), 0, ui.dp(8), 0);
         sendModeChoice.setOnClickListener(v -> chooseSendMode());
-        controls.addView(sendModeChoice, new LinearLayout.LayoutParams(ui.dp(68), ui.dp(48)));
+        controls.addView(sendModeChoice, new LinearLayout.LayoutParams(ui.dp(58), ui.dp(44)));
 
         send = ui.icon("send", "发送消息", true);
         controls.addView(send, new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
-        if(wideComposer)
-            inputRow.addView(controls,new LinearLayout.LayoutParams(-2,-2));
-        else dock.addView(controls);
-
-        usageStrip = ui.text("", 11, ui.muted);
-        usageStrip.setTextIsSelectable(false);
-        usageStrip.setSingleLine(true);
-        usageStrip.setEllipsize(TextUtils.TruncateAt.END);
-        usageStrip.setGravity(Gravity.CENTER);
-        usageStrip.setPadding(ui.dp(8), ui.dp(2), ui.dp(8), ui.dp(2));
-        usageStrip.setVisibility(View.GONE);
-        usageStrip.setOnClickListener(v -> {
-            String full = UsagePresentation.turnSummaryText(UsagePresentation.latestTurnUsage(currentThread));
-            if (!full.isEmpty()) ui.toast(full);
+        dock.addView(controls);
+        taskPanel.attachComposer(controls);
+        controls.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
+            int remaining=r-l-ui.dp(134)-(sendModeChoice.getVisibility()==View.VISIBLE?ui.dp(58):0)
+                -(access.getVisibility()==View.VISIBLE?access.getMeasuredWidth():0);
+            int limit=Math.max(ui.dp(46),remaining);
+            if(modelChoice.getMaxWidth()!=limit)modelChoice.setMaxWidth(limit);
         });
-        dock.addView(usageStrip);
+
+        contextRing.setOnClickListener(v->{
+            JSONObject usage=UsagePresentation.latestTurnUsage(currentThread);
+            new AlertDialog.Builder(this).setTitle("上下文与性能")
+                .setMessage(taskPanel.usage()+"\n"+UsagePresentation.composerStatusText(usage)+"\n"+UsagePresentation.turnSummaryText(usage))
+                .setPositiveButton("关闭",null).show();
+        });
         sendStatus = new ComposerStatusView(ui, root);
         root.addView(dock);
 
@@ -1301,6 +1321,7 @@ public final class MainActivity extends Activity {
         String action = composerAction();
 
         if (sendModeChoice != null) {
+            sendModeChoice.setVisibility(active?View.VISIBLE:View.GONE);
             sendModeChoice.setText("steer".equals(sendMode()) ? "插话  ⌄" : "排队  ⌄");
             sendModeChoice.setContentDescription("发送模式：" + ("steer".equals(sendMode()) ? "立即插话" : "排队发送") + "，点击切换");
         }
@@ -1322,8 +1343,9 @@ public final class MainActivity extends Activity {
         String visualKey = iconName + ":" + stop + ":" + palette.dark;
         if (!visualKey.equals(lastSendVisualKey)) {
             lastSendVisualKey = visualKey;
-            send.setBackground(ui.pressable(ui.rounded(stop ? ui.foreground : (palette.dark ? 0xff3478f6 : 0xff2867d7), 22), 22, stop));
-            UiIcon image = new UiIcon(iconName, stop ? ui.background : Color.WHITE);
+            send.setStateListAnimator(null);
+            send.setBackground(new android.graphics.drawable.InsetDrawable(ui.pressable(ui.rounded(ui.foreground,18),18,true),ui.dp(4)));
+            UiIcon image = new UiIcon(iconName, ui.background);
             image.setBounds(0, 0, ui.dp(20), ui.dp(20));
             send.setCompoundDrawables(image, null, null, null);
         }
@@ -1825,14 +1847,17 @@ public final class MainActivity extends Activity {
     }
 
     private void updateUsageStrip() {
-        if (usageStrip == null) return;
-        String text = UsagePresentation.composerStatusText(UsagePresentation.latestTurnUsage(currentThread));
-        if (text.isEmpty()) {
-            usageStrip.setVisibility(View.GONE);
-        } else {
-            usageStrip.setText(text);
-            usageStrip.setVisibility(View.VISIBLE);
-        }
+        if (contextRing == null || taskPanel==null) return;
+        contextRing.setProgress((int)Math.round(taskPanel.percent()));
+        contextRing.setContentDescription("上下文与性能 · "+taskPanel.usage());
+        String permission=currentThread==null?"":currentThread.optString("accessMode");
+        access.setText(switch(permission){
+            case "dangerFullAccess" -> "完全访问";
+            case "workspaceWrite" -> "工作区";
+            case "readOnly" -> "只读";
+            default -> "";
+        });
+        access.setVisibility(access.length()==0?View.GONE:View.VISIBLE);
     }
 
     private String usageScope() {
@@ -2686,6 +2711,8 @@ public final class MainActivity extends Activity {
                 compacted.setTextIsSelectable(false);
                 compacted.setPadding(ui.dp(8), ui.dp(7), 0, ui.dp(7));
                 wrapper.addView(compacted);
+            } else if ("plan".equals(row.type)) {
+                wrapper.addView(PlanCard.create(ui,row.data.optString("text")));
             } else if ("user".equals(row.type) || "message".equals(row.type)) {
                 boolean isUser = "user".equals(row.type);
                 String bodyText = isUser
@@ -2736,7 +2763,11 @@ public final class MainActivity extends Activity {
             } else if ("notice".equals(row.type)) {
                 wrapper.addView(noticeCard(row.data));
             } else if ("turn_usage".equals(row.type)) {
-                wrapper.addView(turnUsageCard(row.data));
+                TextView stats=ui.text("本轮用量  ›",12,ui.muted);
+                stats.setTextIsSelectable(false);
+                stats.setOnClickListener(v->new AlertDialog.Builder(MainActivity.this).setTitle("本轮用量")
+                    .setMessage(row.data.optString("summary")).setPositiveButton("关闭",null).show());
+                wrapper.addView(stats);
             } else {
                 TextView welcome = ui.text("一起把想法变成现实\n发送任务，继续电脑上的工作。", 20, ui.foreground);
                 welcome.setPadding(ui.dp(8), ui.dp(90), ui.dp(8), ui.dp(32));
@@ -3005,7 +3036,7 @@ public final class MainActivity extends Activity {
     }
 
     private void chooseChat() {
-        if (conversationDrawer != null && conversationDrawer.isShowing()) return;
+        if (conversationDrawer != null && conversationDrawer.isShowing()) {conversationDrawer.dismiss();return;}
         if (currentState == null) {
             ui.toast("尚无聊天列表，请先连接电脑");
             return;
@@ -3013,7 +3044,7 @@ public final class MainActivity extends Activity {
         refreshCatalogNow();
         try {
             List<JSONObject> rows = ChatCatalog.rows(currentState);
-            Dialog drawer = ui.fullscreenDialog();
+            Dialog drawer = split.panel(0);
             TextView archiving = ui.text("", 13, ui.accent);
             archiving.setTextIsSelectable(false);
             archiving.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -3061,7 +3092,7 @@ public final class MainActivity extends Activity {
                     composer.setText(drafts.containsKey(id) ? drafts.get(id) : "");
                     try { render(currentState); } catch (Exception ignored) {}
                     beginPolling();
-                    drawer.dismiss();
+                    if(!split.wide())drawer.dismiss();
                 },
                 id -> {
                     drawer.dismiss();
@@ -3122,7 +3153,7 @@ public final class MainActivity extends Activity {
             LinearLayout.LayoutParams footerParams = new LinearLayout.LayoutParams(-1, -2);
             footerParams.topMargin = ui.dp(8);
 
-            Button promptsBtn = ui.secondaryButton("提示词管理");
+            Button promptsBtn = ui.icon("edit","提示词管理",false);
             LinearLayout.LayoutParams promptsBtnParams = new LinearLayout.LayoutParams(0, ui.dp(44), 1);
             promptsBtn.setLayoutParams(promptsBtnParams);
             promptsBtn.setOnClickListener(v -> {
@@ -3131,7 +3162,7 @@ public final class MainActivity extends Activity {
             });
             drawerFooter.addView(promptsBtn);
 
-            Button settingsBtn = ui.secondaryButton("设置");
+            Button settingsBtn = ui.icon("settings","设置",false);
             LinearLayout.LayoutParams settingsBtnParams = new LinearLayout.LayoutParams(0, ui.dp(44), 1);
             settingsBtnParams.leftMargin = ui.dp(8);
             settingsBtn.setLayoutParams(settingsBtnParams);
@@ -3540,8 +3571,24 @@ public final class MainActivity extends Activity {
         if (request == 201) connection.prepareEasyTier();
     }
 
+    private String exportPlan;
+    void downloadPlan(String body){
+        exportPlan=body;
+        startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("text/markdown").putExtra(Intent.EXTRA_TITLE,"计划.md"),6767);
+    }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if(request==6767){
+            String body=exportPlan;
+            exportPlan=null;
+            if(result==RESULT_OK&&data!=null&&data.getData()!=null&&body!=null){
+                try(java.io.OutputStream out=getContentResolver().openOutputStream(data.getData())){
+                    out.write(body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }catch(Exception error){ui.toast("计划保存失败");}
+            }
+            return;
+        }
         if (request == REQUEST_EXPORT_DIAGNOSTICS) {
             if (result == RESULT_OK && data != null && data.getData() != null) {
                 Diagnostics.export(this, data.getData(), success ->

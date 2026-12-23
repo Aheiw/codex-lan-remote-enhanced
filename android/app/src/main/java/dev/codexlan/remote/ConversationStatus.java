@@ -17,7 +17,13 @@ final class ConversationStatus {
     static boolean working(JSONObject row, String selected, java.util.Map<String,Boolean> confirmed) {
         String id = row.optString("id");
         Boolean active = confirmed.get(id);
-        if (id.equals(selected) && row.optBoolean("ready")) return working(row);
+        if (id.equals(selected) && row.optBoolean("ready")) {
+            if (row.optBoolean("historyPending") || row.optBoolean("metadataOnly")
+                    || !row.has("activeTurnId") && !row.has("runtimeStatus")) {
+                return working(row) || Boolean.TRUE.equals(active);
+            }
+            return working(row);
+        }
         return Boolean.TRUE.equals(active);
     }
 }

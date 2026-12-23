@@ -117,6 +117,9 @@ export function turnTimeline(items = [], { detail = false } = {}) {
       }];
     }
     if (item.type === 'agentMessage') {const text=item.text || (item.questions || []).map(q => q.title).join('\n\n');return [{ id: item.id || `message:${index}`, type: 'message', text, phase: item.phase, files:messageFiles(text) }];}
+    if (item.type === 'plan' && typeof item.text==='string' && item.text.trim()) {
+      return [{id:item.id||`plan:${index}`,type:'plan',text:item.text}];
+    }
     if (item.type === 'reasoning') {
       const text = visibleSummary(item);
       return text ? [{id: item.id || 'summary:' + index, type: 'reasoningSummary', text}] : [];

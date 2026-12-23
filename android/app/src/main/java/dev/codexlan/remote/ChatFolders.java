@@ -146,7 +146,7 @@ final class ChatFolders extends ListView {
         box.setOrientation(LinearLayout.HORIZONTAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
         box.setPadding(dp(12), dp(8), dp(10), dp(8));
-        box.setMinimumHeight(dp(52));
+        box.setMinimumHeight(dp(44));
         GradientDrawable background = new GradientDrawable();
         background.setCornerRadius(dp(14));
         box.setBackground(background);
@@ -164,7 +164,7 @@ final class ChatFolders extends ListView {
         TextView title = text("", 14, palette.foreground);
         title.setMaxLines(1);
         title.setEllipsize(TextUtils.TruncateAt.END);
-        title.setTypeface(null, Typeface.BOLD);
+        title.setTypeface(null, Typeface.NORMAL);
         labels.addView(title);
 
         TextView count = text("", 12, palette.muted);
@@ -194,13 +194,13 @@ final class ChatFolders extends ListView {
     private void bindHeader(HeaderHolder holder, JSONObject row) {
         String group = row.optString("groupId");
         boolean emptyState = "empty".equals(group);
-        holder.background.setColor(emptyState ? Color.TRANSPARENT : (palette.dark ? 0xff303632 : 0xffe6eee8));
+        holder.background.setColor(Color.TRANSPARENT);
         holder.folder.setImageDrawable(icon(
             emptyState ? "search" : ("pinned".equals(group) ? "pin" : "folder"),
-            emptyState ? palette.muted : palette.accent
+            palette.muted
         ));
         String groupName = row.optString("groupName", "其他会话");
-        holder.title.setText(groupName);
+        holder.title.setText("chats".equals(group)?"最近":groupName);
         holder.title.setTextColor(emptyState ? palette.muted : palette.foreground);
 
         if (emptyState) {
@@ -257,8 +257,8 @@ final class ChatFolders extends ListView {
         LinearLayout box = new LinearLayout(activity);
         box.setOrientation(LinearLayout.HORIZONTAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
-        box.setPadding(dp(38), dp(8), dp(10), dp(8));
-        box.setMinimumHeight(dp(56));
+        box.setPadding(dp(30), dp(2), dp(6), dp(2));
+        box.setMinimumHeight(dp(44));
         GradientDrawable background = new GradientDrawable();
         background.setCornerRadius(dp(14));
         box.setBackground(background);
@@ -308,7 +308,8 @@ final class ChatFolders extends ListView {
     private void bindChat(ChatHolder holder, JSONObject row) {
         String id = row.optString("id");
         boolean isSelected = id.equals(selected);
-        holder.background.setColor(isSelected ? (palette.dark ? 0xff232724 : 0xfff0f4f1) : Color.TRANSPARENT);
+        holder.background.setCornerRadius(dp(8));
+        holder.background.setColor(isSelected ? (palette.dark ? 0xff343435 : 0xffededee) : Color.TRANSPARENT);
         String name = row.optString("name", "桌面聊天");
         holder.title.setText(name);
         boolean isWorking = working(row);
@@ -510,7 +511,7 @@ final class ChatFolders extends ListView {
                 break;
             }
         }
-        return !query.isEmpty() || preferences.getBoolean(computer + ":" + group, current || "pinned".equals(group));
+        return !query.isEmpty() || preferences.getBoolean(computer + ":" + group, current || "pinned".equals(group) || "chats".equals(group) || group.startsWith("project:"));
     }
 
     void query(String value) {
@@ -535,6 +536,8 @@ final class ChatFolders extends ListView {
                 .append(row.optInt("groupOrder"))
                 .append(row.optInt("order"))
                 .append(row.optBoolean("ready"))
+                .append(row.optBoolean("historyPending"))
+                .append(row.optBoolean("metadataOnly"))
                 .append(row.optString("activeTurnId"))
                 .append(row.optString("runtimeStatus"))
                 .append(ConversationUnread.turnId(activity, computer, row.optString("id")));

@@ -12,6 +12,9 @@ final class UiIcon extends Drawable {
     @Override public void draw(Canvas canvas) {
         canvas.save(); canvas.translate(getBounds().left, getBounds().top); canvas.scale(getBounds().width()/24f, getBounds().height()/24f);
         switch (name) {
+            case "side": canvas.drawRoundRect(3,4,21,20,3,3,paint);line(canvas,15,4,15,20);break;
+            case "bulb": canvas.drawCircle(12,9,6,paint);line(canvas,9,17,15,17);line(canvas,10,20,14,20);break;
+            case "savePlan":line(canvas,12,3,12,15);line(canvas,7,10,12,15);line(canvas,17,10,12,15);line(canvas,4,19,20,19);break;
             case "tasks":
                 for (int y : new int[]{5,12,19}) {line(canvas,3,y,5,y+2);line(canvas,5,y+2,8,y-2);line(canvas,12,y,21,y);}
                 break;

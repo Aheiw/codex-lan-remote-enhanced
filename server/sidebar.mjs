@@ -1,10 +1,31 @@
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { existsSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 export const PINNED_SECTION_ID='01984de2-8f74-7c91-a3b2-5c5e937cf318';
 
 // Read only selected desktop sidebar fields; never forward the persisted state.
 export async function desktopSidebar(root = process.env.CODEX_HOME || path.join(homedir(), '.codex')) {
+  const file=path.join(root,'.codex-global-state.sqlite');
+  if(existsSync(file)){
+    const db=new DatabaseSync(file,{readOnly:true});
+    try{
+      // Only read sidebar keys. Never mix preferences belonging to different accounts.
+      const rows=db.prepare(`SELECT scope,key,value FROM settings WHERE
+        (scope='global' AND key IN ('local-projects','project-order','thread-project-assignments',
+        'projectless-thread-ids','sidebar-project-thread-orders','pinned-thread-ids','pinned-project-ids',
+        'app-server-project-id-by-legacy-project-id-by-host')) OR
+        (scope LIKE 'electron-owner-atoms:%' AND key IN ('flat-project-sidebar-preferences-v1','unified-sidebar-project-order-v1'))`).all();
+      const owners=new Set(rows.filter(r=>r.scope!=='global').map(r=>r.scope));
+      const state={},atoms={};
+      for(const {scope,key,value} of rows){
+        if(scope==='global')state[key]=JSON.parse(value);
+        else if(owners.size===1)atoms[key]=JSON.parse(value);
+      }
+      if(state['local-projects'])return {...state,_desktopCatalog:true,'electron-persisted-atom-state':atoms};
+    }finally{db.close();}
+  }
   try { return JSON.parse(await readFile(path.join(root, '.codex-global-state.json'), 'utf8')); } catch { return {}; }
 }
 export function groupThreads(threads, state = {}) {
@@ -36,7 +57,7 @@ export function groupThreads(threads, state = {}) {
   const result = threads.map((thread, index) => {
     const assigned = assignments[thread.id];
     // Desktop only infers membership at the project root. A nested cwd can be an independent chat.
-    const projectId = assigned ? assigned.projectId : thread.projectId;
+    const projectId = assigned ? assigned.projectId : state._desktopCatalog ? undefined : thread.projectId;
     const project = projectless.has(thread.id) ? undefined
       : assigned || projectId ? byId.get(projectId) : byRoot.get(normalized(thread.cwd));
     const section = thread.section;

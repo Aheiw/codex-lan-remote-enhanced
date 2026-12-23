@@ -2,6 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {groupThreads} from '../server/sidebar.mjs';
 import {HistoryReader} from '../server/history-reader.mjs';
+test('desktop sidebar is separate from available workspaces',async()=>{
+  const reader=new HistoryReader('unused',{sidebarReader:async()=>({_desktopCatalog:true,
+    'local-projects':{root:{id:'root',name:'codex',rootPaths:['D:/codex']}},
+    'thread-project-assignments':{a:{projectId:'root'}},'projectless-thread-ids':['b']})});
+  reader.connect=async()=>{};
+  reader.request=async(method,params)=>{
+    if(method==='project/list')return {data:[{id:'hidden',name:'extra',roots:[{path:'D:/extra'}]}]};
+    return {data:params.sectionId?[]:[{id:'a',projectId:'hidden'},{id:'b',cwd:'D:/codex'},{id:'c',cwd:'D:/extra',projectId:'hidden'}]};
+  };
+  const rows=await reader.list();
+  assert.deepEqual(rows.map(r=>r.groupId),['project:root','chats','chats']);
+  assert.ok(reader.workspaces.has('hidden'));
+});
 
 test('native workspace catalog includes empty projects and excludes attached sessions without title filters',async()=>{
   const reader=new HistoryReader('unused',{sidebarReader:async()=>({})});

@@ -17,7 +17,12 @@ final class UpdatePolicy {
         String[] ax=ap.split("\\."),by=bp.split("\\.");for(int i=0;i<Math.min(ax.length,by.length);i++){String av=ax[i],bv=by[i];int c;if(av.matches("\\d+")&&bv.matches("\\d+"))c=new java.math.BigInteger(av).compareTo(new java.math.BigInteger(bv));else if(av.matches("\\d+")!=bv.matches("\\d+"))c=av.matches("\\d+")?-1:1;else c=av.compareTo(bv);if(c!=0)return c;}return Integer.compare(ax.length,by.length);
     }
     static boolean majorMinor(String available,String installed){int[] a=numbers(available),b=numbers(installed);return a!=null&&b!=null&&(a[0]>b[0]||a[0]==b[0]&&a[1]>b[1]);}
-    static boolean notify(String available,String installed,String ignored,boolean manual){return numbers(available)!=null&&numbers(installed)!=null&&compare(available,installed)>0&&(manual||!available.equals(ignored)&&majorMinor(available,installed));}
+    static boolean notify(String available,String installed,String ignored,boolean manual){
+        if(numbers(available)==null||numbers(installed)==null)return false;
+        if(installed.contains("-render.")&&!available.contains("-render.")
+                &&java.util.Arrays.equals(numbers(available),numbers(installed)))return false;
+        return compare(available,installed)>0&&(manual||!available.equals(ignored)&&majorMinor(available,installed));
+    }
     static String downloadUrl(String value){
         try{URI url=new URI(value);if(!"https".equals(url.getScheme())||!"github.com".equalsIgnoreCase(url.getHost())||url.getUserInfo()!=null||url.getPort()!=-1||url.getQuery()!=null||url.getFragment()!=null||!url.getPath().startsWith("/"+REPO+"/releases/download/")||url.getPath().contains("/../"))return "";return url.toASCIIString();}catch(Exception e){return "";}
     }

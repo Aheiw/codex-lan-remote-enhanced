@@ -71,7 +71,10 @@ codexPlus.extension((ctx) => {
     if (method === 'thread/resume' || method === 'thread/read') {
       const {thread, model, reasoningEffort, serviceTier, threadSettings, settings} = value;
       const {id, cwd, status} = thread;
+      const policy=value.sandbox??value.sandboxPolicy??threadSettings?.sandboxPolicy??settings?.sandboxPolicy;
+      const accessMode=typeof policy==='string'?policy:policy?.type;
       return {thread:{id,cwd,status,model:thread.model,reasoningEffort:thread.reasoningEffort},
+        ...(['dangerFullAccess','workspaceWrite','readOnly'].includes(accessMode)?{accessMode}:{}),
         model,reasoningEffort,serviceTier,threadSettings,settings};
     }
     if (method === 'turn/start' || method === 'turn/steer' || method === 'thread/queue/add' || method === 'thread/queue/start') return {};
@@ -308,7 +311,13 @@ codexPlus.extension((ctx) => {
             return;
           }
           if(!methods.has(command.method))throw Error('不支持的桌面操作');
-          const result=await client.sendRequest(command.method,command.params);
+          const {expectedPlanTurn,...params}=command.params||{};
+          if(command.method==='turn/start'&&expectedPlanTurn){
+            const latest=await client.sendRequest('thread/turns/list',{threadId:params.threadId,limit:1,sortDirection:'desc',itemsView:'notLoaded'});
+            const turn=latest.data?.[0];
+            if(turn?.id!==expectedPlanTurn||(turn.status?.type??turn.status)!=='completed')throw Error('电脑已开始下一轮，请刷新计划');
+          }
+          const result=await client.sendRequest(command.method,params);
           if(command.method==='thread/turns/list')for(const turn of result.data||[])trackChildren(command.params.threadId,turn.items);
           results.push({id:command.id,result:smallResult(command.method,result)});
         }catch(error){results.push({id:command.id,error:String(error?.message||error).slice(0,500)});}})();

@@ -12,6 +12,25 @@ import createBridge from '../integrations/codexpp-live-bridge/backend.mjs';
 
 const fresh=()=>({id:'main',requests:[],turns:[{turnId:'t',status:'inProgress',items:[]}]});
 const tasks=state=>projectTasks(state).tasks;
+test('concurrent confirmations start one turn and preserve historical proposal cards',async t=>{
+  const bridge=new DesktopBridge([{id:'main'}]);
+  t.after(()=>bridge.close());
+  const state=fresh(),entry=bridge.entries.get('main');
+  entry.ready=true;
+  entry.store.state=state;
+  state.turns[0].status='completed';
+  state.turns[0].items=[{type:'plan',id:'p',text:'# proposal'}];
+  const {turnTimeline}=await import('../server/turn-timeline.mjs');
+  assert.deepEqual(turnTimeline(state.turns[0].items),[{type:'plan',id:'p',text:'# proposal'}]);
+  const calls=[];
+  bridge.client={initialized:true,tasksAvailable:true,close(){},startTurn(id,text,options){calls.push(options.expectedPlanTurn);}};
+  const submit=()=>bridge.command('main',{op:'plan-apply',turnId:'',version:tasks(state).plan.version,text:'go'});
+  const results=await Promise.allSettled([submit(),submit()]);
+  assert.deepEqual(calls,['t']);
+  assert.match(results[1].reason.message,/已提交/);
+  state.turns.push({turnId:'later',status:'completed',items:[]});
+  await assert.rejects(submit(),/过期/);
+});
 
 test('foreground history uses native opaque cursors without waiting for catalog or metrics',async t=>{
   const reader=new HistoryReader();

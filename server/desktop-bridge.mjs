@@ -188,6 +188,10 @@ export class DesktopBridge extends EventEmitter {
           }
         }
       }
+      if(!changed)changed=nextRows.length!==this.catalogRows.length||nextRows.some((row,index)=>{
+        const previous=this.catalogRows[index];
+        return ['id','groupId','groupName','groupOrder','order','name','pinned','workspaceId'].some(k=>previous?.[k]!==row[k]);
+      });
       this.catalogRows = nextRows;
       if (changed) this.emit('changed');
     } catch { /* Keep known chats available. */ }
@@ -639,6 +643,7 @@ export class DesktopBridge extends EventEmitter {
       id: entry.id,
       name: entry.name || '桌面聊天',
       ready: entry.ready,
+      accessMode: state?.latestThreadSettings?.sandboxPolicy?.type??state?.accessMode,
       queueSupported,
       historyEditSupported,
       ...(this.client?.tasksAvailable && state ? {tasksSupported:true,tasks:projectTasks(state).tasks} : {}),
@@ -740,7 +745,7 @@ export class DesktopBridge extends EventEmitter {
     return {reloaded:true};
   }
   async command(threadId, command, serialized = false) {
-    if(!serialized&&['queue','queue-remove','queue-resume','queue-send-now','queue-edit'].includes(command.op)){
+    if(!serialized&&['queue','queue-remove','queue-resume','queue-send-now','queue-edit','plan-apply'].includes(command.op)){
       const entry=this.entries.get(threadId);if(!entry)throw Error('聊天尚未就绪，请等待重新连接');
       const operation=(entry.queueOperation||Promise.resolve()).catch(()=>{}).then(()=>this.command(threadId,command,true));entry.queueOperation=operation;
       try{return await operation;}finally{if(entry.queueOperation===operation)delete entry.queueOperation;}
@@ -771,9 +776,13 @@ export class DesktopBridge extends EventEmitter {
       if(command.op==='plan-apply'){
         if(tasks.plan.version!==command.version||tasks.plan.streaming)throw Error('计划有更新，请核对后再提交');
         if((active?.turnId||'')!==command.turnId)throw Error('任务状态已变化，请重新确认');
+        const key=JSON.stringify([tasks.plan.version,active?.turnId||'']);
+        if(entry.appliedPlan===key)throw Error('这份计划已提交，请等待电脑更新');
+        if(!active&&tasks.plan.body&&!tasks.plan.awaitingApproval)throw Error('计划已过期，请核对最新会话');
         const text=planInstruction(command.text);
         if(active)await this.client.steerTurn(threadId,text,{ownerId:entry.owner});
-        else await this.client.startTurn(threadId,text,{mode:'default'});
+        else await this.client.startTurn(threadId,text,{mode:'default',expectedPlanTurn:tasks.plan.turnId});
+        entry.appliedPlan=key;
         return {accepted:true,steered:!!active};
       }
       if(command.op==='compact'){

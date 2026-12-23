@@ -83,7 +83,7 @@ export class HistoryReader {
         projects.set(id,{id,name:p.name,rootPaths,nativeId:p.id});
       }
     }catch{ /* Older app servers expose only legacy projects. */ }
-    sidebar['local-projects']=Object.fromEntries(projects);
+    if(!sidebar._desktopCatalog)sidebar['local-projects']=Object.fromEntries(projects);
     this.workspaces=new Map([...projects].filter(([,p])=>p.rootPaths?.[0]));
     try{const pinned=[];let cursor;const seen=new Set();do{const page=await this.request('thread/list',{limit:100,sectionId:PINNED_SECTION_ID,sortKey:'section_position',...(cursor?{cursor}:{})});pinned.push(...(page.data||[]).map(row=>row.id));cursor=page.nextCursor;if(cursor&&seen.has(cursor))throw Error('置顶分页游标重复');if(cursor)seen.add(cursor);}while(cursor);sidebar._desktopPinnedIds=pinned;}catch{ /* Older desktop versions retain legacy pin order. */ }
     return groupThreads([...new Map(threads.map(row=>[row.id,row])).values()], sidebar);

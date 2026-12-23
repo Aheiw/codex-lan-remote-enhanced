@@ -373,6 +373,7 @@ export class ModernDesktopClient extends EventEmitter {
       if(!thread?.id)throw Error('桌面未确认聊天已加载');
       if(['notLoaded','unloaded'].includes(thread.status?.type))throw Error('桌面聊天仍未加载');
       const state={id,cwd:thread.cwd,turns:[],requests:[],threadRuntimeStatus:thread.status,latestThreadSettings:this.settings.get(id),latestModel:this.settings.get(id)?.model};
+      state.accessMode=resumed.accessMode;
       this.states.set(id,state);
       this.initializing.delete(id);
       const pending=this.pendingEvents.get(id)||[];
@@ -649,9 +650,10 @@ export class ModernDesktopClient extends EventEmitter {
     if(!result.thread?.id||result.thread.id===id)throw Error('电脑未返回新分支');
     return result.thread;
   }
-  async startTurn(id,text,{attachments=[],input,mode}={}){
+  async startTurn(id,text,{attachments=[],input,mode,expectedPlanTurn}={}){
     this.guard(id);
     const params={threadId:id,input:Array.isArray(input)&&input.length?input:attachmentInput(text,attachments)};
+    if(expectedPlanTurn)params.expectedPlanTurn=expectedPlanTurn;
     if(mode){
       if(!this.tasksAvailable)throw Error('请升级电脑端插件和实时兼容桥');
       const settings=this.settings.get(id);

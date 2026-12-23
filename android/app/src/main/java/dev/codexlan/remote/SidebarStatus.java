@@ -94,7 +94,7 @@ final class SidebarStatus {
             String id = row.optString("id");
             if (id.isEmpty()) continue;
             available.add(id);
-            if (!row.optBoolean("ready", false) || row.optBoolean("historyPending")) continue;
+            if (!row.optBoolean("ready", false) || row.optBoolean("historyPending") || row.optBoolean("metadataOnly")) continue;
             boolean hasExplicitStatus = row.has("activeTurnId") || row.has("runtimeStatus");
             if (!hasExplicitStatus) continue;
             if (ConversationStatus.working(row)) {

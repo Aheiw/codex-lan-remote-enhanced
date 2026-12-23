@@ -37,18 +37,27 @@ final class TaskPanel {
     private final Button button;
     private String key="", threadId="", signature="", editingVersion="", planSubmitted="";
     private JSONObject thread, data=new JSONObject();
-    private boolean online, planning, plans, expanded;
+    private boolean online, planning, plans;
     private Dialog drawer, editor, detail;
     private LinearLayout content;
     private TextView agentTab, planTab, conflict;
 
-    TaskPanel(UiKit ui, LinearLayout dock, ComposerEditText input, Button button, Sender sender) {
+    private final SplitHost split;
+    private final LinearLayout prompt;
+    private LinearLayout toolbar;
+    private String dismissed="";
+
+    TaskPanel(UiKit ui, SplitHost split, LinearLayout dock, ComposerEditText input, Button button, Sender sender) {
+        this.split=split;
         this.ui=ui;
         this.input=input;
         this.sender=sender;
         this.button=button;
         prefs=ui.activity.getSharedPreferences("task-panel",Context.MODE_PRIVATE);
-        button.setOnClickListener(v->open(false));
+        button.setOnClickListener(v->{
+            if(drawer!=null&&drawer.isShowing())drawer.dismiss();
+            else open(hasProposal()&&running()==0);
+        });
         menu=new ScrollView(ui.activity) {
             @Override protected void onMeasure(int width,int height) {
                 Rect frame=new Rect();
@@ -81,7 +90,49 @@ final class TaskPanel {
             bar.addView(item,landscape&&item!=mode?new LinearLayout.LayoutParams(0,-2,1):
                 new LinearLayout.LayoutParams(item==mode?-2:-1,-2));
         }
+        prompt=ui.vertical();
+        prompt.setVisibility(View.GONE);
+        dock.addView(prompt);
+        LinearLayout title=new LinearLayout(ui.activity);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        title.addView(label("实施此计划？",ui.foreground),new LinearLayout.LayoutParams(0,-2,1));
+        Button edit=ui.icon("edit","编辑计划",false);
+        edit.setOnClickListener(v->editPlan(prefs.contains("draft/"+key)));
+        title.addView(edit,new LinearLayout.LayoutParams(ui.dp(44),ui.dp(44)));
+        Button close=ui.icon("close","关闭",false);
+        close.setOnClickListener(v->skip());
+        title.addView(close,new LinearLayout.LayoutParams(ui.dp(44),ui.dp(44)));
+        prompt.addView(title);
+        TextView yes=label("是，实施此计划",ui.foreground);
+        yes.setBackground(ui.rounded(ui.palette.dark?0xff363636:0xfff1f1f1,8));
+        UiIcon arrow=new UiIcon("chevron",ui.muted);
+        arrow.setBounds(0,0,ui.dp(16),ui.dp(16));
+        yes.setCompoundDrawables(null,null,arrow,null);
+        yes.setOnClickListener(v->{
+            if(prefs.contains("draft/"+key))editPlan(true);
+            else if(MobileState.activeTurnId(thread).isEmpty()&&plan().optBoolean("awaitingApproval"))applyPlan(plan());
+        });
+        prompt.addView(yes,new LinearLayout.LayoutParams(-1,ui.dp(44)));
+        LinearLayout bottom=new LinearLayout(ui.activity);
+        TextView change=label("不，告诉 Codex 该如何调整",ui.muted);
+        change.setOnClickListener(v->{
+            skip();
+            setMode(true);
+            input.requestFocus();
+            input.post(()->ui.activity.getSystemService(android.view.inputmethod.InputMethodManager.class).showSoftInput(input,0));
+        });
+        bottom.addView(change,new LinearLayout.LayoutParams(0,-2,1));
+        TextView skip=label("跳过",ui.foreground);
+        skip.setOnClickListener(v->skip());
+        bottom.addView(skip);
+        prompt.addView(bottom);
         input.dismissMenu=this::dismissMenu;
+    }
+    void attachComposer(LinearLayout controls){toolbar=controls;}
+    private void skip(){
+        dismissed=plan().optString("version");
+        prefs.edit().putString("skipped/"+key,dismissed).apply();
+        refreshBar();
     }
 
     private TextView label(String title,int color){
@@ -131,9 +182,10 @@ final class TaskPanel {
         String next=computer+"/"+id;
         if(!key.equals(next)){
             close();
-            key=next;threadId=id;signature="";expanded=false;
+            key=next;threadId=id;signature="";
             planning=prefs.getBoolean("mode/"+key,false);
             planSubmitted=prefs.getString("submitted/"+key,"");
+            dismissed=prefs.getString("skipped/"+key,"");
         }
         JSONObject previous=data.optJSONObject("compaction");
         thread=current;
@@ -170,7 +222,15 @@ final class TaskPanel {
         JSONObject compact=data.optJSONObject("compaction");
         String action="";
         if(compact!=null&&"inProgress".equals(compact.optString("status")))action="正在压缩上下文…";
-        else if(hasProposal()&&plan().optBoolean("awaitingApproval")&&!plan().optBoolean("streaming")&&!planSubmitted.equals(plan().optString("version")))action="查看计划 · 编辑或确认执行  ›";
+        String version=plan().optString("version");
+        boolean pending=hasProposal()&&plan().optBoolean("awaitingApproval")&&!plan().optBoolean("streaming")
+            &&!version.isEmpty()&&!planSubmitted.equals(version)&&MobileState.activeTurnId(thread).isEmpty();
+        boolean ask=pending&&online&&!hidden&&!dismissed.equals(version)&&input.length()==0;
+        prompt.setVisibility(ask?View.VISIBLE:View.GONE);
+        input.setVisibility(ask?View.GONE:View.VISIBLE);
+        if(toolbar!=null)toolbar.setVisibility(ask?View.GONE:View.VISIBLE);
+        if(ask)mode.setVisibility(View.GONE);
+        if(pending&&!ask&&!dismissed.equals(version))action="查看计划 · 编辑或确认执行  ›";
         notice.setText(action);
         notice.setVisibility(!hidden&&!action.isEmpty()?View.VISIBLE:View.GONE);
     }
@@ -187,9 +247,12 @@ final class TaskPanel {
         else if(planning&&"queue".equals(payload.optString("op"))){ui.toast("计划模式请等待本轮结束再发送");return false;}
         return true;
     }
-    private String usage(){
+    double percent(){
         JSONObject metrics=UsagePresentation.latestTurnUsage(thread);
-        double percent=data.optDouble("contextPercent",metrics==null?Double.NaN:metrics.optDouble("contextPercent",Double.NaN));
+        return data.optDouble("contextPercent",metrics==null?Double.NaN:metrics.optDouble("contextPercent",Double.NaN));
+    }
+    String usage(){
+        double percent=percent();
         return Double.isFinite(percent)?String.format(Locale.ROOT,"已用 %.1f%%",percent):"用量待确认";
     }
     void filter(String value){
@@ -312,10 +375,11 @@ final class TaskPanel {
         dialog.show();
     }
     private void open(boolean showPlans){
-        if(drawer!=null&&drawer.isShowing())return;
+        if(drawer!=null&&drawer.isShowing()){plans=showPlans;refreshDrawer();return;}
         plans=showPlans;
-        drawer=ui.fullscreenDialog();
-        LinearLayout page=ui.panel(drawer,"任务管理");
+        drawer=split.panel(1);
+        LinearLayout page=ui.panel(drawer,"");
+        page.removeViewAt(0);
         LinearLayout tabs=new LinearLayout(ui.activity);
         agentTab=label("",ui.foreground);
         planTab=label("计划",ui.foreground);
@@ -324,12 +388,16 @@ final class TaskPanel {
             tab.setOnClickListener(v->{plans=v==planTab;refreshDrawer();});
             tabs.addView(tab,new LinearLayout.LayoutParams(0,ui.dp(44),1));
         }
+        Button close=ui.icon("close","关闭任务面板",false);
+        close.setOnClickListener(v->drawer.dismiss());
+        tabs.addView(close,new LinearLayout.LayoutParams(ui.dp(44),ui.dp(44)));
         page.addView(tabs);
         ScrollView scroller=new ScrollView(ui.activity);
         content=ui.vertical();
         scroller.addView(content);
         page.addView(scroller,new LinearLayout.LayoutParams(-1,0,1));
         drawer.show();
+        if(split.wide()){refreshDrawer();return;}
         int width=Math.min(ui.dp(460),ui.activity.getResources().getDisplayMetrics().widthPixels-ui.dp(16));
         drawer.getWindow().setLayout(width,-1);
         drawer.getWindow().setGravity(Gravity.END);
@@ -339,8 +407,11 @@ final class TaskPanel {
     }
     private void refreshDrawer(){
         if(drawer==null||!drawer.isShowing())return;
+        MessageBody.dispose(content);
         content.removeAllViews();
-        agentTab.setText("子代理 · "+running()+" 运行中");
+        agentTab.setSingleLine(true);
+        agentTab.setText("子代理 · "+running());
+        agentTab.setContentDescription("子代理，"+running()+" 个运行中");
         for(TextView tab:new TextView[]{agentTab,planTab}){
             boolean selected=plans==(tab==planTab);
             tab.setSelected(selected);
@@ -411,13 +482,7 @@ final class TaskPanel {
             }
         }else if(!hasProposal())content.addView(ui.text("当前聊天还没有计划",14,ui.muted));
         if(hasProposal()){
-            TextView body=ui.text(p.optString("body"),15,ui.foreground);
-            body.setMaxLines(expanded?Integer.MAX_VALUE:9);
-            body.setEllipsize(TextUtils.TruncateAt.END);
-            content.addView(body);
-            TextView more=label(expanded?"收起正文":"展开全文",ui.accent);
-            more.setOnClickListener(v->{expanded=!expanded;refreshDrawer();});
-            content.addView(more);
+            MessageBody.add(ui.activity,content,p.optString("body"),ui.foreground,ui.muted);
         }
         if(p.optBoolean("streaming")){content.addView(ui.text("正在生成计划…",14,ui.accent));return;}
         action(content,draft?"继续编辑草稿":"编辑计划",false,()->editPlan(draft));
@@ -430,7 +495,7 @@ final class TaskPanel {
         }
         action(content,"继续讨论",false,()->{
             if(!available())return;
-            setMode(true);drawer.dismiss();input.requestFocus();
+            skip();setMode(true);drawer.dismiss();input.requestFocus();
             input.post(()->ui.activity.getSystemService(android.view.inputmethod.InputMethodManager.class).showSoftInput(input,0));
         });
     }
@@ -516,12 +581,15 @@ final class TaskPanel {
         String turnId=MobileState.activeTurnId(thread);
         String text=(turnId.isEmpty()?"请按以下计划执行，并同步步骤进度。":"请根据以下修改调整当前任务，先更新实际执行计划，再继续。")+"\n\n"+planBody;
         String version=value.optString("version");
+        String origin=key;
         send(fields("op","plan-apply","turnId",turnId,"version",version,"text",text),r->{
+            if(!origin.equals(key))return;
             planSubmitted=version;
             prefs.edit().putString("submitted/"+key,version).remove("draft/"+key).apply();
             setMode(false);
             if(editor!=null)editor.dismiss();
-            drawer.dismiss();
+            if(drawer!=null)drawer.dismiss();
+            refreshBar();
             ui.toast(r.optBoolean("steered")?"调整已提交，等待电脑更新计划":"已提交执行");
         });
     }

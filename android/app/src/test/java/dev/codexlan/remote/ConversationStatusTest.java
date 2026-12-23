@@ -9,6 +9,15 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 public class ConversationStatusTest {
+    @Test public void partialSelectionDoesNotClearConfirmedWork() throws Exception {
+        JSONObject row=new JSONObject().put("id","chat").put("ready",true).put("activeTurnId","");
+        for(String flag:new String[]{"metadataOnly","historyPending"}){
+            row.put(flag,true);
+            assertTrue(ConversationStatus.working(row,"chat",java.util.Map.of("chat",true)));
+            row.remove(flag);
+        }
+        assertFalse(ConversationStatus.working(row,"chat",java.util.Map.of("chat",true)));
+    }
     @Test public void aCachedTurnCannotKeepTheSpinnerRunning() throws Exception {
         JSONObject state = new JSONObject()
             .put("catalog", new JSONArray().put(new JSONObject().put("id", "chat").put("name", "Chat")))

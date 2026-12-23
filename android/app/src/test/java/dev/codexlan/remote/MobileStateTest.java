@@ -824,6 +824,8 @@ public class MobileStateTest {
     }
     @Test public void updatesOnlyAutoPromptMajorMinorAndRespectIgnoredVersion() throws Exception {
         assertTrue(UpdatePolicy.notify("v0.5.0","0.4.17-preview","",false));
+        assertFalse(UpdatePolicy.notify("v0.5.0","0.5.0-render.67","",true));
+        assertTrue(UpdatePolicy.notify("v0.5.0-render.68","0.5.0-render.67","",true));
         assertTrue(UpdatePolicy.notify("v1.0.0","0.99.9","",false));
         assertFalse(UpdatePolicy.notify("v0.4.18","0.4.17-preview","",false));
         assertTrue(UpdatePolicy.notify("v0.4.18","0.4.17-preview","",true));
