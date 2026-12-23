@@ -1,0 +1,8 @@
+version = 1
+name = "CodexLAN"
+
+[setup]
+script = ""
+
+[setup.windows]
+script = 'pwsh -NoProfile -File scripts/prepare-worktree.ps1'
