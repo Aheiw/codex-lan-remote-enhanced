@@ -18,10 +18,27 @@ export function groupThreads(threads, state = {}) {
   const pinnedProjects=state['pinned-project-ids']||[];
   const unified=state['electron-persisted-atom-state']?.['unified-sidebar-project-order-v1'];
   const projectOrder=Array.isArray(unified)?unified.filter(id=>typeof id==='string'&&id.startsWith('codex:project:')).map(id=>id.slice(14)):order;
-  const normalized = value => String(value || '').replaceAll('\\', '/').replace(/\/$/, '').toLowerCase();
+  const normalized = value => String(value || '').replaceAll('\\', '/').replace(/^\/\/\?\//, '').replace(/\/+$/, '').toLowerCase();
+  const byId = new Map(projects.map(project => [project.id, project]));
+  const byRoot = new Map();
+  for (const project of projects) {
+    if(project.nativeId)byId.set(project.nativeId,project);
+    for (const root of project.rootPaths || []) {
+      const key = normalized(root);
+      if (key && !byRoot.has(key)) byRoot.set(key, project);
+    }
+  }
+  const host = `local:${process.env.CODEX_HOME || path.join(homedir(), '.codex')}`;
+  const migrated = state['app-server-project-id-by-legacy-project-id-by-host']?.[host];
+  for (const [legacy, current] of Object.entries(migrated || {})) {
+    if (current && byId.has(legacy) && !byId.has(current)) byId.set(current, byId.get(legacy));
+  }
   const result = threads.map((thread, index) => {
     const assigned = assignments[thread.id];
-    const project = projects.find(p => p.id === (assigned?.projectId || thread.projectId)) || (!projectless.has(thread.id) && !assigned && projects.filter(p => (p.rootPaths || []).some(root => normalized(thread.cwd) === normalized(root) || normalized(thread.cwd).startsWith(normalized(root) + '/'))).sort((a,b) => Math.max(...b.rootPaths.map(x=>x.length))-Math.max(...a.rootPaths.map(x=>x.length)))[0]);
+    // Desktop only infers membership at the project root. A nested cwd can be an independent chat.
+    const projectId = assigned ? assigned.projectId : thread.projectId;
+    const project = projectless.has(thread.id) ? undefined
+      : assigned || projectId ? byId.get(projectId) : byRoot.get(normalized(thread.cwd));
     const section = thread.section;
     const pinIndex=pinned.indexOf(thread.id),isPinned=pinIndex>=0||section?.id===PINNED_SECTION_ID;
     const projectPinIndex=project?pinnedProjects.indexOf(project.id):-1;
@@ -29,6 +46,7 @@ export function groupThreads(threads, state = {}) {
     const positions = manual[project?.id] || [];
     const manualIndex = Array.isArray(positions) ? positions.indexOf(thread.id) : -1;
     return { id:thread.id, name:thread.name || thread.preview?.slice(0,70) || '未命名聊天', updatedAt:thread.updatedAt,
+      ...(project?{workspaceId:project.id}:{}),
       groupId:isPinned?'pinned':groupId, groupName:isPinned?'置顶':section?.name || project?.name || '其他会话',pinned:isPinned,projectPinned:!isPinned&&!section&&projectPinIndex>=0,
       groupOrder:isPinned?-20000:section ? -1 : projectPinIndex>=0?-10000+projectPinIndex:project ? (projectOrder.indexOf(project.id) < 0 ? projectOrder.length : projectOrder.indexOf(project.id)) : projectOrder.length + 1,
       order:isPinned?(pinIndex<0?index:pinIndex):prefs.chatSortMode === 'manual' && manualIndex >= 0 ? manualIndex : index };

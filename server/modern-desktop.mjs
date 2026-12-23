@@ -318,6 +318,14 @@ export class ModernDesktopClient extends EventEmitter {
       return false;
     }
     const applied=applyNativeEvent(state,method,params);
+    const latest=state.turns.at(-1);
+    if(applied && latest && latest.turnId===(params.turnId||params.turn?.id) &&
+        (method==='turn/started'||method==='turn/completed'||method==='item/started'||method.endsWith('/delta'))){
+      if(method==='turn/started'||method==='turn/completed')latest.ownerEnded=method==='turn/completed';
+      if(!latest.ownerEnded && ['interrupted','cancelled'].includes(latest.status))latest.status='inProgress';
+      latest.activityEpoch=(state.timelineEpoch||0)+1;
+      delete latest.confirmStop;
+    }
     if(applied&&this.tasksAvailable&&method==='item/completed'&&params.item?.type==='collabAgentToolCall'){
       void this.readChildren(id,state,false);
     }
@@ -446,13 +454,29 @@ export class ModernDesktopClient extends EventEmitter {
         for(const live of state.turns){
           const saved=byId.get(live.turnId);
           if(!saved){
-            if(!initial.has(live.turnId))loaded.push(live);
+            if(!initial.has(live.turnId)||live.activityEpoch>(epoch||0))loaded.push(live);
             continue;
           }
           const items=new Map(saved.items.map(item=>[item.id,item]));
           for(const item of live.items)if(!items.has(item.id)||item.type==='plan'||live.status==='inProgress')items.set(item.id,item);
           saved.items=[...items.values()];
-          if(saved.status==='inProgress'&&live.status!=='inProgress')saved.status=live.status;
+          if(live.activityEpoch>(epoch||0)||(saved.status==='inProgress'&&live.status!=='inProgress'))saved.status=live.status;
+        }
+      }
+      // A persisted interrupt can briefly precede the next owner event. Confirm
+      // once, without delaying a real turn/completed, a failure or an edit.
+      const last=loaded.at(-1), prior=state.turns.at(-1);
+      if(last && last.turnId===prior?.turnId){
+        last.ownerEnded=prior.ownerEnded;
+        if(prior.status==='inProgress' && ['interrupted','cancelled'].includes(last.status) &&
+            !prior.ownerEnded && !last.error && (!prior.confirmStop||Date.now()<prior.confirmStop)){
+          const deadline=prior.confirmStop||Date.now()+2200;
+          loaded[loaded.length-1]={...prior,confirmStop:deadline};
+          if(!prior.confirmStop)setTimeout(async()=>{
+            await this.loads.get(id)?.catch(()=>{});
+            if(!this.closed&&this.states.get(id)===state&&state.turns.at(-1)?.confirmStop===deadline)
+              void this.refresh(id).catch(()=>{});
+          },2250).unref();
         }
       }
       state.turns=loaded.slice(-50);

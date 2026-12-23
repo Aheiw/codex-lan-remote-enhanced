@@ -7,6 +7,33 @@ import { summarizeThread } from '../server/thread-state.mjs';
 import { findChatFile } from '../server/chat-files.mjs';
 import http from 'node:http';
 
+test('live work wins over late interrupted history, confirmed stops and failures still settle',async()=>{
+  const client=new ModernDesktopClient();
+  const state={id:'a',turns:[{turnId:'t',status:'inProgress',items:[]}]};
+  client.states.set('a',state);
+  client.refreshQueue=async()=>{};
+  let status='interrupted';
+  client.rpc=async()=>({data:[{id:'t',status,items:[]}]});
+  const load=client.refresh('a');
+  const work=()=>client.applyWatchedEvent('a',state,{method:'item/started',params:{turnId:'t',item:{id:'tool',type:'commandExecution'}}});
+  work();
+  await load;
+  assert.equal(state.turns[0].status,'inProgress');
+  assert.equal(state.turns[0].items[0].id,'tool');
+  await client.refresh('a');
+  assert.equal(state.turns[0].status,'inProgress');
+  state.turns[0].confirmStop=1;
+  await client.refresh('a');
+  assert.equal(state.turns[0].status,'interrupted');
+  work();
+  assert.equal(state.turns[0].status,'inProgress');
+  for(status of ['interrupted','completed','failed']){
+    client.applyWatchedEvent('a',state,{method:'turn/completed',params:{turn:{id:'t',status,items:[]}}});
+    work();
+    assert.equal(state.turns[0].status,status);
+  }
+});
+
 test('modern desktop preserves a safe status and route for bridge HTTP failures', async t => {
   const server=http.createServer((request,response)=>{
     response.writeHead(502,{'content-type':'application/json'});

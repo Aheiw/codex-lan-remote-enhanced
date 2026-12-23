@@ -276,7 +276,9 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/threads') {
-        reply(response, 200, { threads: await bridge.catalog(),canCreateThreads:!!bridge.allowSelectedChats&&!!bridge.chatCreator,canManageThreads:!!bridge.allowSelectedChats&&!!bridge.chatCreator }); return;
+        const threads=await bridge.catalog(), canCreateThreads=!!bridge.allowSelectedChats&&!!bridge.chatCreator;
+        const workspaces=canCreateThreads ? Array.from(bridge.historyReader?.workspaces?.values()||[],({id,name})=>({id,name})) : [];
+        reply(response, 200, { threads,workspaces,canCreateThreads,canManageThreads:canCreateThreads }); return;
       }
       if(request.method==='POST'&&url.pathname==='/v1/desktop/reload'){
         const input=await body(request,256),id=request.headers['idempotency-key'];
@@ -302,7 +304,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       }
       if(request.method==='POST'&&url.pathname==='/v1/threads/new'){
         const input=await body(request),id=request.headers['idempotency-key'];
-        if(typeof input.baseThreadId!=='string'||input.name!==undefined&&(typeof input.name!=='string'||input.name.length>80))throw fail(400,'请选择项目，会话名称最多 80 字符');
+        if((typeof input.baseThreadId==='string')===(typeof input.workspaceId==='string')||input.name!==undefined&&(typeof input.name!=='string'||input.name.length>80))throw fail(400,'请选择项目，会话名称最多 80 字符');
         if(typeof id!=='string'||!/^[a-zA-Z0-9-]{16,80}$/.test(id))throw fail(400,'缺少有效操作编号');
         const key=`${sessionHash}:${id}`,payloadHash=hash(JSON.stringify({operation:'new-thread',...input}));
         try{

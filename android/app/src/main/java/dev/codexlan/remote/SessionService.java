@@ -780,6 +780,7 @@ public final class SessionService extends Service {
                     catalogSynced=true;
                     catalogRows=rows;
                     latest=MobileState.pruneCatalog(latest,rows);
+                    latest.put("workspaces",response.optJSONArray("workspaces"));
                     received=true;
                     latest.put("canManageThreads",response.optBoolean("canManageThreads",latest.optBoolean("canManageThreads")));
                     if(!selection.isEmpty()&&!MobileState.catalogContains(rows,selection)){

@@ -787,7 +787,9 @@ public final class MainActivity extends Activity {
         modelChoice.setBackground(ui.pressable(ui.rounded(Color.TRANSPARENT, 12), 12, false));
         modelChoice.setContentDescription("选择模型与思考强度");
         modelChoice.setOnClickListener(v -> modelPicker.openDialog());
-        controls.addView(modelChoice, new LinearLayout.LayoutParams(0, -2, 1));
+        boolean wideComposer = landscape && getResources().getConfiguration().screenWidthDp >= 600;
+        if (wideComposer) inputRow.addView(modelChoice, 1, new LinearLayout.LayoutParams(ui.dp(152), -2));
+        else controls.addView(modelChoice, new LinearLayout.LayoutParams(0, -2, 1));
 
         sendModeChoice = ui.text("排队  ⌄", 12, ui.foreground);
         sendModeChoice.setTextIsSelectable(false);
@@ -799,8 +801,8 @@ public final class MainActivity extends Activity {
 
         send = ui.icon("send", "发送消息", true);
         controls.addView(send, new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
-        if(landscape&&getResources().getConfiguration().screenWidthDp>=600)
-            inputRow.addView(controls,new LinearLayout.LayoutParams(ui.dp(264),-2));
+        if(wideComposer)
+            inputRow.addView(controls,new LinearLayout.LayoutParams(-2,-2));
         else dock.addView(controls);
 
         usageStrip = ui.text("", 11, ui.muted);
@@ -3067,6 +3069,43 @@ public final class MainActivity extends Activity {
                 },
                 this::showChatActions
             );
+            JSONArray spaces = currentState.optJSONArray("workspaces");
+            if (spaces != null && spaces.length() > 0) {
+                LinearLayout line = new LinearLayout(this);
+                line.setGravity(Gravity.CENTER_VERTICAL);
+                TextView picker = ui.text("全部工作区  ⌄", 15, ui.foreground);
+                picker.setTextIsSelectable(false);
+                picker.setSingleLine(true);
+                picker.setEllipsize(TextUtils.TruncateAt.END);
+                picker.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                picker.setPadding(ui.dp(12), 0, ui.dp(8), 0);
+                picker.setBackground(ui.pressable(ui.rounded(Color.TRANSPARENT, 8), 8, false));
+                View add = ui.icon("plus", "在工作区新建会话", false);
+                String[] labels = new String[spaces.length()+1];
+                labels[0] = "全部工作区";
+                for (int i=0;i<spaces.length();i++) labels[i+1]=spaces.getJSONObject(i).getString("name");
+                picker.setOnClickListener(v -> ui.showChatDialog(new AlertDialog.Builder(this)
+                    .setTitle("选择工作区").setItems(labels,(dialog,index)->{
+                        String id=index==0?"":spaces.optJSONObject(index-1).optString("id");
+                        picker.setText(labels[index]+"  ⌄");
+                        folders.workspace(id);
+                        add.setTag(id);
+                    })));
+                add.setOnClickListener(v -> {
+                    String id=(String)v.getTag();
+                    if(id!=null&&!id.isEmpty()){
+                        drawer.dismiss();
+                        createProjectChat("project:"+id);
+                    }else ui.showChatDialog(new AlertDialog.Builder(this).setTitle("在哪个工作区新建会话？")
+                        .setItems(java.util.Arrays.copyOfRange(labels,1,labels.length),(dialog,index)->{
+                            drawer.dismiss();
+                            createProjectChat("project:"+spaces.optJSONObject(index).optString("id"));
+                        }));
+                });
+                line.addView(picker,new LinearLayout.LayoutParams(0,ui.dp(44),1));
+                line.addView(add,new LinearLayout.LayoutParams(ui.dp(44),ui.dp(44)));
+                panel.addView(line, panel.indexOfChild(searchBar));
+            }
             panel.addView(folders, new LinearLayout.LayoutParams(-1, 0, 1));
 
             search.addTextChangedListener(new TextWatcher() {
@@ -3141,7 +3180,9 @@ public final class MainActivity extends Activity {
             RemoteApi channel = null;
             try {
                 channel = original.readChannel();
-                JSONObject response = channel.call("POST", "/v1/threads/new", new JSONObject().put("baseThreadId", base), operation, 4500, 20000);
+                JSONObject target = base.startsWith("project:") ? new JSONObject().put("workspaceId", base.substring(8))
+                    : new JSONObject().put("baseThreadId", base);
+                JSONObject response = channel.call("POST", "/v1/threads/new", target, operation, 4500, 20000);
                 if (response.optString("id").isEmpty()) throw new java.io.IOException("电脑没有返回会话编号");
                 Diagnostics.recordState("chat_create", "confirmed");
                 runOnUiThread(() -> {
@@ -3602,7 +3643,28 @@ public final class MainActivity extends Activity {
         renderHandler.post(themeClock);
     }
 
+    private float drawerStartX, drawerStartY;
+    private boolean drawerTracking;
     @Override public boolean dispatchTouchEvent(android.view.MotionEvent event) {
+        int action=event.getActionMasked();
+        if(action==android.view.MotionEvent.ACTION_DOWN){
+            drawerStartX=event.getX();
+            drawerStartY=event.getY();
+            drawerTracking=currentState!=null && drawerStartX<ui.dp(48) && composer!=null &&
+                drawerStartY<getWindow().getDecorView().getHeight()-ui.dp(112);
+        }else if(drawerTracking && action==android.view.MotionEvent.ACTION_MOVE){
+            float dx=event.getX()-drawerStartX, dy=Math.abs(event.getY()-drawerStartY);
+            if(dy>ui.dp(24)||dx<0-ui.dp(12))drawerTracking=false;
+            else if(dx>ui.dp(64)){
+                drawerTracking=false;
+                android.view.MotionEvent cancel=android.view.MotionEvent.obtain(event);
+                cancel.setAction(android.view.MotionEvent.ACTION_CANCEL);
+                super.dispatchTouchEvent(cancel);
+                cancel.recycle();
+                chooseChat();
+                return true;
+            }
+        }else drawerTracking=false;
         if (taskPanel != null) taskPanel.touch(event);
         if (messageActions != null) messageActions.touch(event);
         return super.dispatchTouchEvent(event);

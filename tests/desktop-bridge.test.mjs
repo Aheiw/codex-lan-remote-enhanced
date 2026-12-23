@@ -53,7 +53,20 @@ test('new chat uses an authorized project directory without starting a task',asy
   let created,shown;const {bridge}=fixture([],{allowSelectedChats:true,chatCreator:{create:async options=>{created=options;return{id:'new-chat',name:options.name};},show:async id=>{shown=id;}}});t.after(()=>bridge.close());
   bridge.historyReader.threadDirectories=new Map([['active','test-project']]);await bridge.connect();
   await assert.rejects(bridge.createThread({baseThreadId:'unknown',name:'new'}),/项目/);
+  await assert.rejects(bridge.createThread({workspaceId:'D:/unknown'}),/工作区/);
   const result=await bridge.createThread({baseThreadId:'active',name:'phone chat'});assert.equal(created.cwd,'test-project');assert.equal(shown,'new-chat');assert.equal(result.id,'new-chat');assert.equal(bridge.snapshot().find(row=>row.id==='new-chat').ready,true);
+});
+
+test('new chat in an empty project resolves the desktop root and native project id',async t=>{
+  let created;
+  const {bridge}=fixture([],{allowSelectedChats:true,chatCreator:{create:async options=>{created=options;return{id:'new-chat',name:'New'};},show:async()=>{}}});
+  t.after(()=>bridge.close());
+  bridge.historyReader.workspaces=new Map([['empty',{id:'empty',nativeId:'native',name:'Empty',rootPaths:['D:/approved']}]]);
+  await bridge.connect();
+  await bridge.createThread({workspaceId:'empty',cwd:'D:/unapproved'});
+  assert.equal(created.cwd,'D:/approved');
+  assert.equal(created.projectId,'native');
+  assert.equal((await bridge.catalog()).find(row=>row.id==='new-chat').workspaceId,'empty');
 });
 
 test('sidebar reads live status only for permitted catalog rows without opening chats', async t => {

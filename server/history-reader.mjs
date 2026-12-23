@@ -42,7 +42,7 @@ export class HistoryReader {
     this.initialized = true;
   }
   request(method, params) {
-    if (!['initialize', 'thread/list', 'thread/turns/list', 'model/list', 'account/rateLimits/read'].includes(method)
+    if (!['initialize', 'project/list', 'thread/list', 'thread/turns/list', 'model/list', 'account/rateLimits/read'].includes(method)
         && !(method==='thread/read' && params?.includeTurns===false)) throw Error('历史客户端禁止该操作');
     return new Promise((resolve, reject) => {
       const id = ++this.sequence;
@@ -58,11 +58,33 @@ export class HistoryReader {
     const threads = [], seen = new Set(); let cursor;
     do {
       const value = await this.request('thread/list', { limit: 100, sourceKinds: [], sortKey: 'updated_at', ...(cursor ? {cursor} : {}) });
-      threads.push(...(value.data || []).filter(row => !row.ephemeral));
+      threads.push(...(value.data || []).filter(row => !row.ephemeral && !row.archived &&
+        !row.attachedToThreadId && !row.source?.subAgent && !['subAgent','subagent'].includes(row.source)));
       cursor=value.nextCursor;if(cursor && seen.has(cursor))throw Error('会话目录分页游标重复');if(cursor)seen.add(cursor);
     } while(cursor);
     this.threadDirectories=new Map(threads.filter(row=>typeof row.cwd==='string'&&row.cwd).map(row=>[row.id,row.cwd]));
     const sidebar=await this.sidebarReader();
+    const projects=new Map(Object.values(sidebar['local-projects']||{}).map(p=>[p.id,p]));
+    try{
+      const native=[], cursors=new Set();
+      let after;
+      do{
+        const page=await this.request('project/list',{limit:100,...(after?{cursor:after}:{})});
+        native.push(...page.data);
+        after=page.nextCursor;
+        if(after&&cursors.has(after))throw Error('项目分页游标重复');
+        cursors.add(after);
+      }while(after);
+      for(const p of native){
+        const rootPaths=p.roots?.map(r=>r.path).filter(Boolean);
+        if(!p.id||!p.name||!rootPaths?.length)continue;
+        const legacy=[...projects.values()].find(old=>!old.nativeId&&old.rootPaths?.some(root=>root.toLowerCase()===rootPaths[0].toLowerCase()));
+        const id=legacy?.id||p.id;
+        projects.set(id,{id,name:p.name,rootPaths,nativeId:p.id});
+      }
+    }catch{ /* Older app servers expose only legacy projects. */ }
+    sidebar['local-projects']=Object.fromEntries(projects);
+    this.workspaces=new Map([...projects].filter(([,p])=>p.rootPaths?.[0]));
     try{const pinned=[];let cursor;const seen=new Set();do{const page=await this.request('thread/list',{limit:100,sectionId:PINNED_SECTION_ID,sortKey:'section_position',...(cursor?{cursor}:{})});pinned.push(...(page.data||[]).map(row=>row.id));cursor=page.nextCursor;if(cursor&&seen.has(cursor))throw Error('置顶分页游标重复');if(cursor)seen.add(cursor);}while(cursor);sidebar._desktopPinnedIds=pinned;}catch{ /* Older desktop versions retain legacy pin order. */ }
     return groupThreads([...new Map(threads.map(row=>[row.id,row])).values()], sidebar);
   }

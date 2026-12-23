@@ -355,13 +355,17 @@ export class DesktopBridge extends EventEmitter {
     this.dropEntry(threadId);
     return result;
   }
-  async createThread({baseThreadId,name}){
+  async createThread({baseThreadId,workspaceId,name}){
     if(!this.allowSelectedChats||!this.chatCreator)throw Error('请先在电脑允许手机选择和新建会话');
-    const base=(await this.catalog()).find(row=>row.id===baseThreadId);if(!base)throw Error('请先选择一个已有会话作为新会话的项目');
-    const cwd=this.entries.get(baseThreadId)?.store.state?.cwd||this.historyReader?.threadDirectories?.get(baseThreadId);if(!cwd)throw Error('当前会话工作目录未就绪，请选择其他项目');
+    const rows=await this.catalog();
+    const project=this.historyReader?.workspaces?.get(workspaceId);
+    const base=project?{groupId:'project:'+project.id,groupName:project.name,groupOrder:rows.find(r=>r.groupId==='project:'+project.id)?.groupOrder??0}:rows.find(row=>row.id===baseThreadId);
+    if(!base)throw Error('项目工作区不可用，请刷新会话列表后重试');
+    const cwd=project?.rootPaths[0]||this.entries.get(baseThreadId)?.store.state?.cwd||this.historyReader?.threadDirectories?.get(baseThreadId);if(!cwd)throw Error('当前会话工作目录未就绪，请选择其他项目');
     const title=typeof name==='string'?name.trim().slice(0,80):'';
-    const created=await this.chatCreator.create({cwd,name:title,model:this.entries.get(baseThreadId)?.store.state?.latestModel});
+    const created=await this.chatCreator.create({cwd,name:title,model:this.entries.get(baseThreadId)?.store.state?.latestModel,...(project?.nativeId?{projectId:project.nativeId}:{})});
     const row={id:created.id,name:created.name,groupId:base.groupId==='pinned'?'chats':base.groupId,groupName:base.groupId==='pinned'?'其他会话':base.groupName,groupOrder:base.groupOrder,updatedAt:Date.now()/1000};
+    if(project)row.workspaceId=project.id;
     this.catalogRows.push(row);this.entries.set(created.id,{...row,createdAt:Date.now(),seenInCatalog:false,autoName:!title,writable:true,history:[],store:new ThreadState(),ready:false,consumed:new Set()});this.client?.enableThreadControl(created.id);this.catalogAt=Date.now();this.emit('changed');
     try{await this.chatCreator.show(created.id);}catch{/* Keep the created chat; never create a duplicate because opening the window failed. */}
     await this.openThread(created.id);return {id:created.id,name:created.name};

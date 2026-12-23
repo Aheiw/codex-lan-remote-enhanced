@@ -3,6 +3,21 @@ import assert from 'node:assert/strict';
 import {groupThreads} from '../server/sidebar.mjs';
 import {HistoryReader} from '../server/history-reader.mjs';
 
+test('native workspace catalog includes empty projects and excludes attached sessions without title filters',async()=>{
+  const reader=new HistoryReader('unused',{sidebarReader:async()=>({})});
+  reader.connect=async()=>{};
+  reader.request=async(method,params)=>{
+    if(method==='project/list')return {data:['a','b'].map(id=>({id,name:id,roots:[{path:'D:/'+id}]}))};
+    if(params.sectionId)return {data:[{id:'visible'}]};
+    return {data:[{id:'visible',name:'进度验收',projectId:'a'},{id:'hidden',attachedToThreadId:'visible'},
+      {id:'agent',source:{subAgent:{}}},{id:'archived',archived:true}]};
+  };
+  const rows=await reader.list();
+  assert.deepEqual(rows.map(r=>[r.id,r.workspaceId,r.groupId]),[['visible','a','pinned']]);
+  assert.deepEqual([...reader.workspaces.keys()],['a','b']);
+  assert.ok(!JSON.stringify(rows).includes('D:/'));
+});
+
 test('pinned projects stay above recent projects and retain desktop pin order',()=>{
   const state={'local-projects':{a:{id:'a',name:'A',rootPaths:['C:/a']},b:{id:'b',name:'B',rootPaths:['C:/b']},c:{id:'c',name:'C',rootPaths:['C:/c']}},'pinned-project-ids':['b','a'],'electron-persisted-atom-state':{'flat-project-sidebar-preferences-v1':{projectSortMode:'updated_at'}}};
   const rows=groupThreads([{id:'a',cwd:'C:/a',updatedAt:50},{id:'c',cwd:'C:/c',updatedAt:100},{id:'b',cwd:'C:/b',updatedAt:1}],state);
@@ -13,8 +28,28 @@ test('pinned projects stay above recent projects and retain desktop pin order',(
 test('desktop project assignments, explicit projectless chats and custom sections take precedence over cwd',()=>{
   const state={'local-projects':{p:{id:'p',name:'Research',rootPaths:['C:/work']}},'project-order':['p'],'projectless-thread-ids':['loose'],'thread-project-assignments':{assigned:{projectId:'p'}}};
   const rows=groupThreads([{id:'loose',cwd:'C:/work'},{id:'child',cwd:'C:\\work\\nested'},{id:'assigned',cwd:'D:/elsewhere'},{id:'custom',section:{id:'section',name:'Reading'}}],state);
-  assert.equal(rows.find(r=>r.id==='loose').groupId,'chats');assert.equal(rows.find(r=>r.id==='child').groupName,'Research');assert.equal(rows.find(r=>r.id==='assigned').groupId,'project:p');assert.equal(rows[0].groupName,'Reading');
+  assert.equal(rows.find(r=>r.id==='loose').groupId,'chats');assert.equal(rows.find(r=>r.id==='child').groupId,'chats');assert.equal(rows.find(r=>r.id==='assigned').groupId,'project:p');assert.equal(rows[0].groupName,'Reading');
   assert.equal(rows.some(r=>'cwd' in r||'rootPaths' in r),false);
+});
+test('desktop root matching keeps independent chats and respects migrated project ids',async()=>{
+  const {homedir}=await import('node:os');
+  const {join}=await import('node:path');
+  const host=`local:${process.env.CODEX_HOME || join(homedir(),'.codex')}`;
+  const state={
+    'local-projects':{p:{id:'p',name:'Project',rootPaths:['D:/work/','D:/second']}},
+    'app-server-project-id-by-legacy-project-id-by-host':{[host]:{p:'native'}},
+    'thread-project-assignments':{removed:{projectId:null}},
+  };
+  const rows=groupThreads([
+    {id:'root',cwd:'\\\\?\\D:\\WORK'},
+    {id:'nested',cwd:'D:/work/sub/.local'},
+    {id:'assigned',cwd:'D:/work/sub/.local',projectId:'native'},
+    {id:'removed',cwd:'D:/work',projectId:'native'},
+    {id:'unknown',cwd:'D:/work',projectId:'other'},
+    {id:'second',cwd:'D:/second',name:'验收'},
+  ],state);
+  assert.deepEqual(rows.filter(r=>r.groupId==='project:p').map(r=>r.id),['root','assigned','second']);
+  assert.deepEqual(rows.filter(r=>r.groupId==='chats').map(r=>r.id),['nested','removed','unknown']);
 });
 test('history catalog follows every page and rejects a repeated cursor',async()=>{
   const reader=new HistoryReader('unused',{sidebarReader:async()=>({})});reader.connect=async()=>{};let calls=0;

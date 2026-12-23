@@ -26,7 +26,7 @@ export class ChatCreator {
       return await handler(request);
     }finally{lines.close();child.stdin.end();const timer=setTimeout(()=>child.kill(),1000);timer.unref();fail();}
   }
-  async create({cwd,name,model}){
+  async create({cwd,name,model,projectId}){
     return this.runSession('codex_lan_create','新建会话',async request=>{
       const result=await request('thread/start',{cwd,ephemeral:false,...model?{model}:{}});const startedId=result?.thread?.id;
       if(!/^[a-f0-9-]{36}$/.test(startedId||''))throw Error('桌面返回的会话编号无效');
@@ -35,6 +35,8 @@ export class ChatCreator {
       const title=name?.trim()||'新聊天';
       try{await request('thread/name/set',{threadId:startedId,name:title});}
       catch{throw Error('新会话已创建但尚未保存，请先同步列表，避免重复创建');}
+      if(projectId)await request('thread/metadata/update',{threadId:startedId,projectId})
+        .catch(()=>{throw Error('会话已创建，项目归类失败，请刷新列表查看，勿重复创建');});
       return {id:startedId,name:title,cwd};
     });
   }

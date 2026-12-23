@@ -82,12 +82,18 @@ final class MobileState {
             nextCatalog.put(row);
         }
         String cleanName=(name==null||name.trim().isEmpty())?"新聊天":name.trim();
+        JSONArray spaces=state.optJSONArray("workspaces");
+        if(spaces!=null)for(int i=0;i<spaces.length();i++){
+            JSONObject space=spaces.getJSONObject(i);
+            if(("project:"+space.optString("id")).equals(baseThreadId))
+                base=new JSONObject().put("groupId",baseThreadId).put("groupName",space.optString("name")).put("workspaceId",space.optString("id"));
+        }
         String baseGroup=base==null?"chats":base.optString("groupId","chats");
         String groupId="pinned".equals(baseGroup)?"chats":baseGroup;
         String groupName="pinned".equals(baseGroup)?"其他会话":(base==null?"其他会话":base.optString("groupName","其他会话"));
         int groupOrder=base==null?Integer.MAX_VALUE:base.optInt("groupOrder",Integer.MAX_VALUE);
         if(!exists){
-            nextCatalog.put(new JSONObject().put("id",threadId).put("name",cleanName).put("groupId",groupId).put("groupName",groupName).put("groupOrder",groupOrder).put("updatedAt",System.currentTimeMillis()/1000.0));
+            nextCatalog.put(new JSONObject().put("id",threadId).put("name",cleanName).put("groupId",groupId).put("groupName",groupName).put("groupOrder",groupOrder).put("workspaceId",base==null?"":base.optString("workspaceId")).put("updatedAt",System.currentTimeMillis()/1000.0));
         }
         result.put("catalog",nextCatalog);
         JSONArray threads=state.optJSONArray("threads"),nextThreads=new JSONArray();
@@ -357,6 +363,7 @@ final class MobileState {
         // Keep all catalog chats; each chat retains a bounded recent-turn window.
         JSONObject result = new JSONObject().put("threads", new JSONArray(threads.values()));
         if (previous != null) result.put("selectedThreadId", previous.optString("selectedThreadId"));
+        if (previous != null) result.put("workspaces", previous.optJSONArray("workspaces"));
         if (incoming != null) result.put("version", incoming.optLong("version")).put("savedAt", System.currentTimeMillis());
         if(incoming!=null&&incoming.has("desktopVersion"))result.put("desktopVersion",incoming.optString("desktopVersion"));else if(previous!=null)result.put("desktopVersion",previous.optString("desktopVersion"));
         JSONObject connections=incoming==null?null:incoming.optJSONObject("connectionAddresses");if(connections==null&&previous!=null)connections=previous.optJSONObject("connectionAddresses");if(connections!=null)result.put("connectionAddresses",connections);

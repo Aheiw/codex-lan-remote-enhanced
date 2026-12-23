@@ -64,6 +64,13 @@ final class ChatFolders extends ListView {
     private final List<JSONObject> visible = new ArrayList<>();
     private final Set<String> headers = new HashSet<>();
     private String query = "";
+    private String workspace = "";
+
+    void workspace(String id) {
+        workspace = id;
+        rebuild(true);
+        setSelection(0);
+    }
     private String signature = "";
     private String animateGroup = "";
 
@@ -517,6 +524,7 @@ final class ChatFolders extends ListView {
         String progress = archives.label(computer);
         StringBuilder next = new StringBuilder(query).append('|').append(selected).append('|').append(progress);
         for (JSONObject row : rows) {
+            if (!workspace.isEmpty() && !workspace.equals(row.optString("workspaceId"))) continue;
             if (archives.hides(computer, row.optString("id"))) continue;
             next.append(row.optString("id"))
                 .append(row.optString("name"))
@@ -542,6 +550,7 @@ final class ChatFolders extends ListView {
         headers.clear();
         groups.clear();
         for (JSONObject row : rows) {
+            if (!workspace.isEmpty() && !workspace.equals(row.optString("workspaceId"))) continue;
             if (archives.hides(computer, row.optString("id"))) continue;
             if (!query.isEmpty()
                 && !row.optString("name").toLowerCase(Locale.ROOT).contains(query)
@@ -560,7 +569,8 @@ final class ChatFolders extends ListView {
                     .put("groupName", source.optString("groupName", "其他会话"))
                     .put("count", group.getValue().size())
                     .put("projectPinned", source.optBoolean("projectPinned"))
-                    .put("baseThreadId", groupId.startsWith("project:") ? source.optString("id") : "");
+                    .put("baseThreadId", groupId.startsWith("project:") ?
+                        (source.optString("workspaceId").isEmpty() ? source.optString("id") : groupId) : "");
                 headers.add(header.getString("id"));
                 visible.add(header);
                 if (expanded(groupId)) visible.addAll(group.getValue());
