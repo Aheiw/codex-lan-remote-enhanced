@@ -17,6 +17,10 @@ import { networkInterfaces } from 'node:os';
 import { privateV4 } from '../server/lan-access.mjs';
 import { UploadStore } from '../server/upload-store.mjs';
 import { ComputerFiles } from '../server/computer-files.mjs';
+import { runInNewContext } from 'node:vm';
+import { setTimeout as delay } from 'node:timers/promises';
+import { ModernDesktopClient } from '../server/modern-desktop.mjs';
+import createBridge from '../integrations/codexpp-live-bridge/backend.mjs';
 
 
 
@@ -39,6 +43,65 @@ class FakeBridge extends EventEmitter {
   async modelOptions(){return {models:[{model:'available',efforts:['high']}],current:{model:'available',effort:'high'}};}
   async command(id, command) { this.count++; await new Promise(resolve => setTimeout(resolve, 20)); return { accepted: true, text: command.text }; }
 }
+
+test('native plan notifications pass through the renderer, loopback bridge and paired HTTPS delta', {timeout:12000}, async t=>{
+  const root=await mkdtemp(join(tmpdir(),'lan-plan-'));
+  const id='allowed-chat';
+  await writeFile(join(root,'config.local.json'),JSON.stringify({threads:[{id}]}));
+  const backend=await createBridge({root});
+  let subscription,dispose;
+  const owner={
+    subscribe(options){subscription=options;return {onRpcBroken(){}};},
+    getConversationHistoryMetadata:()=>({requests:[]}),
+    getLoadedConversationHistory:()=>({turns:[]}),
+    async sendRequest(method){
+      if(method==='thread/read')return {thread:{id,status:{type:'active'}}};
+      if(method==='thread/turns/list')return {data:[{id:'t',status:'inProgress',items:[]}]};
+      if(method==='thread/goal/get')return {goal:null};
+      if(method==='thread/queue/list')return {data:[]};
+      throw Error('unexpected request');
+    }
+  };
+  const ctx={
+    effect(fn){dispose=fn();},
+    backend:{call:(method,args)=>backend.exchange(args)},
+    call:async()=>({})
+  };
+  const script=await readFile(new URL('../integrations/codexpp-live-bridge/renderer.js',import.meta.url),'utf8');
+  runInNewContext(script.replace('const found=await findClient();','const found=owner;'),
+    {owner,codexPlus:{extension:fn=>fn(ctx)},setTimeout,clearTimeout});
+  const bridge=new DesktopBridge([{id}],{
+    clientFactory:options=>new ModernDesktopClient({...options,descriptorPath:join(root,'secrets','live-bridge.local.json')}),
+    tokenStats:{read:async()=>[]}
+  });
+  t.after(async()=>{
+    bridge.close();
+    dispose();
+    await backend.dispose();
+    await rm(root,{recursive:true,force:true});
+  });
+  const waitUntil=async check=>{
+    for(let i=0;i<120;i++){if(check())return;await delay(25);}
+    assert.fail('desktop transition did not reach the gateway');
+  };
+  await waitUntil(()=>subscription);
+  assert.ok(subscription.methods.includes('turn/plan/updated'));
+  await bridge.connect();
+  await waitUntil(()=>bridge.snapshot()[0].historyReady);
+  const f=await fixture(t,{bridge});
+  const auth={authorization:'Bearer '+await f.pair()};
+  const read=async after=>(await f.request('GET','/v1/state?delta=1'+(after===undefined?'':`&after=${after}`),undefined,auth)).data;
+  let snapshot=await read();
+  for(const status of ['pending','inProgress','completed']){
+    const plan=[{step:'检查',status}];
+    subscription.listener({method:'turn/plan/updated',params:{threadId:id,turnId:'t',plan}});
+    await waitUntil(()=>bridge.snapshot()[0].tasks?.plan.steps?.[0]?.status===status);
+    const next=await read(snapshot.version);
+    assert.equal(next.sync,'delta');
+    assert.deepEqual(next.threads[0].tasks.plan.steps,plan);
+    snapshot=next;
+  }
+});
 
 test('desktop reload requires confirmation and a session, deduplicates and rate limits',async t=>{
   const f=await fixture(t);
@@ -100,6 +163,34 @@ test('paired stream on secondary listener sends ordered updates and closes on re
   const closed = new Promise(resolve => res.once('close',resolve));
   await f.gateway.revokeDevice(f.gateway.listDevices()[0].id);
   await closed;
+});
+
+test('reconnecting at version zero resumes tasks and a stale version gets a full repair',async t=>{
+  const f=await fixture(t);
+  f.bridge.snapshot=()=>[{id:'allowed-chat',turns:[{id:'t'}],tasks:{version:'same'}}];
+  const headers={authorization:'Bearer '+await f.pair()};
+  const first=await f.request('GET','/v1/state?delta=1',undefined,headers);
+  assert.equal(first.data.version,0);
+  async function resume(after){
+    const req=https.get({hostname:'127.0.0.1',port:f.gateway.server.address().port,
+      path:`/v1/state?delta=1&stream=1&after=${after}`,ca:certificate.toString(),headers});
+    const [res]=await once(req,'response');
+    let buffer=Buffer.alloc(0);
+    for await(const chunk of res){
+      buffer=Buffer.concat([buffer,chunk]);
+      if(buffer.length>=4&&buffer.length>=4+buffer.readUInt32BE()){
+        return JSON.parse(gunzipSync(buffer.subarray(4,4+buffer.readUInt32BE())));
+      }
+    }
+    assert.fail('no reconnect frame');
+  }
+  const resumed=await resume(first.data.version);
+  assert.equal(resumed.sync,'delta');
+  assert.equal(resumed.threads[0].tasksUnchanged,true);
+  assert.deepEqual(resumed.threads[0].turns,[]);
+  const repaired=await resume(-1);
+  assert.equal(repaired.sync,'full');
+  assert.equal(repaired.threads[0].tasks.version,'same');
 });
 
 test('a slow reader receives a single catch-up frame and idle heartbeat', {timeout:2000}, async t => {

@@ -26,6 +26,58 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class RemoteApiUploadIntegrationTest {
+    @Test public void resumedStateStreamReadsTwoFramesOnOneConnection() throws Exception {
+        Path root=Files.createTempDirectory("remote-state-");
+        ExecutorService worker=Executors.newSingleThreadExecutor();
+        Path keyPath=root.resolve("test.p12");
+        try {
+            createKeyStore(keyPath);
+            KeyStore keys=KeyStore.getInstance("PKCS12");
+            char[] password="upload-test-password".toCharArray();
+            try(InputStream input=Files.newInputStream(keyPath)){keys.load(input,password);}
+            KeyManagerFactory manager=KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            manager.init(keys,password);
+            SSLContext tls=SSLContext.getInstance("TLS");
+            tls.init(manager.getKeyManagers(),null,null);
+            String pin=hex(MessageDigest.getInstance("SHA-256").digest(keys.getCertificate("upload-test").getEncoded()));
+            try(SSLServerSocket server=(SSLServerSocket)tls.getServerSocketFactory()
+                    .createServerSocket(0,4,java.net.InetAddress.getByName("127.0.0.1"))){
+                RemoteApi api=new RemoteApi("https://127.0.0.1:"+server.getLocalPort(),pin,"test");
+                Future<?> request=worker.submit(()->{
+                    try(SSLSocket socket=(SSLSocket)server.accept()){
+                        socket.setSoTimeout(5000);
+                        InputStream input=socket.getInputStream();
+                        assertTrue(readHttpLine(input).startsWith("GET /v1/state?delta=1&stream=1&after=0 HTTP/"));
+                        while(!readHttpLine(input).isEmpty()){}
+                        var output=new java.io.DataOutputStream(socket.getOutputStream());
+                        output.writeBytes("HTTP/1.1 200 OK\r\nContent-Type: application/x-codex-state-v1\r\nConnection: close\r\n\r\n");
+                        for(int v=0;v<2;v++){
+                            var bytes=new ByteArrayOutputStream();
+                            try(var gzip=new java.util.zip.GZIPOutputStream(bytes)){
+                                gzip.write(new JSONObject().put("sync","delta").put("baseVersion",v).put("version",v+1)
+                                    .toString().getBytes(StandardCharsets.UTF_8));
+                            }
+                            output.writeInt(bytes.size());
+                            output.write(bytes.toByteArray());
+                        }
+                        output.flush();
+                    }
+                    return null;
+                });
+                try {
+                    assertEquals(1,api.readState("0",true).getInt("version"));
+                    assertTrue(api.streaming());
+                    assertEquals(2,api.readState("1",false).getInt("version"));
+                }finally{api.cancel();}
+                request.get(5,TimeUnit.SECONDS);
+            }
+        }finally{
+            worker.shutdownNow();
+            Files.deleteIfExists(keyPath);
+            Files.deleteIfExists(root);
+        }
+    }
+
     @Test public void cancellingUnusedPairingReleasesOnlyTheNewSessionOverPinnedTls() throws Exception {
         Path root=Files.createTempDirectory("remote-pairing-");
         try {

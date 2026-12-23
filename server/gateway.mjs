@@ -437,9 +437,8 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         if (url.searchParams.get('stream') === '1' && url.searchParams.get('delta') === '1') {
           streams.get(sessionHash)?.stop();
           const requestedAfter = url.searchParams.get('after') || '';
-          const seeded = requestedAfter && syncWindows.get(sessionHash)?.version === requestedAfter
-            ? syncWindows.get(sessionHash)
-            : undefined;
+          const cached = syncWindows.get(sessionHash);
+          const seeded = cached && String(cached.version) === requestedAfter ? cached : undefined;
           const stream = streamState(response, previous => {
             const threads = prioritizeThreads(bridge.snapshot(), selections.get(sessionHash));
             const baseline = previous || seeded;

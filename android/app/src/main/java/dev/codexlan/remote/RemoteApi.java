@@ -456,7 +456,8 @@ final class RemoteApi {
             InputStream input = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
             if (input == null) throw new Exception("电脑未返回数据（" + status + "）");
             requestStage = "read";
-            if (status == 200 && path.equals("/v1/state?delta=1&stream=1")
+            if (status == 200 && (path.equals("/v1/state?delta=1&stream=1")
+                    || path.startsWith("/v1/state?delta=1&stream=1&after="))
                     && "application/x-codex-state-v1".equals(connection.getContentType())) {
                 frames = new java.io.DataInputStream(input);
                 JSONObject first = readFrame(frames);
