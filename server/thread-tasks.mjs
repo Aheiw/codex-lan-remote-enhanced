@@ -3,6 +3,31 @@ import {createHash} from 'node:crypto';
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0,24);
 const text = (value,limit=8000) => typeof value==='string' ? value.slice(0,limit) : '';
 
+// Some desktop builds advertise plan events but provide no update_plan tool.
+// Only use explicit, completed assistant reports in a phone-confirmed turn.
+const progressRequest='如无原生计划工具，请在开始、调整和结束时单独回复完整的「执行进度」清单，每行用「待执行」「执行中」或「已完成」加空格和步骤名，如实汇报。';
+export function planInstruction(body){
+  return `${body.trim()}\n\n${progressRequest}`;
+}
+function readReport(message,streaming){
+  let steps,latest,fence=false;
+  for(const raw of message.split(/\r?\n/)){
+    const line=raw.trim().replaceAll('**','');
+    if(/^(?:```|~~~)/.test(line)){fence=!fence;steps=undefined;continue;}
+    if(fence)continue;
+    if(/^(?:#{1,4} )?执行进度[：:]?$/.test(line)){steps=[];continue;}
+    if(!steps)continue;
+    if(!line){
+      if(steps.length){latest=steps;steps=undefined;}
+      continue;
+    }
+    const match=/^(?:[-*] |\d+[.)、] *)?[「【]?(待执行|执行中|已完成)[」】]?[：: ]+(.{1,1000})$/.exec(line);
+    if(!match||!match[2].trim()||steps.length>=100){steps=undefined;continue;}
+    steps.push({step:match[2].trim(),status:({待执行:'pending',执行中:'inProgress',已完成:'completed'})[match[1]]});
+  }
+  return !streaming&&steps?.length?steps:latest;
+}
+
 export function taskEvent(state,method,params) {
   if(state.id&&params.threadId&&state.id!==params.threadId)return false;
   switch(method) {
@@ -51,7 +76,16 @@ export function projectTasks(state) {
   const agents=new Map();
   let plan={},compaction=state.compaction;
   for(const turn of state.turns){
+    let requested,reported;
     for(const item of turn.items||[]){
+      if(item.type==='userMessage'){
+        const input=item.content?.find(part=>part.type==='text'&&part.text?.endsWith(progressRequest));
+        if(input)requested=input.text.slice(0,-progressRequest.length).trim().replace(/^请(?:按以下计划执行，并同步步骤进度。|根据以下修改调整当前任务，先更新实际执行计划，再继续。)\s*/,'');
+      }
+      if(requested&&item.type==='agentMessage'&&item.text?.includes('执行进度')){
+        const steps=readReport(item.text,item.status==='inProgress'&&turn.status==='inProgress');
+        if(steps)reported={body:requested,steps};
+      }
       if(item.type==='plan')plan={turnId:turn.turnId,body:item.text||'',streaming:turn.status==='inProgress',
         awaitingApproval:turn===state.turns.at(-1)&&turn.status==='completed'};
       if(item.type==='contextCompaction'&&!state.compaction)compaction={turnId:turn.turnId,status:item.status||turn.status};
@@ -59,7 +93,7 @@ export function projectTasks(state) {
       for(const id of item.receiverThreadIds||[]){
         if(id===state.id)continue;
         const current=item.agentsStates?.[id]||{};
-        const agent=agents.get(id)||{id,name:current.agentNickname||current.name||`子代理 ${agents.size+1}`,task:'',records:[]};
+        const agent=agents.get(id)||{id,name:state.agentNames?.get(id)||current.agentNickname||current.name||`子代理 ${agents.size+1}`,task:'',records:[]};
         if(item.prompt&&(!agent.task||item.tool==='spawnAgent'))agent.task=text(item.prompt);
         agent.status=current.status||agent.status||(item.status==='failed'?'errored':'pendingInit');
         if(current.message)agent.result=text(current.message);
@@ -69,8 +103,10 @@ export function projectTasks(state) {
       }
     }
     if(state.progress?.turnId===turn.turnId) {
-      if(plan.turnId!==turn.turnId)plan={};
+      if(plan.turnId!==turn.turnId)plan=requested?{body:requested}:{};
       Object.assign(plan,state.progress);
+    }else if(reported){
+      plan={turnId:turn.turnId,...reported,explanation:'来自电脑端的执行进度回复'};
     }
   }
   for(const [id,update] of state.agentUpdates||[]){

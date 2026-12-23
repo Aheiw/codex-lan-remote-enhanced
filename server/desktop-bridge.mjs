@@ -9,7 +9,7 @@ import { TokenStatsReader, parseModelSetting, isRouteId } from './token-stats.mj
 import { ProviderBalanceReader } from './provider-balance.mjs';
 import { CodexXPromptStore } from './codexx-prompts.mjs';
 import { randomUUID } from 'node:crypto';
-import { projectTasks } from './thread-tasks.mjs';
+import { planInstruction, projectTasks } from './thread-tasks.mjs';
 
 export class DesktopBridge extends EventEmitter {
   constructor(threads, { clientFactory = options => createDesktopClient(options), historyReader,backgroundHistoryReader=historyReader, allowSelectedChats = false,chatCreator, tokenStats, promptStore, providerCachePath, balances } = {}) {
@@ -767,8 +767,9 @@ export class DesktopBridge extends EventEmitter {
       if(command.op==='plan-apply'){
         if(tasks.plan.version!==command.version||tasks.plan.streaming)throw Error('计划有更新，请核对后再提交');
         if((active?.turnId||'')!==command.turnId)throw Error('任务状态已变化，请重新确认');
-        if(active)await this.client.steerTurn(threadId,command.text,{ownerId:entry.owner});
-        else await this.client.startTurn(threadId,command.text,{mode:'default'});
+        const text=planInstruction(command.text);
+        if(active)await this.client.steerTurn(threadId,text,{ownerId:entry.owner});
+        else await this.client.startTurn(threadId,text,{mode:'default'});
         return {accepted:true,steered:!!active};
       }
       if(command.op==='compact'){

@@ -42,7 +42,8 @@ export class HistoryReader {
     this.initialized = true;
   }
   request(method, params) {
-    if (!['initialize', 'thread/list', 'thread/turns/list', 'model/list', 'account/rateLimits/read'].includes(method)) throw Error('历史客户端禁止该操作');
+    if (!['initialize', 'thread/list', 'thread/turns/list', 'model/list', 'account/rateLimits/read'].includes(method)
+        && !(method==='thread/read' && params?.includeTurns===false)) throw Error('历史客户端禁止该操作');
     return new Promise((resolve, reject) => {
       const id = ++this.sequence;
       const timer = setTimeout(() => { this.pending.delete(id); reject(Error('历史读取超时')); }, 15000);
@@ -102,6 +103,20 @@ export class HistoryReader {
     await this.connect();
     const value = await this.request('thread/turns/list', { threadId, limit, sortDirection: 'desc', itemsView: 'full' });
     return value.data || [];
+  }
+  async childSummary(parentId,threadId,restoreResult) {
+    await this.connect();
+    const {thread}=await this.request('thread/read',{threadId,includeTurns:false});
+    const spawn=thread?.source?.subAgent?.thread_spawn;
+    if(thread?.id!==threadId||(thread.parentThreadId??spawn?.parent_thread_id)!==parentId)return null;
+    const name=String(thread.agentNickname||spawn?.agent_nickname||'').trim().slice(0,128);
+    if(!restoreResult)return {name};
+    // A spawn can be the last recorded parent event when the phone missed completion.
+    const [last]=await this.rawTurns(threadId,1).catch(()=>[]);
+    const status=last?.status?.type||last?.status;
+    if(!['completed','failed','interrupted'].includes(status))return {name};
+    const message=last.items?.findLast(item=>item.type==='agentMessage')?.text;
+    return {name,status,message};
   }
   async turns(threadId, {limit=50} = {}) {
     const data = await this.rawTurns(threadId,limit);

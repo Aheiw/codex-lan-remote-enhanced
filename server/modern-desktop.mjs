@@ -8,7 +8,7 @@ import {DesktopIpcClient,DEFAULT_PIPE} from './desktop-ipc.mjs';
 import {visibleSummary} from './turn-timeline.mjs';
 import {attachmentInput} from './attachment-input.mjs';
 import {taskFailureDetail} from './task-failure.mjs';
-import {taskEvent,goalChange} from './thread-tasks.mjs';
+import {taskEvent,goalChange,projectTasks} from './thread-tasks.mjs';
 
 export function createDesktopClient(options) {
   return existsSync(DEFAULT_PIPE) ? new DesktopIpcClient(options) : new ModernDesktopClient(options);
@@ -96,7 +96,7 @@ export function applyNativeEvent(state,method,params) {
     const index=turn.items.findIndex(row=>row.id===params.item.id);
     const next = { ...params.item };
     if(method==='item/started'&&index>=0&&turn.items[index].status==='completed')return false;
-    if(next.type==='plan')next.status=method==='item/completed'?'completed':'inProgress';
+    if(next.type==='plan'||next.type==='agentMessage')next.status=method==='item/completed'?'completed':'inProgress';
     if(next.type==='contextCompaction')state.compaction={turnId,status:next.status||(method==='item/started'?'inProgress':'completed')};
     if(next.type==='collabAgentToolCall')for(const id of Object.keys(next.agentsStates||{}))state.agentUpdates?.delete(id);
     if (Number.isSafeInteger(params.startedAtMs) && params.startedAtMs > 0) next.startedAtMs = params.startedAtMs;
@@ -318,6 +318,9 @@ export class ModernDesktopClient extends EventEmitter {
       return false;
     }
     const applied=applyNativeEvent(state,method,params);
+    if(applied&&this.tasksAvailable&&method==='item/completed'&&params.item?.type==='collabAgentToolCall'){
+      void this.readChildren(id,state,false);
+    }
     if(applied && (method.startsWith('item/')||method.startsWith('turn/')))state.timelineEpoch=(state.timelineEpoch||0)+1;
     if(this.tasksAvailable && (method==='thread/status/changed'||method==='serverRequest/resolved')){
       void this.readTaskState(id,state).catch(()=>{});
@@ -454,7 +457,10 @@ export class ModernDesktopClient extends EventEmitter {
       }
       state.turns=loaded.slice(-50);
       state.canonicalWindow=true;
-      if(this.tasksAvailable)void this.readTaskState(id,state).catch(()=>{});
+      if(this.tasksAvailable){
+        void this.readTaskState(id,state).catch(()=>{});
+        void this.readChildren(id,state,true);
+      }
       state.latestThreadSettings=this.settings.get(id)||state.latestThreadSettings;
       // A native roundtrip completed against the desktop-owned app-server.
       this.publish(id);
@@ -539,6 +545,37 @@ export class ModernDesktopClient extends EventEmitter {
     const actual=this.settings.get(id);const state=this.states.get(id);
     if(state){state.latestThreadSettings=actual;state.latestModel=actual?.model;this.publish(id);}
     return{applied:actual?.model===model&&actual?.reasoningEffort===effort};
+  }
+  async readChildren(id,state,restore){
+    if(!this.historyReader?.childSummary)return;
+    const agents=projectTasks(state).tasks.agents;
+    if(!agents.length)return;
+    const names=state.agentNames??=new Map();
+    const pending=this.childReads??=new WeakMap();
+    if(!pending.has(state))pending.set(state,new Set());
+    const reading=pending.get(state);
+    const wanted=new Set(agents.map(a=>a.id));
+    for(const key of names.keys())if(!wanted.has(key))names.delete(key);
+    // Background reads never hold up the first snapshot or run on every text delta.
+    let changed=false;
+    for(const agent of agents.reverse()){
+      if(this.states.get(id)!==state)return;
+      const child=agent.id;
+      const recover=restore&&['pendingInit','running'].includes(agent.status);
+      if(reading.has(child)||(!recover&&names.has(child)))continue;
+      reading.add(child);
+      const epoch=state.timelineEpoch,update=state.agentUpdates?.get(child);
+      try{
+        const info=await this.historyReader.childSummary(id,child,recover);
+        if(this.states.get(id)!==state)return;
+        if(info?.name&&names.get(child)!==info.name){names.set(child,info.name);changed=true;}
+        if(recover&&info?.status&&state.timelineEpoch===epoch&&state.agentUpdates?.get(child)===update){
+          changed=taskEvent(state,'lan/agent',{id:child,status:info.status,message:info.message})||changed;
+        }
+      }catch{/* A freshly spawned child may not have a persisted thread yet. */}
+      finally{reading.delete(child);}
+    }
+    if(changed&&this.states.get(id)===state)this.publish(id);
   }
   async readTaskState(id,state){
     const epoch=state.taskRead=(state.taskRead||0)+1;

@@ -6,7 +6,7 @@ import {join} from 'node:path';
 import {DesktopBridge} from '../server/desktop-bridge.mjs';
 import {HistoryReader} from '../server/history-reader.mjs';
 import {applyNativeEvent,ModernDesktopClient} from '../server/modern-desktop.mjs';
-import {projectTasks,goalChange} from '../server/thread-tasks.mjs';
+import {projectTasks,goalChange,planInstruction} from '../server/thread-tasks.mjs';
 import {prioritizeThreads,mobileStateWindow} from '../server/state-sync.mjs';
 import createBridge from '../integrations/codexpp-live-bridge/backend.mjs';
 
@@ -105,6 +105,77 @@ test('only children of the selected conversation have records and idle frames om
   assert.equal(next.payload.threads[0].tasksUnchanged,true);
   assert.equal(next.payload.threads[0].tasks,undefined);
   assert.equal(mobileStateWindow(rows,first.baseline,3,'0').payload.threads[0].tasks.version,projected.version);
+});
+
+test('phone execution reports use the latest full block, never overwrite native progress or infer completion',()=>{
+  const state=fresh(),items=state.turns[0].items;
+  const progress='**执行进度**\n执行中 第一步\n待执行 第二步\n\n';
+  items.push({type:'agentMessage',text:progress});
+  assert.equal(tasks(state).plan.steps,undefined);
+  items.push({type:'userMessage',content:[{type:'text',text:planInstruction('请按以下计划执行，并同步步骤进度。\n\n测试')} ]});
+  items.push({type:'agentMessage',text:'```\n'+progress+'```'});
+  assert.equal(tasks(state).plan.steps,undefined);
+  applyNativeEvent(state,'item/started',{turnId:'t',item:{id:'a',type:'agentMessage',text:''}});
+  const delta=text=>applyNativeEvent(state,'item/agentMessage/delta',{turnId:'t',itemId:'a',delta:text});
+  delta(progress+'内容\n\n执行进度\n已完成 第一');
+  assert.deepEqual(tasks(state).plan.steps.map(s=>s.status),['inProgress','pending']);
+  delta('步\n执行中 第二步\n\n');
+  assert.deepEqual(tasks(state).plan.steps.map(s=>s.status),['completed','inProgress']);
+  assert.equal(tasks(state).plan.body,'测试');
+  state.turns[0].status='completed';
+  assert.equal(tasks(state).plan.steps[1].status,'inProgress');
+  applyNativeEvent(state,'turn/plan/updated',{turnId:'t',plan:[{step:'原生',status:'pending'}]});
+  assert.equal(tasks(state).plan.steps[0].step,'原生');
+});
+
+test('child summaries use read-only metadata, enforce parent identity and recover missed results',async t=>{
+  const reader=new HistoryReader();
+  reader.connect=async()=>{};
+  const calls=[];
+  reader.request=async(method,params)=>{
+    calls.push(method);
+    if(method==='thread/read'){
+      assert.equal(params.includeTurns,false);
+      return {thread:{id:params.threadId,agentNickname:'Parfit',parentThreadId:'main'}};
+    }
+    assert.equal(method,'thread/turns/list');
+    assert.equal(params.limit,1);
+    return {data:[{status:'completed',items:[{type:'agentMessage',text:'BETA'}]}]};
+  };
+  assert.equal(await reader.childSummary('other','b',true),null);
+  assert.deepEqual(calls,['thread/read']);
+  const client=new ModernDesktopClient({historyReader:reader});
+  t.after(()=>client.close());
+  const state=fresh();
+  client.states.set('main',state);
+  state.turns[0].items.push({type:'collabAgentToolCall',senderThreadId:'main',receiverThreadIds:['b'],
+    agentsStates:{b:{status:'pendingInit'}}});
+  await client.readChildren('main',state,true);
+  const [agent]=tasks(state).agents;
+  assert.deepEqual([agent.name,agent.status,agent.result],['Parfit','completed','BETA']);
+  await client.readChildren('main',state,true);
+  assert.deepEqual(calls,['thread/read','thread/read','thread/turns/list']);
+});
+
+test('a late child lookup never replaces live status or a newly selected state',async t=>{
+  let resolve;
+  const client=new ModernDesktopClient({historyReader:{childSummary:()=>new Promise(r=>{resolve=r;})}});
+  t.after(()=>client.close());
+  const state=fresh();
+  client.states.set('main',state);
+  state.turns[0].items.push({type:'collabAgentToolCall',senderThreadId:'main',receiverThreadIds:['a']});
+  const loading=client.readChildren('main',state,true);
+  applyNativeEvent(state,'lan/agent',{id:'a',status:'inProgress'});
+  resolve({name:'Beauvoir',status:'completed',message:'old'});
+  await loading;
+  assert.equal(tasks(state).agents[0].status,'running');
+  assert.equal(tasks(state).agents[0].result,undefined);
+  const later=client.readChildren('main',state,true);
+  client.states.set('main',fresh());
+  resolve({name:'wrong',status:'completed',message:'late'});
+  await later;
+  assert.equal(tasks(state).agents[0].name,'Beauvoir');
+  assert.deepEqual(tasks(client.states.get('main')).agents,[]);
 });
 
 test('plan adjustments steer only a matching active turn, idle confirmations start default mode',async t=>{
