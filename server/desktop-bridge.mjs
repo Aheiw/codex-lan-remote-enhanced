@@ -9,7 +9,7 @@ import { TokenStatsReader, parseModelSetting, isRouteId } from './token-stats.mj
 import { ProviderBalanceReader } from './provider-balance.mjs';
 import { CodexXPromptStore } from './codexx-prompts.mjs';
 import { randomUUID } from 'node:crypto';
-import { planInstruction, projectTasks } from './thread-tasks.mjs';
+import { projectTasks } from './thread-tasks.mjs';
 
 export class DesktopBridge extends EventEmitter {
   constructor(threads, { clientFactory = options => createDesktopClient(options), historyReader,backgroundHistoryReader=historyReader, allowSelectedChats = false,chatCreator, tokenStats, promptStore, providerCachePath, balances } = {}) {
@@ -755,6 +755,14 @@ export class DesktopBridge extends EventEmitter {
     if (!entry.writable) throw new Error('此聊天仅允许读取，请在电脑授权后操作');
     const state = entry.store.state;
     const active = activeTurn(state);
+    if(command.op==='access'){
+      if(!this.client.updateAccess)throw Error('请更新电脑端插件');
+      if(active)throw Error('请等待当前任务完成再更改权限');
+      const previous=state.latestThreadSettings?.sandboxPolicy?.type??state.accessMode;
+      if(!previous||previous!==command.previousMode)throw Error('电脑权限已变化，请重新选择');
+      await this.client.updateAccess(threadId,command.accessMode);
+      return {accepted:true};
+    }
     if(['goal-set','goal-clear','fork','compact','agent-records','plan-apply'].includes(command.op)||command.mode){
       if(!this.client.tasksAvailable)throw Error('请升级电脑端插件和实时兼容桥');
       const {tasks,agents}=projectTasks(state);
@@ -779,7 +787,10 @@ export class DesktopBridge extends EventEmitter {
         const key=JSON.stringify([tasks.plan.version,active?.turnId||'']);
         if(entry.appliedPlan===key)throw Error('这份计划已提交，请等待电脑更新');
         if(!active&&tasks.plan.body&&!tasks.plan.awaitingApproval)throw Error('计划已过期，请核对最新会话');
-        const text=planInstruction(command.text);
+        const native=!active&&command.confirmOriginal===true;
+        if(native&&!tasks.plan.awaitingApproval)throw Error('没有待确认的计划');
+        const text=native?'Please implement the plan.':command.editedPlan===true&&!active
+          ?`PLEASE IMPLEMENT THIS PLAN:\n${command.text.trim()}`:command.text.trim();
         if(active)await this.client.steerTurn(threadId,text,{ownerId:entry.owner});
         else await this.client.startTurn(threadId,text,{mode:'default',expectedPlanTurn:tasks.plan.turnId});
         entry.appliedPlan=key;

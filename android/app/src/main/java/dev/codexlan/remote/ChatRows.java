@@ -30,6 +30,7 @@ final class ChatRows {
     }
     static String userText(String value){
         String text=stripAmbient(value),wrapper=text.trim();
+        if("Please implement the plan.".equals(wrapper))return "是，实施此计划";
         if(wrapper.startsWith("# Files mentioned by the user:")||wrapper.startsWith("# Files pasted by the user:")){
             text=wrapper;
             java.util.regex.Matcher request=MY_REQUEST_HEADER.matcher(text);
@@ -251,7 +252,8 @@ final class ChatRows {
                     }
                     rows.add(new Row(prefix+"tool:"+item.optString("id", String.valueOf(j)), "tool", tool));
                 } else if("plan".equals(type)&&!item.optString("text").trim().isEmpty()){
-                    rows.add(new Row(prefix+"plan:"+item.optString("id",String.valueOf(j)),"plan",item));
+                    rows.add(new Row(prefix+"plan:"+item.optString("id",String.valueOf(j)),"plan",
+                        MobileState.copyFields(item).put("streaming","inProgress".equals(turn.optString("status")))));
                 } else if(("user".equals(type)||"message".equals(type))&&(!item.optString("text").isEmpty()||item.optJSONArray("files")!=null&&item.optJSONArray("files").length()>0)) {
                     JSONObject display=item;
                     boolean finalFiles="completed".equals(turn.optString("status"))&&("final_answer".equals(item.optString("phase"))||j==lastMessage&&!"commentary".equals(item.optString("phase")));

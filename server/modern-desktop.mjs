@@ -562,6 +562,24 @@ export class ModernDesktopClient extends EventEmitter {
     return {loaded:true};
   }
   async readModelSettings(id){return this.settings.get(id)||{};}
+  async updateAccess(id,type){
+    this.guard(id);
+    if(!['readOnly','workspaceWrite','dangerFullAccess'].includes(type))throw Error('无效权限');
+    const permissions={readOnly:':read-only',workspaceWrite:':workspace',dangerFullAccess:':danger-full-access'}[type];
+    const approvalPolicy=type==='dangerFullAccess'?'never':'on-request';
+    await this.rpc('thread/settings/update',{threadId:id,permissions,approvalPolicy,approvalsReviewer:'user'});
+    const result=await this.rpc('thread/read',{threadId:id,includeTurns:false});
+    const state=this.states.get(id);
+    this.captureSettings(id,result);
+    for(let i=0;i<20&&state?.latestThreadSettings?.sandboxPolicy?.type!==type;i++)
+      await new Promise(resolve=>setTimeout(resolve,50));
+    const actual=result.threadSettings??result.settings??state?.latestThreadSettings;
+    if((actual?.sandboxPolicy?.type??result.accessMode)!==type||actual?.approvalPolicy!==approvalPolicy)
+      throw Error('电脑未确认所选权限，请刷新核对');
+    state.latestThreadSettings=actual;
+    state.accessMode=type;
+    this.publish(id);
+  }
   async updateModelSettings(id,model,effort,{serviceTier}={}){
     this.guard(id);
     await this.rpc('thread/settings/update',{threadId:id,model,effort,...serviceTier===undefined?{}:{serviceTier:serviceTier==='default'?null:serviceTier}});
@@ -653,7 +671,10 @@ export class ModernDesktopClient extends EventEmitter {
   async startTurn(id,text,{attachments=[],input,mode,expectedPlanTurn}={}){
     this.guard(id);
     const params={threadId:id,input:Array.isArray(input)&&input.length?input:attachmentInput(text,attachments)};
-    if(expectedPlanTurn)params.expectedPlanTurn=expectedPlanTurn;
+    if(expectedPlanTurn){
+      params.expectedPlanTurn=expectedPlanTurn;
+      params.turnTrigger='plan_implementation';
+    }
     if(mode){
       if(!this.tasksAvailable)throw Error('请升级电脑端插件和实时兼容桥');
       const settings=this.settings.get(id);

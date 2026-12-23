@@ -7,6 +7,22 @@ import static org.junit.Assert.*;
 import static dev.codexlan.remote.TaskPanel.fields;
 
 public class TaskPanelTest {
+    @Test public void nativeApprovalUsesCompactChineseLabel(){
+        assertEquals("是，实施此计划",ChatRows.userText("Please implement the plan."));
+        assertEquals("Please implement the plan. Details",ChatRows.userText("Please implement the plan. Details"));
+    }
+    @Test public void dynamicTabsCoverEveryCombinationAndPartialUpdates()throws Exception{
+        for(int mask=0;mask<8;mask++){
+            JSONObject tasks=fields("agents",new JSONArray(),"plan",fields("version","empty"));
+            if((mask&1)!=0)tasks.getJSONArray("agents").put(fields("status","completed"));
+            if((mask&2)!=0)tasks.put("plan",fields("body","plan"));
+            if((mask&4)!=0)tasks.put("goal",fields("objective","goal"));
+            assertEquals(mask,TaskPanel.tabMask(tasks));
+            assertEquals(mask,TaskPanel.tabMask(TaskPanel.mergeTasks(tasks,fields("goalReady",false))));
+            assertEquals(mask&3,TaskPanel.tabMask(TaskPanel.mergeTasks(tasks,fields("goalReady",true,"goal",JSONObject.NULL))));
+        }
+        assertEquals(2,TaskPanel.tabMask(fields("plan",fields("steps",new JSONArray().put(fields("status","completed"))))));
+    }
     @Test public void staleCacheDoesNotAnchorTheListAheadOfEveryPage()throws Exception{
         JSONObject live=fields("id","chat","turns",new JSONArray().put(fields("id","stale")).put(fields("id","tip","status","completed")),
             "recentTurnOrder",new JSONArray().put("tip"));

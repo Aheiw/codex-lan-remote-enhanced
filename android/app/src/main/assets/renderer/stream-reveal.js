@@ -47,7 +47,8 @@
   function finish(){if(!frame&&segments.length===0&&blocks.length===0)return;if(frame)cancelAnimationFrame(frame);frame=0;tickCallback=null;pacer.shown=pacer.total;paint(total);clean();changed();}
   function update(content,source,streaming,onHeight,restored=false){
     const now=performance.now(),continuing=!!previous&&(live||streaming)&&source.startsWith(previous);
-    const instant=!continuing&&(restored||!streaming||source.length>500)||root.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    // Corrections and Markdown normalization must not replay the whole reveal.
+    const instant=!continuing&&(!!previous||restored||!streaming||source.length>500)||root.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     cancel();changed=onHeight;total=0;
     function collect(node){
       if(node.nodeType===3){if(!node.data)return;const characters=Array.from(node.data),front=document.createTextNode('');node.replaceWith(front);segments.push({characters,length:characters.length,front,visible:0});total+=characters.length;return;}

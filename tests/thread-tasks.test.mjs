@@ -23,13 +23,39 @@ test('concurrent confirmations start one turn and preserve historical proposal c
   const {turnTimeline}=await import('../server/turn-timeline.mjs');
   assert.deepEqual(turnTimeline(state.turns[0].items),[{type:'plan',id:'p',text:'# proposal'}]);
   const calls=[];
-  bridge.client={initialized:true,tasksAvailable:true,close(){},startTurn(id,text,options){calls.push(options.expectedPlanTurn);}};
-  const submit=()=>bridge.command('main',{op:'plan-apply',turnId:'',version:tasks(state).plan.version,text:'go'});
+  bridge.client={initialized:true,tasksAvailable:true,close(){},startTurn(id,text,options){calls.push([options.expectedPlanTurn,text]);}};
+  const submit=()=>bridge.command('main',{op:'plan-apply',turnId:'',version:tasks(state).plan.version,text:'go',confirmOriginal:true});
   const results=await Promise.allSettled([submit(),submit()]);
-  assert.deepEqual(calls,['t']);
+  assert.deepEqual(calls,[['t','Please implement the plan.']]);
   assert.match(results[1].reason.message,/已提交/);
   state.turns.push({turnId:'later',status:'completed',items:[]});
   await assert.rejects(submit(),/过期/);
+});
+
+test('desktop approval uses the native trigger and verified permission profiles',async t=>{
+  const client=new ModernDesktopClient({controlThreadIds:['main']});
+  t.after(()=>client.close());
+  client.tasksAvailable=true;
+  const state=fresh();
+  client.states.set('main',state);
+  client.settings.set('main',{model:'test'});
+  const calls=[];
+  client.rpc=async(method,params)=>{calls.push({method,params});return {};};
+  await client.startTurn('main','Please implement the plan.',{mode:'default',expectedPlanTurn:'t'});
+  assert.equal(calls[0].params.turnTrigger,'plan_implementation');
+  assert.equal(calls[0].params.collaborationMode.mode,'default');
+  await assert.rejects(client.updateAccess('main','invalid'),/无效/);
+  for(const [type,permissions,approvalPolicy] of [['readOnly',':read-only','on-request'],['workspaceWrite',':workspace','on-request'],['dangerFullAccess',':danger-full-access','never']]){
+    client.rpc=async(method,params)=>{
+      if(method==='thread/settings/update'){
+        assert.deepEqual(params,{threadId:'main',permissions,approvalPolicy,approvalsReviewer:'user'});
+        state.latestThreadSettings={sandboxPolicy:{type},approvalPolicy};
+      }
+      return {};
+    };
+    await client.updateAccess('main',type);
+    assert.equal(state.accessMode,type);
+  }
 });
 
 test('foreground history uses native opaque cursors without waiting for catalog or metrics',async t=>{

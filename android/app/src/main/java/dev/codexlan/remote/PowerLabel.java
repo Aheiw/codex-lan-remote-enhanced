@@ -61,8 +61,8 @@ final class PowerLabel extends TextView {
         if (width > 0 && getPaint().measureText(name + gap + level + suffix) > width) {
             suffix = "";
             gap = level.isEmpty() ? "" : " ";
-            if (!level.isEmpty() && getPaint().measureText(name + gap + level) > width) gap = "\n";
-            visible = TextUtils.ellipsize(name, getPaint(), width, TextUtils.TruncateAt.MIDDLE).toString();
+            float available=Math.max(0,width-getPaint().measureText(gap+level));
+            visible = TextUtils.ellipsize(name, getPaint(), available, TextUtils.TruncateAt.MIDDLE).toString();
         }
         String prefix = visible.isEmpty() ? "" : visible + gap;
         String text = prefix + level + suffix;

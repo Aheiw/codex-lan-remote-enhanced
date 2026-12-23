@@ -7,9 +7,18 @@ import android.graphics.drawable.GradientDrawable;
 import android.view.*;
 import android.widget.*;
 
-final class PlanCard {
-    static View create(UiKit ui,String text){
-        LinearLayout card=ui.vertical();
+final class PlanCard extends LinearLayout {
+    private String text;
+    private final RichMessageView renderer;
+    void update(String value,boolean streaming){
+        text=value;
+        renderer.setMarkdown(value,streaming);
+    }
+    PlanCard(UiKit ui,String initial,boolean streaming,boolean expanded,java.util.function.Consumer<Boolean> onExpand){
+        super(ui.activity);
+        setOrientation(VERTICAL);
+        text=initial;
+        LinearLayout card=this;
         int paper=ui.palette.dark?0xff242424:Color.WHITE;
         GradientDrawable outline=ui.rounded(paper,8);
         outline.setStroke(1,ui.palette.dark?0xff505050:0xffdadada);
@@ -46,19 +55,24 @@ final class PlanCard {
         for(Button b:new Button[]{save,copy,full})bar.addView(b,new LinearLayout.LayoutParams(ui.dp(44),ui.dp(44)));
         card.addView(bar);
         LinearLayout body=ui.vertical();
-        MessageBody.add(ui.activity,body,text,ui.foreground,ui.muted);
+        renderer=new RichMessageView(ui.activity,text);
+        body.addView(renderer);
+        renderer.setMarkdown(text,streaming);
         FrameLayout preview=new FrameLayout(ui.activity){
             @Override protected void onMeasure(int width,int height){
                 super.onMeasure(width,MeasureSpec.makeMeasureSpec(0,MeasureSpec.UNSPECIFIED));
                 if(!isSelected())setMeasuredDimension(getMeasuredWidth(),Math.min(getMeasuredHeight(),ui.dp(148)));
             }
         };
+        preview.setSelected(expanded);
         preview.addView(body,new FrameLayout.LayoutParams(-1,-2));
         View fade=new View(ui.activity);
         fade.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,new int[]{paper&0xffffff,paper}));
         preview.addView(fade,new FrameLayout.LayoutParams(-1,ui.dp(34),Gravity.BOTTOM));
         card.addView(preview);
-        TextView more=ui.text("展开全文",13,ui.muted);
+        TextView more=ui.text(expanded?"收起":"展开全文",13,ui.muted);
+        more.setVisibility(GONE);
+        fade.setVisibility(GONE);
         more.setTextIsSelectable(false);
         more.setGravity(Gravity.CENTER);
         more.setMinHeight(ui.dp(36));
@@ -72,10 +86,10 @@ final class PlanCard {
         body.addOnLayoutChangeListener((v,l,t,r,b,x,y,z,w)->layout.run());
         more.setOnClickListener(v->{
             preview.setSelected(!preview.isSelected());
+            onExpand.accept(preview.isSelected());
             more.setText(preview.isSelected()?"收起":"展开全文");
             preview.requestLayout();
             layout.run();
         });
-        return card;
     }
 }

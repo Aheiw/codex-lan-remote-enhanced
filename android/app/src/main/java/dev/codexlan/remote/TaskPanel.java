@@ -37,15 +37,20 @@ final class TaskPanel {
     private final Button button;
     private String key="", threadId="", signature="", editingVersion="", planSubmitted="";
     private JSONObject thread, data=new JSONObject();
-    private boolean online, planning, plans;
+    private boolean online, planning, composingGoal;
+    private int selectedTab;
+    private TextView goalTab;
+    private String goalVersion="";
     private Dialog drawer, editor, detail;
     private LinearLayout content;
     private TextView agentTab, planTab, conflict;
 
     private final SplitHost split;
     private final LinearLayout prompt;
-    private LinearLayout toolbar;
     private String dismissed="";
+    private String drawerKey="";
+    private RichMessageView livePlan;
+    private final java.util.LinkedHashSet<String> history=new java.util.LinkedHashSet<>();
 
     TaskPanel(UiKit ui, SplitHost split, LinearLayout dock, ComposerEditText input, Button button, Sender sender) {
         this.split=split;
@@ -74,23 +79,31 @@ final class TaskPanel {
         goal=label("",ui.accent);
         goal.setSingleLine(true);
         goal.setEllipsize(TextUtils.TruncateAt.END);
-        goal.setOnClickListener(v->goalDetails());
+        goal.setOnClickListener(v->{
+            boolean expand=goal.getMaxLines()==1;
+            goal.setSingleLine(!expand);
+            goal.setMaxLines(expand?4:1);
+        });
         notice=label("",ui.accent);
         notice.setOnClickListener(v->open(true));
-        mode=label("计划模式   ×",ui.palette.dark?0xff8abbff:0xff155ec4);
-        mode.setBackground(ui.rounded(0x202686ff,12));
-        mode.setOnClickListener(v->setMode(false));
+        mode=label("",ui.muted);
+        mode.setTextSize(12);
+        mode.setSingleLine(true);
+        mode.setGravity(Gravity.CENTER_VERTICAL);
+        mode.setOnClickListener(v->{if(composingGoal)finishGoal();else setMode(false);});
         boolean landscape=ui.activity.getResources().getConfiguration().orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE;
         LinearLayout bar=landscape?new LinearLayout(ui.activity):dock;
         if(landscape)dock.addView(bar,new LinearLayout.LayoutParams(-1,-2));
-        for(TextView item:new TextView[]{goal,notice,mode}){
+        for(TextView item:new TextView[]{goal,notice}){
             item.setVisibility(View.GONE);
             item.setSingleLine(true);
             item.setEllipsize(TextUtils.TruncateAt.END);
-            bar.addView(item,landscape&&item!=mode?new LinearLayout.LayoutParams(0,-2,1):
-                new LinearLayout.LayoutParams(item==mode?-2:-1,-2));
+            bar.addView(item,landscape?new LinearLayout.LayoutParams(0,-2,1):
+                new LinearLayout.LayoutParams(-1,-2));
         }
-        prompt=ui.vertical();
+        prompt=landscape?new LinearLayout(ui.activity):ui.vertical();
+        prompt.setGravity(Gravity.CENTER_VERTICAL);
+        prompt.setBackground(ui.cardSurface(41,41,44,12));
         prompt.setVisibility(View.GONE);
         dock.addView(prompt);
         LinearLayout title=new LinearLayout(ui.activity);
@@ -102,7 +115,7 @@ final class TaskPanel {
         Button close=ui.icon("close","关闭",false);
         close.setOnClickListener(v->skip());
         title.addView(close,new LinearLayout.LayoutParams(ui.dp(44),ui.dp(44)));
-        prompt.addView(title);
+        prompt.addView(title,landscape?new LinearLayout.LayoutParams(0,-2,1):new LinearLayout.LayoutParams(-1,-2));
         TextView yes=label("是，实施此计划",ui.foreground);
         yes.setBackground(ui.rounded(ui.palette.dark?0xff363636:0xfff1f1f1,8));
         UiIcon arrow=new UiIcon("chevron",ui.muted);
@@ -112,23 +125,34 @@ final class TaskPanel {
             if(prefs.contains("draft/"+key))editPlan(true);
             else if(MobileState.activeTurnId(thread).isEmpty()&&plan().optBoolean("awaitingApproval"))applyPlan(plan());
         });
-        prompt.addView(yes,new LinearLayout.LayoutParams(-1,ui.dp(44)));
+        prompt.addView(yes,new LinearLayout.LayoutParams(landscape?-2:-1,ui.dp(44)));
         LinearLayout bottom=new LinearLayout(ui.activity);
-        TextView change=label("不，告诉 Codex 该如何调整",ui.muted);
+        TextView change=label(landscape?"继续讨论":"不，告诉 Codex 该如何调整",ui.muted);
         change.setOnClickListener(v->{
             skip();
             setMode(true);
             input.requestFocus();
             input.post(()->ui.activity.getSystemService(android.view.inputmethod.InputMethodManager.class).showSoftInput(input,0));
         });
-        bottom.addView(change,new LinearLayout.LayoutParams(0,-2,1));
+        bottom.addView(change,landscape?new LinearLayout.LayoutParams(-2,-2):new LinearLayout.LayoutParams(0,-2,1));
         TextView skip=label("跳过",ui.foreground);
         skip.setOnClickListener(v->skip());
         bottom.addView(skip);
         prompt.addView(bottom);
+        if(landscape)prompt.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
+            boolean narrow=r-l<ui.dp(510);
+            if(narrow==(prompt.getOrientation()==LinearLayout.VERTICAL))return;
+            prompt.setOrientation(narrow?LinearLayout.VERTICAL:LinearLayout.HORIZONTAL);
+            title.setLayoutParams(narrow?new LinearLayout.LayoutParams(-1,-2):new LinearLayout.LayoutParams(0,-2,1));
+            yes.setLayoutParams(new LinearLayout.LayoutParams(narrow?-1:-2,ui.dp(44)));
+            change.setLayoutParams(narrow?new LinearLayout.LayoutParams(0,-2,1):new LinearLayout.LayoutParams(-2,-2));
+        });
         input.dismissMenu=this::dismissMenu;
     }
-    void attachComposer(LinearLayout controls){toolbar=controls;}
+    void attachComposer(LinearLayout controls){
+        mode.setVisibility(View.GONE);
+        controls.addView(mode,2,new LinearLayout.LayoutParams(-2,ui.dp(44)));
+    }
     private void skip(){
         dismissed=plan().optString("version");
         prefs.edit().putString("skipped/"+key,dismissed).apply();
@@ -182,7 +206,11 @@ final class TaskPanel {
         String next=computer+"/"+id;
         if(!key.equals(next)){
             close();
-            key=next;threadId=id;signature="";
+            key=next;threadId=id;signature="";data=new JSONObject();
+            history.clear();
+            goal.setSingleLine(true);
+            composingGoal=prefs.getBoolean("goalMode/"+key,false);
+            goalVersion=prefs.getString("goalVersion/"+key,"");
             planning=prefs.getBoolean("mode/"+key,false);
             planSubmitted=prefs.getString("submitted/"+key,"");
             dismissed=prefs.getString("skipped/"+key,"");
@@ -191,14 +219,18 @@ final class TaskPanel {
         thread=current;
         online=connected&&current!=null&&current.optBoolean("ready")&&!current.optBoolean("metadataOnly");
         JSONObject tasks=current==null?null:current.optJSONObject("tasks");
-        data=tasks==null?new JSONObject():tasks;
+        if(tasks!=null&&(online||data.length()==0))
+            data=mergeTasks(data,tasks);
         JSONObject compact=data.optJSONObject("compaction");
         if(!signature.isEmpty()&&previous!=null&&"inProgress".equals(previous.optString("status"))&&compact!=null){
             String status=compact.optString("status");
             if("completed".equals(status))ui.toast("压缩完成 · "+usage());
             else if("failed".equals(status)||"interrupted".equals(status))ui.toast("压缩未完成，请检查电脑端状态");
         }
-        String version=data.optString("version")+online+supported()+MobileState.activeTurnId(thread);
+        int mask=mask();
+        button.setVisibility(mask==0?View.GONE:View.VISIBLE);
+        if(mask==0&&drawer!=null&&drawer.isShowing())drawer.dismiss();
+        String version=data.optString("version")+":"+mask+online+supported()+MobileState.activeTurnId(thread);
         if(signature.equals(version))return;
         signature=version;
         if(conflict!=null)conflict.setVisibility(editingVersion.equals(plan().optString("version"))?View.GONE:View.VISIBLE);
@@ -207,6 +239,18 @@ final class TaskPanel {
         refreshDrawer();
     }
     private boolean supported(){return thread!=null&&thread.optBoolean("tasksSupported");}
+    private int mask(){return tabMask(data)|(history.isEmpty()?0:2);}
+    void history(java.util.List<ChatRows.Row> rows){
+        java.util.LinkedHashSet<String> loaded=new java.util.LinkedHashSet<>();
+        for(ChatRows.Row row:rows)if("plan".equals(row.type)&&!row.data.optBoolean("streaming"))
+            loaded.add(row.data.optString("text"));
+        if(loaded.equals(history))return;
+        history.clear();
+        history.addAll(loaded);
+        button.setVisibility(mask()==0?View.GONE:View.VISIBLE);
+        drawerKey="";
+        refreshDrawer();
+    }
     private boolean available(){
         if(!online)ui.toast("请等待聊天连接就绪");
         else if(!supported())ui.toast("请升级电脑插件和 Codex++ 实时兼容桥");
@@ -218,18 +262,21 @@ final class TaskPanel {
         JSONObject g=data.optJSONObject("goal");
         goal.setVisibility(g==null||hidden?View.GONE:View.VISIBLE);
         if(g!=null)goal.setText("目标 · "+status(g.optString("status"))+"   "+g.optString("objective"));
-        mode.setVisibility(planning&&!hidden?View.VISIBLE:View.GONE);
+        mode.setVisibility(planning||composingGoal?View.VISIBLE:View.GONE);
+        mode.setText(composingGoal?"目标":"计划");
+        UiIcon symbol=new UiIcon(composingGoal?"goal":"bulb",ui.muted);
+        symbol.setBounds(0,0,ui.dp(16),ui.dp(16));
+        mode.setCompoundDrawables(symbol,null,null,null);
+        mode.setCompoundDrawablePadding(ui.dp(3));
+        input.setHint(composingGoal?"描述你的目标，并设定可衡量的预期成果":planning?"描述你的任务以生成计划":"发送消息");
         JSONObject compact=data.optJSONObject("compaction");
         String action="";
         if(compact!=null&&"inProgress".equals(compact.optString("status")))action="正在压缩上下文…";
         String version=plan().optString("version");
         boolean pending=hasProposal()&&plan().optBoolean("awaitingApproval")&&!plan().optBoolean("streaming")
             &&!version.isEmpty()&&!planSubmitted.equals(version)&&MobileState.activeTurnId(thread).isEmpty();
-        boolean ask=pending&&online&&!hidden&&!dismissed.equals(version)&&input.length()==0;
+        boolean ask=pending&&online&&!hidden&&!composingGoal&&!dismissed.equals(version)&&input.length()==0;
         prompt.setVisibility(ask?View.VISIBLE:View.GONE);
-        input.setVisibility(ask?View.GONE:View.VISIBLE);
-        if(toolbar!=null)toolbar.setVisibility(ask?View.GONE:View.VISIBLE);
-        if(ask)mode.setVisibility(View.GONE);
         if(pending&&!ask&&!dismissed.equals(version))action="查看计划 · 编辑或确认执行  ›";
         notice.setText(action);
         notice.setVisibility(!hidden&&!action.isEmpty()?View.VISIBLE:View.GONE);
@@ -300,8 +347,17 @@ final class TaskPanel {
         if(!available())return;
         input.setText("");
         switch(command){
-            case "plan" -> setMode(!planning);
-            case "goal" -> goalDetails();
+            case "plan" -> {if(composingGoal)finishGoal();setMode(!planning);}
+            case "goal" -> {
+                if(!data.optBoolean("goalReady",data.has("goal"))){ui.toast("请等待目标同步");return;}
+                composingGoal=true;
+                goalVersion=data.optString("goalVersion");
+                prefs.edit().putBoolean("goalMode/"+key,true).putString("goalVersion/"+key,goalVersion).apply();
+                JSONObject g=data.optJSONObject("goal");
+                input.setText(g==null?"":g.optString("objective"));
+                input.setSelection(input.length());
+                refreshBar();
+            }
             case "fork" -> confirm("创建聊天分支","保留原聊天，在新分支中继续当前对话。","创建",()->send(fields("op","fork"),r->{}));
             case "compact" -> {
                 if(!MobileState.activeTurnId(thread).isEmpty()){ui.toast("请等待当前任务完成");return;}
@@ -340,12 +396,33 @@ final class TaskPanel {
         field.setText(value);
         return field;
     }
-    private void goalDetails(){
+    private void finishGoal(){
+        composingGoal=false;
+        prefs.edit().remove("goalMode/"+key).remove("goalVersion/"+key).apply();
+        refreshBar();
+    }
+    boolean submitGoal(boolean files){
+        if(!composingGoal)return false;
+        if(files){ui.toast("目标仅支持文字，请先移除附件");return true;}
+        String text=input.getText().toString(),origin=key;
+        if(text.trim().isEmpty()){input.setError("请填写目标");return true;}
+        if(!goalVersion.equals(data.optString("goalVersion"))){
+            ui.toast("电脑目标已更新，请在目标栏核对后重新编辑");return true;
+        }
+        send(fields("op","goal-set","version",goalVersion,"objective",text.trim(),
+            "status",data.optJSONObject("goal")==null?"active":null),r->{
+            if(origin.equals(key)&&text.equals(input.getText().toString())){
+                input.setText("");finishGoal();
+            }
+        });
+        return true;
+    }
+    private void renderGoal(){
         if(!data.optBoolean("goalReady",data.has("goal"))){ui.toast("目标尚未同步，请重新同步后再试");return;}
         JSONObject g=data.optJSONObject("goal");
         String version=data.optString("goalVersion");
-        Dialog dialog=detail=ui.fullscreenDialog();
-        LinearLayout page=scroll(dialog,g==null?"创建目标":"当前目标");
+        LinearLayout page=content;
+        Dialog dialog=drawer;
         if(g!=null){
             page.addView(ui.text(status(g.optString("status"))+" · 已用 "+g.optLong("tokensUsed")+" Token"
                 +(g.isNull("tokenBudget")?" · 无预算上限":" / "+g.optLong("tokenBudget")),14,ui.accent));
@@ -372,20 +449,43 @@ final class TaskPanel {
             action(page,"取消目标",false,()->confirm("取消目标","将移除本次聊天的目标。","移除",()->
                 send(fields("op","goal-clear","version",version),r->dialog.dismiss())));
         }
-        dialog.show();
+    }
+    static JSONObject mergeTasks(JSONObject previous,JSONObject incoming){
+        JSONObject next=fields();
+        for(java.util.Iterator<String> it=incoming.keys();it.hasNext();){
+            String k=it.next();
+            try{next.put(k,incoming.opt(k));}catch(Exception e){throw new IllegalArgumentException(e);}
+        }
+        for(String k:new String[]{"agents","plan","goal","goalVersion"}){
+            boolean goalField=k.startsWith("goal");
+            if(goalField?incoming.optBoolean("goalReady",incoming.has("goal")):incoming.has(k))continue;
+            try{next.put(k,previous.opt(k));}catch(Exception e){throw new IllegalArgumentException(e);}
+        }
+        return next;
+    }
+    static int tabMask(JSONObject data){
+        JSONObject p=data.optJSONObject("plan");
+        JSONArray steps=p==null?null:p.optJSONArray("steps"),agents=data.optJSONArray("agents");
+        return (agents!=null&&agents.length()>0?1:0)
+            |(p!=null&&(!p.optString("body").trim().isEmpty()||steps!=null&&steps.length()>0||p.optBoolean("streaming"))?2:0)
+            |(data.optJSONObject("goal")!=null?4:0);
     }
     private void open(boolean showPlans){
-        if(drawer!=null&&drawer.isShowing()){plans=showPlans;refreshDrawer();return;}
-        plans=showPlans;
+        selectedTab=showPlans?2:1;
+        if(drawer!=null&&drawer.isShowing()){refreshDrawer();return;}
         drawer=split.panel(1);
+        drawerKey="";
         LinearLayout page=ui.panel(drawer,"");
         page.removeViewAt(0);
         LinearLayout tabs=new LinearLayout(ui.activity);
         agentTab=label("",ui.foreground);
         planTab=label("计划",ui.foreground);
-        for(TextView tab:new TextView[]{agentTab,planTab}){
+        goalTab=label("目标",ui.foreground);
+        for(TextView tab:new TextView[]{agentTab,planTab,goalTab}){
+            tab.setSingleLine(true);
+            tab.setPadding(0,0,0,0);
             tab.setGravity(Gravity.CENTER);
-            tab.setOnClickListener(v->{plans=v==planTab;refreshDrawer();});
+            tab.setOnClickListener(v->{selectedTab=v==agentTab?1:v==planTab?2:4;refreshDrawer();});
             tabs.addView(tab,new LinearLayout.LayoutParams(0,ui.dp(44),1));
         }
         Button close=ui.icon("close","关闭任务面板",false);
@@ -407,20 +507,36 @@ final class TaskPanel {
     }
     private void refreshDrawer(){
         if(drawer==null||!drawer.isShowing())return;
-        MessageBody.dispose(content);
-        content.removeAllViews();
         agentTab.setSingleLine(true);
-        agentTab.setText("子代理 · "+running());
+        agentTab.setText("子代理 "+running());
         agentTab.setContentDescription("子代理，"+running()+" 个运行中");
-        for(TextView tab:new TextView[]{agentTab,planTab}){
-            boolean selected=plans==(tab==planTab);
+        int mask=mask();
+        if((mask&selectedTab)==0)selectedTab=Integer.lowestOneBit(mask);
+        for(TextView tab:new TextView[]{agentTab,planTab,goalTab}){
+            int bit=tab==agentTab?1:tab==planTab?2:4;
+            tab.setVisibility((mask&bit)==0?View.GONE:View.VISIBLE);
+            boolean selected=selectedTab==bit;
             tab.setSelected(selected);
             tab.setTextColor(selected?ui.accent:ui.muted);
             tab.setBackground(ui.rounded(selected?ui.surface(48,50,54):Color.TRANSPARENT,10));
         }
+        JSONObject p=plan();
+        boolean generating=selectedTab==2&&p.optBoolean("streaming");
+        String next=selectedTab+":"+online+":"+supported()+":"+(selectedTab==1?agents().toString():
+            selectedTab==4?data.optString("goalVersion"):generating?"live/"+p.optString("turnId"):
+            p.optString("version")+prefs.contains("draft/"+key)+planSubmitted+MobileState.activeTurnId(thread));
+        if(next.equals(drawerKey)){
+            if(generating&&livePlan!=null)livePlan.setMarkdown(p.optString("body"),true);
+            return;
+        }
+        drawerKey=next;
+        livePlan=null;
+        MessageBody.dispose(content);
+        content.removeAllViews();
         if(!online)content.addView(ui.text("连接未就绪 · 显示最近记录",13,ui.muted));
         else if(!supported()){content.addView(ui.text("请升级电脑插件和 Codex++ 实时兼容桥",14,ui.muted));return;}
-        if(plans){renderPlan();return;}
+        if(selectedTab==2){renderPlan();return;}
+        if(selectedTab==4){renderGoal();return;}
         JSONArray rows=agents();
         if(rows.length()==0)content.addView(ui.text("当前聊天还没有子代理",14,ui.muted));
         for(int i=0;i<rows.length();i++){
@@ -480,11 +596,25 @@ final class TaskPanel {
                 content.addView(ui.text(status(state)+"   "+step.optString("step"),14,
                     "completed".equals(state)?ui.muted:"inProgress".equals(state)?ui.accent:ui.foreground));
             }
-        }else if(!hasProposal())content.addView(ui.text("当前聊天还没有计划",14,ui.muted));
-        if(hasProposal()){
-            MessageBody.add(ui.activity,content,p.optString("body"),ui.foreground,ui.muted);
+        }
+        if(hasProposal()||p.optBoolean("streaming")){
+            livePlan=MessageBody.add(ui.activity,content,p.optString("body"),ui.foreground,ui.muted,p.optBoolean("streaming"),null);
         }
         if(p.optBoolean("streaming")){content.addView(ui.text("正在生成计划…",14,ui.accent));return;}
+        for(String old:history)if(!old.equals(p.optString("body"))){
+            TextView link=label("历史计划 · "+old.split("\n",2)[0],ui.muted);
+            link.setSingleLine(true);
+            link.setEllipsize(TextUtils.TruncateAt.END);
+            link.setOnClickListener(v->{
+                Dialog dialog=detail=ui.fullscreenDialog();
+                LinearLayout page=scroll(dialog,"历史计划");
+                MessageBody.add(ui.activity,page,old,ui.foreground,ui.muted);
+                dialog.setOnDismissListener(d->MessageBody.dispose(page));
+                dialog.show();
+            });
+            content.addView(link);
+        }
+        if(!hasProposal()&&(steps==null||steps.length()==0))return;
         action(content,draft?"继续编辑草稿":"编辑计划",false,()->editPlan(draft));
         if(draft)action(content,"丢弃草稿",false,()->confirm("丢弃草稿","将保留电脑上的计划。","丢弃",()->{
             prefs.edit().remove("draft/"+key).apply();refreshDrawer();
@@ -579,10 +709,12 @@ final class TaskPanel {
         String planBody=planText(value);
         if(planBody.isEmpty()){ui.toast("请填写计划正文或步骤");return;}
         String turnId=MobileState.activeTurnId(thread);
-        String text=(turnId.isEmpty()?"请按以下计划执行，并同步步骤进度。":"请根据以下修改调整当前任务，先更新实际执行计划，再继续。")+"\n\n"+planBody;
+        boolean original=turnId.isEmpty()&&plan().optBoolean("awaitingApproval")&&planBody.equals(planText(plan()));
+        String text=original?"Please implement the plan.":turnId.isEmpty()?planBody:"请根据以下修改调整当前任务，先更新实际执行计划，再继续。\n\n"+planBody;
         String version=value.optString("version");
         String origin=key;
-        send(fields("op","plan-apply","turnId",turnId,"version",version,"text",text),r->{
+        send(fields("op","plan-apply","turnId",turnId,"version",version,"text",text,
+            "confirmOriginal",original,"editedPlan",!original&&turnId.isEmpty()),r->{
             if(!origin.equals(key))return;
             planSubmitted=version;
             prefs.edit().putString("submitted/"+key,version).remove("draft/"+key).apply();

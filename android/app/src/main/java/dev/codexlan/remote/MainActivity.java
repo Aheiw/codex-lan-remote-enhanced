@@ -102,7 +102,7 @@ public final class MainActivity extends Activity {
     private Dialog conversationDrawer;
     private SplitHost split;
     private TextView access;
-    private android.widget.ProgressBar contextRing;
+    private TextView usageStrip;
     private PromptManagerDialog promptManager;
     private ApprovalAndQuestionUi approvalAndQuestionUi;
 
@@ -757,7 +757,9 @@ public final class MainActivity extends Activity {
 
         composer = ui.configureField(new ComposerEditText(this, (uris, onEachDone) -> attachments != null && attachments.addUris(uris, onEachDone)), "发送消息");
         if (taskPanel != null) taskPanel.close();
-        taskPanel = new TaskPanel(ui, split, dock, (ComposerEditText) composer, tasks,
+        LinearLayout floating=ui.vertical();
+        root.addView(floating);
+        taskPanel = new TaskPanel(ui, split, floating, (ComposerEditText) composer, tasks,
             (payload, done) -> command(payload, false, null, null, done));
         composer.setBackgroundColor(Color.TRANSPARENT);
         composer.setSingleLine(false);
@@ -786,20 +788,9 @@ public final class MainActivity extends Activity {
         access.setTextIsSelectable(false);
         access.setVisibility(View.GONE);
         controls.addView(access);
-        controls.addView(new View(this),new LinearLayout.LayoutParams(0,1,1));
-        contextRing=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal){
-            final android.graphics.Paint pen=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-            @Override protected void onDraw(android.graphics.Canvas canvas){
-                float x=getWidth()/2f,y=getHeight()/2f,r=ui.dp(7);
-                pen.setStyle(android.graphics.Paint.Style.STROKE);
-                pen.setStrokeWidth(ui.dp(2));
-                pen.setColor(0x40888888);
-                canvas.drawCircle(x,y,r,pen);
-                pen.setColor(ui.muted);
-                canvas.drawArc(x-r,y-r,x+r,y+r,-90,3.6f*getProgress(),false,pen);
-            }
-        };
-        controls.addView(contextRing,new LinearLayout.LayoutParams(ui.dp(36),ui.dp(44)));
+        access.setMinHeight(ui.dp(44));
+        access.setGravity(Gravity.CENTER_VERTICAL);
+        access.setOnClickListener(v->chooseAccess());
         modelChoice = ui.powerText("选择模型  ⌄", 12, ui.muted);
         modelChoice.setTextIsSelectable(false);
         modelChoice.setSingleLine(true);
@@ -810,7 +801,7 @@ public final class MainActivity extends Activity {
         modelChoice.setBackground(ui.pressable(ui.rounded(Color.TRANSPARENT, 12), 12, false));
         modelChoice.setContentDescription("选择模型与思考强度");
         modelChoice.setOnClickListener(v -> modelPicker.openDialog());
-        controls.addView(modelChoice,new LinearLayout.LayoutParams(-2,-2));
+        controls.addView(modelChoice,new LinearLayout.LayoutParams(0,-2,1));
 
         sendModeChoice = ui.text("排队  ⌄", 12, ui.foreground);
         sendModeChoice.setTextIsSelectable(false);
@@ -824,14 +815,12 @@ public final class MainActivity extends Activity {
         controls.addView(send, new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
         dock.addView(controls);
         taskPanel.attachComposer(controls);
-        controls.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
-            int remaining=r-l-ui.dp(134)-(sendModeChoice.getVisibility()==View.VISIBLE?ui.dp(58):0)
-                -(access.getVisibility()==View.VISIBLE?access.getMeasuredWidth():0);
-            int limit=Math.max(ui.dp(46),remaining);
-            if(modelChoice.getMaxWidth()!=limit)modelChoice.setMaxWidth(limit);
-        });
-
-        contextRing.setOnClickListener(v->{
+        usageStrip=ui.text("",11,ui.muted);
+        usageStrip.setGravity(Gravity.CENTER);
+        usageStrip.setTextIsSelectable(false);
+        usageStrip.setPadding(0,ui.dp(3),0,ui.dp(3));
+        usageStrip.setVisibility(View.GONE);
+        usageStrip.setOnClickListener(v->{
             JSONObject usage=UsagePresentation.latestTurnUsage(currentThread);
             new AlertDialog.Builder(this).setTitle("上下文与性能")
                 .setMessage(taskPanel.usage()+"\n"+UsagePresentation.composerStatusText(usage)+"\n"+UsagePresentation.turnSummaryText(usage))
@@ -839,6 +828,7 @@ public final class MainActivity extends Activity {
         });
         sendStatus = new ComposerStatusView(ui, root);
         root.addView(dock);
+        root.addView(usageStrip);
 
         send.setOnLongClickListener(v -> {
             if (speechInput != null && speechInput.running()) speechInput.stop();
@@ -870,6 +860,7 @@ public final class MainActivity extends Activity {
                 }
                 cancelVoice();
             }
+            if(taskPanel.submitGoal(attachments!=null&&attachments.hasFiles()))return;
             String action = composerAction();
             if ("interrupt".equals(action)) {
                 try {
@@ -1345,6 +1336,8 @@ public final class MainActivity extends Activity {
             lastSendVisualKey = visualKey;
             send.setStateListAnimator(null);
             send.setBackground(new android.graphics.drawable.InsetDrawable(ui.pressable(ui.rounded(ui.foreground,18),18,true),ui.dp(4)));
+            send.setPadding(ui.dp(12),0,ui.dp(12),0);
+            send.setGravity(Gravity.CENTER);
             UiIcon image = new UiIcon(iconName, ui.background);
             image.setBounds(0, 0, ui.dp(20), ui.dp(20));
             send.setCompoundDrawables(image, null, null, null);
@@ -1387,7 +1380,7 @@ public final class MainActivity extends Activity {
                 sendStatus.setStatusText(
                     dictating && !voiceStatus.isEmpty() ? voiceStatus
                         : isSending() ? reason : reason.isEmpty()
-                        ? ("queue".equals(action) ? "消息将加入现有队列，按顺序发送" : "消息发送至电脑上的 Codex")
+                        ? ("queue".equals(action) ? "消息将加入现有队列，按顺序发送" : "")
                         : reason + " · 点此重新同步"
                 );
             }
@@ -1846,10 +1839,30 @@ public final class MainActivity extends Activity {
         return !model.isEmpty() && !selected.isEmpty() && !model.equals(selected) ? null : value;
     }
 
+    private void chooseAccess(){
+        if(currentThread==null||isSending())return;
+        String chat=selectedThreadId;
+        String[] modes={"readOnly","workspaceWrite","dangerFullAccess"};
+        String[] names={"只读","工作区写入","完全访问"};
+        String before=currentThread.optString("accessMode");
+        android.widget.PopupMenu menu=new android.widget.PopupMenu(this,access);
+        for(int i=0;i<modes.length;i++)menu.getMenu().add(1,i,i,names[i]).setCheckable(true).setChecked(modes[i].equals(before));
+        menu.setOnMenuItemClickListener(item->{
+            String next=modes[item.getItemId()];
+            if(chat.equals(selectedThreadId)&&!next.equals(before))
+                command(TaskPanel.fields("op","access","threadId",chat,"accessMode",next,"previousMode",before),false);
+            return true;
+        });
+        menu.show();
+    }
     private void updateUsageStrip() {
-        if (contextRing == null || taskPanel==null) return;
-        contextRing.setProgress((int)Math.round(taskPanel.percent()));
-        contextRing.setContentDescription("上下文与性能 · "+taskPanel.usage());
+        if (usageStrip == null || taskPanel==null) return;
+        JSONObject usage=UsagePresentation.latestTurnUsage(currentThread);
+        String stats=UsagePresentation.composerStatusText(usage);
+        if((usage==null||usage.isNull("contextPercent"))&&Double.isFinite(taskPanel.percent()))
+            stats+=(stats.isEmpty()?"":" · ")+"上下文 "+UsagePresentation.percentText(taskPanel.percent());
+        usageStrip.setText(stats);
+        usageStrip.setVisibility(stats.isEmpty()?View.GONE:View.VISIBLE);
         String permission=currentThread==null?"":currentThread.optString("accessMode");
         access.setText(switch(permission){
             case "dangerFullAccess" -> "完全访问";
@@ -2327,11 +2340,13 @@ public final class MainActivity extends Activity {
         try {
             if (chatAdapter == null || currentThread == null) return;
             chatAdapter.allRows = rows;
+            taskPanel.history(rows);
             List<ChatRows.Row> transcript = ProcessRows.visible(rows, processChoices);
             String chat = currentThread.optString("id");
             boolean switched = !chat.equals(displayedChat);
             if (!switched && chatAdapter.matches(transcript)) return;
             if (switched) chatAdapter.clearRichCache();
+            if(!switched&&chatAdapter.patchStreaming(transcript))return;
             scroll.contentWillChange();
             displayedChat = chat;
             chatAdapter.replace(transcript);
@@ -2523,6 +2538,31 @@ public final class MainActivity extends Activity {
     }
 
     private final class ChatAdapter extends android.widget.BaseAdapter {
+        private final Set<String> expandedPlans=new HashSet<>();
+        private int patches;
+        boolean patchStreaming(List<ChatRows.Row> next){
+            if(next.size()!=rows.size())return false;
+            List<Integer> changed=new ArrayList<>();
+            for(int i=0;i<rows.size();i++){
+                ChatRows.Row a=rows.get(i),b=next.get(i);
+                if(!a.key.equals(b.key)||!a.type.equals(b.type))return false;
+                if(a.signature.equals(b.signature))continue;
+                if(!"message".equals(b.type)&&!"plan".equals(b.type))return false;
+                if(!a.data.optBoolean("streaming")&&!b.data.optBoolean("streaming"))return false;
+                View v=scroll.getChildAt(i-scroll.getFirstVisiblePosition());
+                if(v!=null&&(!(v.getTag() instanceof Binding binding)||!binding.key.equals(b.key)
+                    ||!binding.files.equals(fileSignature(b.data))||!binding.delivery.equals(b.data.optString("delivery"))
+                    ||MessageBody.findRich(v)==null))return false;
+                changed.add(i);
+            }
+            rows=next;
+            for(int i:changed){
+                View v=scroll.getChildAt(i-scroll.getFirstVisiblePosition());
+                if(v!=null)getView(i,v,scroll);
+            }
+            if(++patches%50==1)Diagnostics.recordEvent("render.stream.patch");
+            return true;
+        }
         private final class Binding {
             final String key, signature, files, delivery, choiceKey;
 
@@ -2600,6 +2640,7 @@ public final class MainActivity extends Activity {
         private long nextId;
 
         void clearRichCache() {
+            expandedPlans.clear();
             for (RichMessageView view : new ArrayList<>(richCache.values())) {
                 if (view != null) view.dispose();
             }
@@ -2661,6 +2702,12 @@ public final class MainActivity extends Activity {
             if ("process".equals(row.type)) bound += ":" + ProcessRows.expanded(row, processChoices);
             Binding previous = wrapper.getTag() instanceof Binding ? (Binding) wrapper.getTag() : null;
             if (previous != null && bound.equals(previous.signature)) return wrapper;
+            if(previous!=null&&row.key.equals(previous.key)&&"plan".equals(row.type)
+                &&wrapper.getChildAt(0) instanceof PlanCard card){
+                card.update(row.data.optString("text"),row.data.optBoolean("streaming"));
+                wrapper.setTag(new Binding(row,bound));
+                return wrapper;
+            }
 
             if ("summaries".equals(row.type) && previous != null && row.key.equals(previous.key)
                 && previous.choiceKey.equals(row.data.optString("choiceKey"))
@@ -2712,7 +2759,9 @@ public final class MainActivity extends Activity {
                 compacted.setPadding(ui.dp(8), ui.dp(7), 0, ui.dp(7));
                 wrapper.addView(compacted);
             } else if ("plan".equals(row.type)) {
-                wrapper.addView(PlanCard.create(ui,row.data.optString("text")));
+                if(row.data.optBoolean("streaming"))Diagnostics.recordEvent("render.stream.plan_create");
+                wrapper.addView(new PlanCard(ui,row.data.optString("text"),row.data.optBoolean("streaming"),
+                    expandedPlans.contains(row.key),open->{if(open)expandedPlans.add(row.key);else expandedPlans.remove(row.key);}));
             } else if ("user".equals(row.type) || "message".equals(row.type)) {
                 boolean isUser = "user".equals(row.type);
                 String bodyText = isUser

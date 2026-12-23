@@ -108,6 +108,7 @@ final class ComposerStatusView extends FrameLayout {
     }
 
     void setStatusText(String value) {
+        setVisibility(TextUtils.isEmpty(value)?GONE:VISIBLE);
         removeCallbacks(tick);
         request = null;
         turnKey = "";
@@ -120,6 +121,7 @@ final class ComposerStatusView extends FrameLayout {
     }
 
     void showGeneration(JSONObject thread) {
+        setVisibility(VISIBLE);
         String active = MobileState.activeTurnId(thread);
         boolean persistent = !active.isEmpty() && "persistent".equalsIgnoreCase(thread.optString("reasoningEffort"));
         String key = thread.optString("id") + ":" + active;

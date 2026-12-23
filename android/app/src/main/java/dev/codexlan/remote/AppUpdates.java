@@ -32,7 +32,7 @@ final class AppUpdates {
     private String installed(){try{return activity.getPackageManager().getPackageInfo(activity.getPackageName(),0).versionName;}catch(Exception e){return "";}}
     private void ui(Runnable action){activity.runOnUiThread(()->{if(!closed&&!activity.isDestroyed())action.run();});}
     private void toast(String value){Toast.makeText(activity,value,Toast.LENGTH_LONG).show();}
-    private boolean customBuild(){return activity.getPackageName().endsWith(".render");}
+    private boolean customBuild(){return installed().contains("-render.")||activity.getPackageName().endsWith(".render");}
     void launch(){if(customBuild())return;if(prompt!=null&&prompt.isShowing())return;prompted.clear();handler.removeCallbacks(startup);handler.postDelayed(startup,2200);}
     void resume(){if(!started){started=true;return;}if(skipResume){skipResume=false;return;}launch();}
     void external(){skipResume=true;}
@@ -86,7 +86,9 @@ final class AppUpdates {
         String tag=available.optString("tag");
         boolean phone=available.has("android")&&UpdatePolicy.notify(tag,installed(),preferences.getString("ignoredAndroid",""),manual);
         boolean pc=computer.equals(computerKey())&&available.has("desktop")&&UpdatePolicy.notify(tag,desktop,preferences.getString("ignoredDesktop",""),manual);
-        String minimum=available.optString("minDesktopVersion");if(computer.equals(computerKey())&&available.has("desktop")&&UpdatePolicy.numbers(desktop)!=null&&UpdatePolicy.numbers(minimum)!=null&&UpdatePolicy.compare(minimum,desktop)>0&&(manual||!tag.equals(preferences.getString("ignoredDesktop",""))))pc=true;
+        String minimum=available.optString("minDesktopVersion");
+        if(computer.equals(computerKey())&&available.has("desktop")&&UpdatePolicy.notify(minimum,desktop,"",true)
+            &&(manual||!tag.equals(preferences.getString("ignoredDesktop",""))))pc=true;
         if(!manual){phone&=!prompted.contains(tag+":android");pc&=!prompted.contains(tag+":desktop:"+computerKey());}if(!phone&&!pc)return false;
         final boolean app=phone,plugin=pc;if(app)prompted.add(tag+":android");if(plugin)prompted.add(tag+":desktop:"+computerKey());
         UiPalette palette=UiPalette.of(activity);Dialog dialog=new Dialog(activity);prompt=dialog;dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);LinearLayout body=column();body.setPadding(dp(22),dp(20),dp(22),dp(16));body.setBackground(rounded(palette.dark?android.graphics.Color.rgb(35,35,35):android.graphics.Color.rgb(250,251,250),24));
@@ -123,6 +125,7 @@ final class AppUpdates {
     private int state(){long id=preferences.getLong("downloadId",-1);if(id<0)return -1;try(Cursor cursor=manager().query(new DownloadManager.Query().setFilterById(id))){return cursor!=null&&cursor.moveToFirst()?cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)):-1;}catch(Exception e){return -1;}}
     private String downloadStatus(){int state=state();if(state==DownloadManager.STATUS_SUCCESSFUL)return "更新包已下载，可在下载列表中安装。";if(state==DownloadManager.STATUS_PENDING||state==DownloadManager.STATUS_RUNNING||state==DownloadManager.STATUS_PAUSED)return "更新包正在由系统下载，可在下载列表查看进度。";if(state==DownloadManager.STATUS_FAILED)return "上次下载失败，可重新检查并下载。";return "仅检测 GitHub 已发布的 Release，不检测代码提交。";}
     private void download(JSONObject asset,String tag){
+        if(customBuild()||!UpdatePolicy.notify(tag,installed(),"",true)){toast("此安装包不适用于当前版本");return;}
         if(asset==null||UpdatePolicy.downloadUrl(asset.optString("url")).isEmpty()){toast("此版本尚无安卓安装包");return;}
         int existing=state();if(tag.equals(preferences.getString("downloadTag",""))&&(existing==DownloadManager.STATUS_PENDING||existing==DownloadManager.STATUS_RUNNING||existing==DownloadManager.STATUS_PAUSED||existing==DownloadManager.STATUS_SUCCESSFUL)){downloads();return;}
         try{String name=asset.optString("name").replaceAll("[^a-zA-Z0-9._-]","_");if(!name.endsWith(".apk"))throw new Exception("安装包格式无效");DownloadManager.Request request=new DownloadManager.Request(Uri.parse(asset.getString("url"))).setTitle("Codex LAN "+tag).setDescription("从 GitHub 下载应用更新").setMimeType("application/vnd.android.package-archive").setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED).setAllowedOverMetered(true);
