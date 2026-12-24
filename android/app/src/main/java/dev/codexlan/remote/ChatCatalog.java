@@ -20,7 +20,7 @@ final class ChatCatalog {
                 JSONObject next=threads.getJSONObject(i);String id=next.getString("id");JSONObject row=rows.get(id);
                 if(row==null){
                     if(!authoritative)rows.put(id,MobileState.copyFields(next));
-                }else for(String field:new String[]{"name","ready","historyReady","historyPending","metadataOnly","activeTurnId","runtimeStatus"})if(next.has(field))row.put(field,next.get(field));
+                }else for(String field:new String[]{"name","ready","historyReady","historyPending","metadataOnly","activeTurnId","runtimeStatus","ownerPending","ownerWorking","requestStatus"})if(next.has(field))row.put(field,next.get(field));
             }
         }
         ArrayList<JSONObject> result=new ArrayList<>(rows.values());

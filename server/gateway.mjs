@@ -475,7 +475,8 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       }
       if (request.method === 'POST' && url.pathname === '/v1/command') {
         const input = await body(request, maxCommandBytes);
-        if (typeof input.threadId !== 'string' || !['start', 'steer', 'queue', 'queue-remove', 'queue-resume', 'queue-send-now', 'queue-edit', 'history-edit', 'interrupt', 'approve', 'model', 'answer','goal-set','goal-clear','fork','compact','agent-records','plan-apply','access'].includes(input.op)) throw fail(400, '不支持的操作');
+        if (typeof input.threadId !== 'string' || !['start', 'continue', 'steer', 'queue', 'queue-remove', 'queue-resume', 'queue-send-now', 'queue-edit', 'history-edit', 'interrupt', 'approve', 'model', 'answer','goal-set','goal-clear','fork','compact','agent-records','plan-apply','access'].includes(input.op)) throw fail(400, '不支持的操作');
+        if(input.op==='continue' && (typeof input.turnId!=='string'||!input.turnId||input.turnId.length>256))throw fail(400,'缺少中断任务编号');
         if(input.mode!==undefined&&(input.op!=='start'||!['plan','default'].includes(input.mode)))throw fail(400,'协作模式无效');
         if(input.op==='plan-apply'&&(typeof input.text!=='string'||!input.text.trim()||input.text.length>96000))throw fail(400,'计划为空或过长');
         if (input.op === 'history-edit') {

@@ -1,19 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {groupThreads} from '../server/sidebar.mjs';
-import {HistoryReader} from '../server/history-reader.mjs';
-test('desktop sidebar is separate from available workspaces',async()=>{
+import {HistoryReader,modelGroupLabels} from '../server/history-reader.mjs';
+test('Codex++ group labels use exact slugs and reject ambiguous routes',()=>{
+  const labels=modelGroupLabels({models:[{slug:'[ASP]example',codex_plus_group:'provider'},
+    {slug:'auto',codex_plus_group:'自动组'},{slug:'url',codex_plus_group:'https://example.org'},
+    {slug:'shared',codex_plus_group:'a'},{slug:'shared',codex_plus_group:'b'}]});
+  assert.equal(labels.get('[ASP]example'),'provider');
+  assert.ok(!labels.get('auto')&&!labels.get('url')&&!labels.get('shared'));
+});
+test('desktop sidebar excludes hidden native workspaces',async()=>{
   const reader=new HistoryReader('unused',{sidebarReader:async()=>({_desktopCatalog:true,
     'local-projects':{root:{id:'root',name:'codex',rootPaths:['D:/codex']}},
     'thread-project-assignments':{a:{projectId:'root'}},'projectless-thread-ids':['b']})});
   reader.connect=async()=>{};
   reader.request=async(method,params)=>{
-    if(method==='project/list')return {data:[{id:'hidden',name:'extra',roots:[{path:'D:/extra'}]}]};
-    return {data:params.sectionId?[]:[{id:'a',projectId:'hidden'},{id:'b',cwd:'D:/codex'},{id:'c',cwd:'D:/extra',projectId:'hidden'}]};
+    if(method==='project/list')return {data:[{id:'hidden',name:'extra',roots:[{path:'D:/extra'}]},{id:'native',name:'codex',roots:[{path:'D:/codex'}]}]};
+    return {data:params.sectionId?[]:[{id:'a',projectId:'hidden'},{id:'b',cwd:'D:/codex',projectId:'native'},{id:'c',cwd:'D:/extra',projectId:'hidden'},{id:'moved',cwd:'D:/codex/study',projectId:'native'}]};
   };
   const rows=await reader.list();
-  assert.deepEqual(rows.map(r=>r.groupId),['project:root','chats','chats']);
-  assert.ok(reader.workspaces.has('hidden'));
+  assert.deepEqual(rows.map(r=>r.groupId),['project:root','project:root','chats','chats']);
+  assert.equal(rows[1].id,'moved');
+  assert.deepEqual([...reader.workspaces.keys()],['root']);
 });
 
 test('native workspace catalog includes empty projects and excludes attached sessions without title filters',async()=>{

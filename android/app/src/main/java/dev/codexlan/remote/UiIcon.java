@@ -12,6 +12,15 @@ final class UiIcon extends Drawable {
     @Override public void draw(Canvas canvas) {
         canvas.save(); canvas.translate(getBounds().left, getBounds().top); canvas.scale(getBounds().width()/24f, getBounds().height()/24f);
         switch (name) {
+            case "play":
+                path.reset();path.moveTo(7,4);path.lineTo(20,12);path.lineTo(7,20);path.close();
+                paint.setStyle(Paint.Style.FILL);canvas.drawPath(path,paint);paint.setStyle(Paint.Style.STROKE);break;
+            case "alert": canvas.drawCircle(12,12,9,paint);line(canvas,12,7,12,12);canvas.drawPoint(12,16,paint);break;
+            case "info": canvas.drawCircle(12,12,9,paint);canvas.drawPoint(12,8,paint);line(canvas,12,12,12,16);break;
+            case "cube":
+                path.reset();path.moveTo(12,2);path.lineTo(21,7);path.lineTo(21,17);path.lineTo(12,22);
+                path.lineTo(3,17);path.lineTo(3,7);path.close();canvas.drawPath(path,paint);
+                line(canvas,3,7,12,12);line(canvas,12,12,21,7);line(canvas,12,12,12,22);break;
             case "side": canvas.drawRoundRect(3,4,21,20,3,3,paint);line(canvas,15,4,15,20);break;
             case "bulb": canvas.drawCircle(12,9,6,paint);line(canvas,9,17,15,17);line(canvas,10,20,14,20);break;
             case "savePlan":line(canvas,12,3,12,15);line(canvas,7,10,12,15);line(canvas,17,10,12,15);line(canvas,4,19,20,19);break;

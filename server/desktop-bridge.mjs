@@ -100,10 +100,13 @@ export class DesktopBridge extends EventEmitter {
         const latest = getTurns(entry.store.state).at(-1);
         const status = latest?.status || '';
         const completedTransition = entry.lastMetricsTurnId !== latest?.turnId || entry.lastMetricsStatus !== status;
-        if ((status && status !== 'inProgress' && completedTransition) || Date.now() - (entry.metricsAt || 0) > 2500) {
+        const selection = entry.store.state?.latestThreadSettings?.model;
+        const switched = !!selection && !!entry.lastSelection && entry.lastSelection !== selection;
+        if (selection) entry.lastSelection = selection;
+        if (switched || (status && status !== 'inProgress' && completedTransition) || Date.now() - (entry.metricsAt || 0) > 2500) {
           entry.lastMetricsTurnId = latest?.turnId;
           entry.lastMetricsStatus = status;
-          void this.refreshTurnMetrics(entry, { force: status !== 'inProgress' });
+          void this.refreshTurnMetrics(entry, { force: switched || status !== 'inProgress' });
         }
       }
       catch { this.repairEntry(entry, generation); }
@@ -272,13 +275,36 @@ export class DesktopBridge extends EventEmitter {
       ...(combinedStats ? { tokenStats: combinedStats } : {}),
     };
   }
+  async availableModels() {
+    if (this.modelCatalog && Date.now()-this.modelCatalogAt < 60000) return this.modelCatalog;
+    if (!this.historyReader?.models) throw Error('当前桌面版本不支持模型列表');
+    this.loadingModels ??= this.historyReader.models().then(models => {
+      this.modelCatalogAt = Date.now();
+      return this.modelCatalog = models;
+    }).finally(() => { this.loadingModels = null; });
+    return this.loadingModels;
+  }
+  async displayMetrics(threadId) {
+    const metrics = await this.tokenStats.threadTurnMetrics(threadId);
+    if (![...metrics.values()].some(m=>m.modelChanges?.length)) return metrics;
+    const models = await this.availableModels().catch(()=>this.modelCatalog || []);
+    const names = new Map(models.map(row=>[row.model, row.displayName]));
+    const label = id => (names.get(id) || parseModelSetting(id).model).replace(/-(Sol|Astra|Luna|Terra)(?=（|$)/ig,' $1');
+    const result = new Map(metrics);
+    for (const [id, m] of metrics) if (m.modelChanges) {
+      const modelChanges = m.modelChanges.map(c=>({from:label(c.from),to:label(c.to)}))
+        .filter(c=>c.from && c.to && c.from!==c.to);
+      result.set(id,{...m, modelChanges});
+    }
+    return result;
+  }
   async refreshTurnMetrics(entry, { force = false } = {}) {
     if (!this.tokenStats || !entry || this.closed) return;
-    if (entry.metricsLoading) return;
+    if (entry.metricsLoading) { if (force) entry.metricsPending = true; return; }
     if (!force && entry.metricsAt && Date.now() - entry.metricsAt < 1500) return;
     entry.metricsLoading = true;
     try {
-      const next = await this.tokenStats.threadTurnMetrics(entry.id);
+      const next = await this.displayMetrics(entry.id);
       entry.metricsAt = Date.now();
       const prevSig = entry.metricsSig || '';
       const nextSig = JSON.stringify([...next.entries()]);
@@ -289,7 +315,13 @@ export class DesktopBridge extends EventEmitter {
         this.emit('changed');
       }
     } catch { /* Metrics stay optional if rollout file is absent. */ }
-    finally { entry.metricsLoading = false; }
+    finally {
+      entry.metricsLoading = false;
+      if (entry.metricsPending && this.entries.get(entry.id) === entry) {
+        entry.metricsPending = false;
+        void this.refreshTurnMetrics(entry,{force:true});
+      }
+    }
   }
   async requireManagedThread(threadId) {
     if (!this.allowSelectedChats || !this.chatCreator) throw Error('请先在电脑允许手机控制和新建会话');
@@ -380,7 +412,10 @@ export class DesktopBridge extends EventEmitter {
       if(!entry||!this.historyReader?.page)throw Error('请先打开聊天并更新电脑插件');
       const page=await this.historyReader.page(threadId,{limit:Math.max(1,Math.min(20,limit)),cursor});
       if(this.entries.get(threadId)!==entry)throw Error('聊天已变化，请重新打开');
-      return {id:threadId,...page};
+      return {id:threadId,...page,turns:page.turns.map(turn=>{
+        const usage=entry.turnMetrics?.get(turn.id);
+        return usage ? {...turn,usage} : turn;
+      })};
     }
     const row=(await this.catalog()).find(row=>row.id===threadId);
     if(!row || !this.historyReader)throw Error('聊天不在可同步列表中');
@@ -388,7 +423,7 @@ export class DesktopBridge extends EventEmitter {
     // Background history reads never acquire desktop writer ownership or load media.
     const [historyTurns, metricsMap] = await Promise.all([
       this.backgroundHistoryReader.turns(threadId,{limit:bounded}),
-      this.tokenStats ? this.tokenStats.threadTurnMetrics(threadId).catch(() => new Map()) : Promise.resolve(new Map()),
+      this.tokenStats ? this.displayMetrics(threadId).catch(() => new Map()) : Promise.resolve(new Map()),
     ]);
     return {...row,ready:false,writable:false,historyReady:true,historyUpdatedAt:row.updatedAt??0,
       turns:historyTurns.map(turn => { const usage = metricsMap.get(turn.id); return usage ? { ...turn, usage } : turn; }),questions:[],approvals:[],activeTurnId:''};
@@ -648,6 +683,9 @@ export class DesktopBridge extends EventEmitter {
       historyEditSupported,
       ...(this.client?.tasksAvailable && state ? {tasksSupported:true,tasks:projectTasks(state).tasks} : {}),
       queueResumeSupported,
+      continueSupported: typeof this.client?.continueTurn === 'function',
+      ownerPending: !!state?.ownerPending,
+      ownerWorking: entry.ready && summary.runtimeStatus === 'active' && !getTurns(state).at(-1)?.ownerEnded,
       queuedMessages: (entry.nativeQueue || []).slice(0, 100).map(message => {
         const text = String(message.prompt || message.context?.prompt || '').slice(0, 16000);
         return { id: message.id, text, files: messageFiles(text), status: message.submission?.status || 'queued' };
@@ -849,8 +887,18 @@ export class DesktopBridge extends EventEmitter {
         context:{prompt:command.text,addedFiles:[],fileAttachments:[],imageAttachments:[],commentAttachments:[],ideContext:null,messageThreadId:randomUUID()},
         submission:{hostId:'local',status:'queued',queueModeOverride:'queue'}};
       await this.client.setQueuedFollowUps(threadId,[...(entry.nativeQueue||[]),message],{ownerId:entry.owner});this.emit('changed');return {accepted:true,queued:true,messageId:id};
+    } else if(command.op==='continue'){
+      const last=getTurns(state).at(-1);
+      if(active || entry.requestStatus || state.threadRuntimeStatus?.type==='active' || entry.nativeQueue?.length ||
+          !last || last.turnId!==command.turnId || !['interrupted','cancelled','failed'].includes(last.status))
+        throw Error('任务已变化，请刷新后重试');
+      if(!this.client.continueTurn)throw Error('请更新电脑插件');
+      if(entry.continuing===last.turnId)throw Error('已提交继续请求，请等待电脑确认');
+      entry.continuing=last.turnId;
+      try { await this.client.continueTurn(threadId,last.turnId); }
+      catch(error){ if(entry.continuing===last.turnId)delete entry.continuing; throw error; }
     } else if(command.op==='queue-resume'){
-      if(active)throw Error('当前任务仍在执行，请等待停止完成');
+      if(active||entry.requestStatus||state.threadRuntimeStatus?.type==='active')throw Error('当前任务仍在执行，请等待停止完成');
       if(typeof this.client.resumeQueue!=='function')throw Error('请更新电脑实时聊天兼容桥以继续队列');
       if(!(entry.nativeQueue||[]).length||entry.nativeQueue[0].id!==command.messageId)throw Error('队列首条已变化，请刷新');
       await this.client.resumeQueue(threadId,command.messageId);this.emit('changed');
@@ -941,10 +989,7 @@ export class DesktopBridge extends EventEmitter {
   async modelOptions(threadId){
     const entry=this.entries.get(threadId);
     if(!entry?.ready)throw Error('桌面聊天尚未就绪');
-    if(!this.modelCatalog || Date.now()-this.modelCatalogAt>60000){
-      if(!this.historyReader?.models)throw Error('当前桌面版本不支持模型列表');
-      this.modelCatalog=await this.historyReader.models();this.modelCatalogAt=Date.now();
-    }
+    await this.availableModels();
     entry.modelSettings=await this.client.readModelSettings(threadId,entry.owner);
     return {models:this.modelCatalog,current:{model:entry.modelSettings?.model||'',effort:entry.modelSettings?.reasoningEffort||'',serviceTier:entry.store.state?.latestThreadSettings?.serviceTier??'default'}};
   }

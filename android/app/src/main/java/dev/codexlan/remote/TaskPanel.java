@@ -60,7 +60,6 @@ final class TaskPanel {
         this.button=button;
         prefs=ui.activity.getSharedPreferences("task-panel",Context.MODE_PRIVATE);
         button.setOnClickListener(v->{
-            if(split.reopen(1)){refreshDrawer();return;}
             if(drawer!=null&&drawer.isShowing())drawer.dismiss();
             else open(hasProposal()&&running()==0);
         });
@@ -474,7 +473,7 @@ final class TaskPanel {
     private void open(boolean showPlans){
         selectedTab=showPlans?2:1;
         if(drawer!=null&&drawer.isShowing()){refreshDrawer();return;}
-        drawer=split.panel(1);
+        drawer=split.taskPanel();
         drawerKey="";
         LinearLayout page=ui.panel(drawer,"");
         page.removeViewAt(0);

@@ -151,6 +151,14 @@ function resolveProviderAndModel(state, rawModel, explicitProvider) {
   return { provider: model, model, autoRouted: true };
 }
 
+// Keep selection changes distinct from the upstream that answered an auto-routed call.
+function selectModel(state, model, anchor) {
+  if (state.selection && model !== state.selection && anchor) {
+    (anchor.modelChanges ??= []).push({from:state.selection, to:model});
+  }
+  state.selection = model;
+}
+
 function processRolloutLine(state, line) {
   let row;
   try { row = JSON.parse(line); } catch { return; }
@@ -166,6 +174,9 @@ function processRolloutLine(state, line) {
 
   if (row.type === 'turn_context') {
     if (typeof payload.model === 'string' && payload.model) {
+      if (!state.currentTurn || state.currentTurn.turnId === payload.turn_id) {
+        selectModel(state, payload.model, state.previousTurn);
+      }
       const parsed = parseModelSetting(payload.model);
       state.activeProviderPrefix = parsed.provider;
       state.activeBaseModel = parsed.model;
@@ -178,6 +189,7 @@ function processRolloutLine(state, line) {
     if (kind === 'thread_settings_applied') {
       const settings = payload.thread_settings || {};
       if (typeof settings.model === 'string' && settings.model) {
+        selectModel(state, settings.model, state.currentTurn);
         const parsed = parseModelSetting(settings.model);
         state.activeProviderPrefix = parsed.provider;
         state.activeBaseModel = parsed.model;
@@ -194,6 +206,10 @@ function processRolloutLine(state, line) {
       }
       if (turnId) {
         const turn = getOrCreateTurn(state, turnId);
+        if (state.currentTurn !== turn) {
+          state.previousTurn = state.currentTurn;
+          state.currentTurn = turn;
+        }
         if (state.contextLimit > 0) turn.contextLimit = state.contextLimit;
         turn.startedAtMs = Number.isFinite(payload.started_at) ? payload.started_at * 1000 : tsMs;
       }
@@ -680,7 +696,8 @@ export class TokenStatsReader {
           })
         : null;
       const formatted = formatTurnMetrics(resolvedTurn, samples);
-      if (formatted) result.set(turn.turnId, formatted);
+      if (turn.modelChanges) result.set(turn.turnId, {...formatted, modelChanges:turn.modelChanges.slice()});
+      else if (formatted) result.set(turn.turnId, formatted);
     }
     return result;
   }

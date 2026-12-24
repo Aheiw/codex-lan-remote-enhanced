@@ -90,6 +90,23 @@ function makeTempHome() {
   return mkdtempSync(path.join(tmpdir(), 'codex-token-stats-'));
 }
 
+test('model switches distinguish provider changes even after failed calls with no usage', async t=>{
+  const home=makeTempHome();
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const day=localDateKey(), dir=path.join(home,'sessions',...day.split('-'));
+  mkdirSync(dir,{recursive:true});
+  const id='11111111-1111-4111-8111-111111111111';
+  const setting=model=>({type:'event_msg',payload:{type:'thread_settings_applied',thread_settings:{model}}});
+  const a='cpx-route-aaaa/x',b='cpx-route-bbbb/x';
+  const rows=[setting(a),{type:'event_msg',payload:{type:'task_started',turn_id:'failed'}},
+    {type:'turn_context',payload:{turn_id:'failed',model:a}},setting(b),setting(b)];
+  writeFileSync(path.join(dir,`rollout-${id}.jsonl`),rows.map(r=>JSON.stringify(r)).join('\n')+'\n');
+  const bridge=new DesktopBridge([],{tokenStats:new TokenStatsReader({codexHome:home,requestLogPath:''}),
+    historyReader:{close(){},models:async()=>[{model:a,displayName:'X（A）'},{model:b,displayName:'X（B）'}]}});
+  t.after(()=>bridge.close());
+  assert.deepEqual((await bridge.displayMetrics(id)).get('failed').modelChanges,[{from:'X（A）',to:'X（B）'}]);
+});
+
 test('TokenStatsReader parses rollout incrementally, deduplicates response_id, and groups provider/auto model', async () => {
   const home = makeTempHome();
   try {

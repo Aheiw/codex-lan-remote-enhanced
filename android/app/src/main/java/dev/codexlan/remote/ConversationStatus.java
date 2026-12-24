@@ -7,6 +7,7 @@ final class ConversationStatus {
 
     static boolean working(JSONObject row) {
         if (row == null || !row.optBoolean("ready", true)) return false;
+        if (row.optBoolean("ownerWorking") || row.optJSONObject("requestStatus") != null) return true;
         if (row.has("activeTurnId")) {
             String activeTurnId = row.optString("activeTurnId").trim();
             return !activeTurnId.isEmpty() && !"null".equals(activeTurnId);
@@ -18,7 +19,7 @@ final class ConversationStatus {
         String id = row.optString("id");
         Boolean active = confirmed.get(id);
         if (id.equals(selected) && row.optBoolean("ready")) {
-            if (row.optBoolean("historyPending") || row.optBoolean("metadataOnly")
+            if (row.optBoolean("historyPending") || row.optBoolean("metadataOnly") || row.optBoolean("ownerPending")
                     || !row.has("activeTurnId") && !row.has("runtimeStatus")) {
                 return working(row) || Boolean.TRUE.equals(active);
             }

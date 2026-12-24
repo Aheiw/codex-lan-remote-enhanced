@@ -7,6 +7,35 @@ import { summarizeThread } from '../server/thread-state.mjs';
 import { findChatFile } from '../server/chat-files.mjs';
 import http from 'node:http';
 
+test('continue requires the same stopped turn, an idle desktop and single dispatch',async t=>{
+  const client=new ModernDesktopClient();
+  client.enableThreadControl('chat');
+  let busy=true, sent=0;
+  client.readThreadStatus=async()=>busy;
+  client.rpc=async method=>{
+    assert.equal(method,'thread/turns/list');
+    return {data:[{id:'last',status:'failed'}]};
+  };
+  client.startTurn=async(id,text)=>{assert.equal(id,'chat');assert.equal(text,'继续');sent++};
+  const bridge=new DesktopBridge([{id:'chat'}]);
+  t.after(()=>bridge.close());
+  bridge.client=client;
+  client.initialized=true;
+  const entry=bridge.entries.get('chat');
+  entry.ready=true;
+  entry.store.state={turns:[{turnId:'last',status:'failed',items:[]}]};
+  const resume=()=>bridge.command('chat',{op:'continue',turnId:'last'});
+  await assert.rejects(resume(),/已变化/);
+  busy=false;
+  await assert.rejects(bridge.command('chat',{op:'continue',turnId:'old'}),/已变化/);
+  entry.requestStatus={phase:'generating'};
+  await assert.rejects(resume(),/已变化/);
+  entry.requestStatus=null;
+  await resume();
+  await assert.rejects(resume(),/已提交/);
+  assert.equal(sent,1);
+});
+
 test('live work wins over late interrupted history, confirmed stops and failures still settle',async()=>{
   const client=new ModernDesktopClient();
   const state={id:'a',turns:[{turnId:'t',status:'inProgress',items:[]}]};

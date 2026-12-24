@@ -1,2 +1,0 @@
-<translate xmlns:android="http://schemas.android.com/apk/res/android"
-    android:toXDelta="100%" android:duration="200" android:interpolator="@android:anim/decelerate_interpolator" />

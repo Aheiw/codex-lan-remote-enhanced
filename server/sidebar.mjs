@@ -57,7 +57,9 @@ export function groupThreads(threads, state = {}) {
   const result = threads.map((thread, index) => {
     const assigned = assignments[thread.id];
     // Desktop only infers membership at the project root. A nested cwd can be an independent chat.
-    const projectId = assigned ? assigned.projectId : state._desktopCatalog ? undefined : thread.projectId;
+    // A native move can precede the legacy sidebar assignment. Only honor a
+    // native ID matched to a visible project, never an unregistered workspace.
+    const projectId = assigned ? assigned.projectId : thread.projectId;
     const project = projectless.has(thread.id) ? undefined
       : assigned || projectId ? byId.get(projectId) : byRoot.get(normalized(thread.cwd));
     const section = thread.section;

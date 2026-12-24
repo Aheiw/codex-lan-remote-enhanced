@@ -1,11 +1,26 @@
 // Separate read-only app-server for persisted metadata/history. Never resumes a thread.
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { resolveCodexHome } from './token-stats.mjs';
 import { projectTurnItems } from './turn-timeline.mjs';
 import { accountUsage } from './account-usage.mjs';
 import { desktopSidebar, groupThreads, PINNED_SECTION_ID } from './sidebar.mjs';
 import { resolveDesktopBinary } from './desktop-binary.mjs';
 import { taskFailure, taskFailureDetail } from './task-failure.mjs';
+
+// The native model/list omits Codex++ group labels for unsuffixed models.
+// Only decorate entries the desktop already exposed, never synthesize a route.
+export function modelGroupLabels(catalog) {
+  const groups = new Map();
+  for (const row of catalog?.models || []) {
+    const group = String(row.codex_plus_group || '').trim();
+    if (!row.slug || !group || group === '自动组' || /[:/@?=\\\r\n]|^(?:sk-|bearer |cpx-route-)/i.test(group) || group.length > 64) continue;
+    groups.set(row.slug, groups.has(row.slug) && groups.get(row.slug) !== group ? '' : group);
+  }
+  return groups;
+}
 export class HistoryReader {
   constructor(binary, {sidebarReader = desktopSidebar} = {}) { this.binary = binary; this.sidebarReader=sidebarReader;this.pending = new Map(); this.sequence = 0; }
   async connect() {
@@ -80,10 +95,11 @@ export class HistoryReader {
         if(!p.id||!p.name||!rootPaths?.length)continue;
         const legacy=[...projects.values()].find(old=>!old.nativeId&&old.rootPaths?.some(root=>root.toLowerCase()===rootPaths[0].toLowerCase()));
         const id=legacy?.id||p.id;
-        projects.set(id,{id,name:p.name,rootPaths,nativeId:p.id});
+        if(sidebar._desktopCatalog&&!projects.has(id))continue;
+        projects.set(id,{...(projects.get(id)||{id,name:p.name,rootPaths}),nativeId:p.id});
       }
     }catch{ /* Older app servers expose only legacy projects. */ }
-    if(!sidebar._desktopCatalog)sidebar['local-projects']=Object.fromEntries(projects);
+    sidebar['local-projects']=Object.fromEntries(projects);
     this.workspaces=new Map([...projects].filter(([,p])=>p.rootPaths?.[0]));
     try{const pinned=[];let cursor;const seen=new Set();do{const page=await this.request('thread/list',{limit:100,sectionId:PINNED_SECTION_ID,sortKey:'section_position',...(cursor?{cursor}:{})});pinned.push(...(page.data||[]).map(row=>row.id));cursor=page.nextCursor;if(cursor&&seen.has(cursor))throw Error('置顶分页游标重复');if(cursor)seen.add(cursor);}while(cursor);sidebar._desktopPinnedIds=pinned;}catch{ /* Older desktop versions retain legacy pin order. */ }
     return groupThreads([...new Map(threads.map(row=>[row.id,row])).values()], sidebar);
@@ -93,6 +109,11 @@ export class HistoryReader {
   }
   async models() {
     await this.connect();
+    let groups = new Map();
+    try {
+      const file = join(resolveCodexHome(), 'model-catalogs', 'codex-plus-gateway.json');
+      groups = modelGroupLabels(JSON.parse(await readFile(file, 'utf8')));
+    } catch { /* Native installs have no Codex++ catalog. */ }
     const result=[];let cursor;
     for(let page=0;page<5;page++){
       const value=await this.request('model/list',{limit:100,includeHidden:false,...cursor?{cursor}:{}});
@@ -104,6 +125,10 @@ export class HistoryReader {
         serviceTiers:(model.serviceTiers||[]).map(tier=>({id:tier.id,name:tier.name,description:tier.description||''})),
       })));
       cursor=value.nextCursor;if(!cursor)break;
+    }
+    for (const row of result) {
+      const group = groups.get(row.model);
+      if (group && !/[（(][^()（）]+[）)]$/.test(row.displayName)) row.displayName += `（${group}）`;
     }
     return result;
   }

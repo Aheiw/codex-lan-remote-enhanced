@@ -379,7 +379,7 @@ export class ModernDesktopClient extends EventEmitter {
       const thread=resumed.thread;
       if(!thread?.id)throw Error('桌面未确认聊天已加载');
       if(['notLoaded','unloaded'].includes(thread.status?.type))throw Error('桌面聊天仍未加载');
-      const state={id,cwd:thread.cwd,turns:[],requests:[],threadRuntimeStatus:thread.status,latestThreadSettings:this.settings.get(id),latestModel:this.settings.get(id)?.model};
+      const state={id,cwd:thread.cwd,turns:[],requests:[],ownerPending:true,threadRuntimeStatus:thread.status,latestThreadSettings:this.settings.get(id),latestModel:this.settings.get(id)?.model};
       state.accessMode=resumed.accessMode;
       this.states.set(id,state);
       this.initializing.delete(id);
@@ -488,6 +488,7 @@ export class ModernDesktopClient extends EventEmitter {
         }
       }
       state.turns=loaded.slice(-50);
+      state.ownerPending=false;
       state.canonicalWindow=true;
       if(this.tasksAvailable){
         void this.readTaskState(id,state).catch(()=>{});
@@ -741,6 +742,14 @@ export class ModernDesktopClient extends EventEmitter {
       await this.rpc('thread/queue/add',{threadId:id,clientUserMessageId:item.clientUserMessageId||item.id,input:Array.isArray(nextInput)&&nextInput.length?nextInput:attachmentInput(i===0?text:item.prompt,[])});
     }
     return this.refreshQueue(id);
+  }
+  async continueTurn(id,turnId){
+    this.guard(id);
+    const latest=await this.rpc('thread/turns/list',{threadId:id,limit:1,sortDirection:'desc',itemsView:'full'});
+    const last=latest.data?.[0];
+    if(!last || last.id!==turnId || !['interrupted','cancelled','failed'].includes(last.status?.type||last.status)
+       || await this.readThreadStatus(id,1800)!==false)throw Error('任务已变化，请重新同步');
+    return this.startTurn(id,'继续');
   }
   async resumeQueue(id,messageId){
     this.guard(id);const latest=await this.rpc('thread/turns/list',{threadId:id,limit:1,sortDirection:'desc',itemsView:'full'});

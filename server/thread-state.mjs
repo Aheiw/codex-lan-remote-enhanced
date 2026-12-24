@@ -118,7 +118,6 @@ export function summarizeThread(state, turnCache = null) {
     const compacting = lastLiveItem?.type === 'contextCompaction' && !lastLiveItem.completedAtMs &&
       (lastLiveItem.status === 'inProgress' || (!lastLiveItem.status && lastLiveItem.startedAtMs > 0));
     const retrying=transientFailure(active)||(state?.liveError?.willRetry?classifyError(state.liveError):'');
-    const retryLabel={rateLimit:'请求受限，正在自动重试…',network:'网络或连接波动，正在自动重试…',server:'模型服务暂时异常，正在自动重试…',quota:'额度受限，正在等待重试…',auth:'鉴权异常，正在重试…'}[retrying];
     const model = state?.latestThreadSettings?.model || state?.latestModel || active.model || active.params?.model || '';
     const startedAtMs = lastLiveItem?.startedAtMs || active.turnStartedAtMs;
     const withTelemetry = value => ({
@@ -126,7 +125,7 @@ export function summarizeThread(state, turnCache = null) {
       ...(model ? { model } : {}),
       ...(Number.isSafeInteger(startedAtMs) && startedAtMs > 0 ? { startedAtMs } : {}),
     });
-    if (retrying) activity = withTelemetry({ label: retryLabel || '遇到临时错误，正在自动重试…' });
+    if (retrying) activity = withTelemetry({ label: '正在自动重试…' });
     else if (state?.requests?.length) activity = withTelemetry({ label: '等待处理审批或输入…' });
     else if (compacting) activity = withTelemetry({ label: '正在压缩上下文…' });
     else if (last?.type === 'tool' && summarizedTurns.at(-1).timeline.some(row => row.type === 'tool' && row.status === 'inProgress')) activity = withTelemetry({ label: '正在执行工具…' });

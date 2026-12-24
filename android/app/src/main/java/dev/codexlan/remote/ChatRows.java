@@ -193,6 +193,8 @@ final class ChatRows {
         List<Row> rows=new ArrayList<>();
         String chat=thread.optString("id");
         boolean terminalStatusReady=MobileState.terminalStatusReady(thread);
+        boolean working=ConversationStatus.working(thread);
+        boolean lastHasNotice=false;
         boolean terminalStatusPending=false;
         String activeId = MobileState.activeTurnId(thread);
         JSONObject activity = thread.optJSONObject("activity");
@@ -291,11 +293,12 @@ final class ChatRows {
             }
             String status=turn.optString("status"), failure=turn.optString("failureReason");
             if("failed".equals(status)||!failure.isEmpty()||"interrupted".equals(status)||"cancelled".equals(status)){
-                if(!terminalStatusReady || active)terminalStatusPending=true;
+                if(!terminalStatusReady || active || (working && i==turns.length()-1))terminalStatusPending=true;
                 else{
+                    lastHasNotice=i==turns.length()-1;
                     boolean isError="failed".equals(status)||!failure.isEmpty();
                     String reason=failure.isEmpty()?"failed":failure;
-                    String detail=isError?turn.optString("failureDetail"):"此轮执行已被中断，可继续发送消息或重试。";
+                    String detail=isError?turn.optString("failureDetail"):"";
                     if(isError&&detail.isEmpty())detail=MobileState.failureDetail(reason);
                     rows.add(new Row(prefix+"notice","notice",new JSONObject().put("error",isError).put("title",isError?MobileState.failureTitle(reason):"任务已停止").put("detail",detail)));
                 }
@@ -307,17 +310,19 @@ final class ChatRows {
                     rows.add(new Row(prefix+"turn_usage","turn_usage",new JSONObject().put("summary",summary).put("usage",usage)));
                 }
             }
+            JSONObject metrics=turn.optJSONObject("usage");
+            JSONArray changes=metrics==null?null:metrics.optJSONArray("modelChanges");
+            if(changes!=null)for(int j=0;j<changes.length();j++){
+                JSONObject change=changes.optJSONObject(j);
+                if(change!=null&&!change.optString("from").equals(change.optString("to")))
+                    rows.add(new Row(prefix+"model:"+j,"modelChange",change));
+            }
         }
-        if(MobileState.activeTurnId(thread).isEmpty()&&"systemError".equals(thread.optString("runtimeStatus"))){
+        if(!working&&!lastHasNotice&&"systemError".equals(thread.optString("runtimeStatus"))){
             if(!terminalStatusReady)terminalStatusPending=true;
             else{
-                int last=rows.size()-1;
-                if(last>=0&&"turn_usage".equals(rows.get(last).type))last--;
-                boolean alreadyError=last>=0&&"notice".equals(rows.get(last).type)&&rows.get(last).data.optBoolean("error");
-                if(!alreadyError){
-                    rows.removeIf(row->row.type.equals("welcome"));
-                    rows.add(new Row(chat+":runtime-error","notice",new JSONObject().put("error",true).put("title","电脑端运行异常").put("detail","电脑端 Codex 会话状态异常，任务已停止，请检查电脑端或重试。")));
-                }
+                rows.removeIf(row->row.type.equals("welcome"));
+                rows.add(new Row(chat+":runtime-error","notice",new JSONObject().put("error",true).put("title","任务已中断")));
             }
         }
         // A usable reply is already visible. History backfill must not cover it
@@ -329,7 +334,7 @@ final class ChatRows {
                 break;
             }
         }
-        if(terminalStatusPending && activeId.isEmpty() && !hasVisibleReply){
+        if(terminalStatusPending && !working && !thread.optBoolean("ownerPending") && !hasVisibleReply){
             rows.removeIf(row->row.type.equals("welcome"));
             rows.add(new Row(chat+":sync-status","notice",new JSONObject().put("error",false).put("title","任务状态待确认").put("detail","正在同步聊天状态…")));
         }

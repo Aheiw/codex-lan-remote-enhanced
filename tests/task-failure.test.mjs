@@ -39,7 +39,11 @@ test('terminal failure details explain the cause while redacting credentials and
   assert.ok(!detail.includes('top-secret'));
   assert.ok(!detail.includes('access-secret'));
   assert.ok(!detail.includes('url-secret'));
-  assert.ok(detail.endsWith('AUTH_FAILED'));
+  assert.ok(!detail.includes('AUTH_FAILED'));
+  const message='unexpected status 502 Bad Gateway, url: http://127.0.0.1:57321/gw/codex/v1/responses';
+  const failed={error:{message:message+'?private=1',codexErrorInfo:{httpConnectionFailed:{httpStatusCode:502}}}};
+  assert.equal(taskFailure(failed),'server');
+  assert.equal(taskFailureDetail(failed),message);
   assert.equal(taskFailureDetail({error:{message:'temporary',willRetry:true}}),'');
   assert.equal(taskFailureDetail({error:{message:'x'.repeat(500)}}).length,360);
 });

@@ -611,11 +611,13 @@ public final class MainActivity extends Activity {
         status.setMinHeight(ui.dp(25));
         status.setGravity(Gravity.CENTER_VERTICAL);
         status.setTextIsSelectable(false);
-        status.setMaxLines(2);
+        status.setSingleLine(true);
         status.setEllipsize(TextUtils.TruncateAt.END);
         status.setContentDescription("切换连接方式");
-        statusLine.addView(status, new LinearLayout.LayoutParams(0, -2, 1));
-        heading.addView(statusLine);
+        statusLine.addView(status, new LinearLayout.LayoutParams(0, -1, 1));
+        sendStatus = new ComposerStatusView(ui);
+        statusLine.addView(sendStatus, new LinearLayout.LayoutParams(0, -1, 1));
+        heading.addView(statusLine, new LinearLayout.LayoutParams(-1, ui.dp(25)));
         connectionProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         connectionProgress.setIndeterminate(true);
         connectionProgress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(ui.accent));
@@ -745,7 +747,7 @@ public final class MainActivity extends Activity {
         root.addView(questionArea, new LinearLayout.LayoutParams(-1, -2));
 
         LinearLayout dock = ui.vertical();
-        dock.setPadding(ui.dp(10), ui.dp(4), ui.dp(10), ui.dp(8));
+        dock.setPadding(ui.dp(10), ui.dp(4), ui.dp(10), ui.dp(5));
         dock.setBackground(ui.cardSurface(38,38,38,24));
         voiceReady = VoiceModels.ready(this) && getPreferences(MODE_PRIVATE).getBoolean("voiceEnabled", true);
 
@@ -768,7 +770,7 @@ public final class MainActivity extends Activity {
         boolean landscape=getResources().getConfiguration().orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE;
         composer.setMaxLines(landscape?2:6);
         composer.setMinLines(1);
-        composer.setPadding(ui.dp(12), ui.dp(12), ui.dp(8), ui.dp(12));
+        composer.setPadding(ui.dp(12), ui.dp(9), ui.dp(8), ui.dp(5));
         composer.setText(drafts.containsKey(selectedThreadId) ? drafts.get(selectedThreadId) : "");
 
         HorizontalScrollView attachmentScroll = new HorizontalScrollView(this);
@@ -814,17 +816,20 @@ public final class MainActivity extends Activity {
         usageStrip=ui.text("",11,ui.muted);
         usageStrip.setGravity(Gravity.CENTER);
         usageStrip.setTextIsSelectable(false);
-        usageStrip.setPadding(0,ui.dp(3),0,ui.dp(3));
-        usageStrip.setVisibility(View.GONE);
+        usageStrip.setPadding(0,0,0,0);
+        usageStrip.setSingleLine(true);
+        usageStrip.setEllipsize(TextUtils.TruncateAt.END);
+        if (Build.VERSION.SDK_INT >= 26) usageStrip.setAutoSizeTextTypeUniformWithConfiguration(
+            9,11,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+        usageStrip.setVisibility(View.INVISIBLE);
         usageStrip.setOnClickListener(v->{
             JSONObject usage=UsagePresentation.latestTurnUsage(currentThread);
             new AlertDialog.Builder(this).setTitle("上下文与性能")
                 .setMessage(taskPanel.usage()+"\n"+UsagePresentation.composerStatusText(usage)+"\n"+UsagePresentation.turnSummaryText(usage))
                 .setPositiveButton("关闭",null).show();
         });
-        sendStatus = new ComposerStatusView(ui, root);
+        dock.addView(usageStrip,new LinearLayout.LayoutParams(-1,ui.dp(20)));
         root.addView(dock);
-        root.addView(usageStrip);
 
         send.setOnLongClickListener(v -> {
             if (speechInput != null && speechInput.running()) speechInput.stop();
@@ -833,10 +838,6 @@ public final class MainActivity extends Activity {
             return true;
         });
 
-        sendStatus.setStatusText("正在同步聊天状态…");
-        LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(-1, -2);
-        statusParams.leftMargin = statusParams.rightMargin = -ui.dp(10);
-        root.addView(sendStatus, statusParams);
         sendStatus.setOnClickListener(view -> {
             if (sendStatus.showDetails()) return;
             if (isSending()) return;
@@ -858,7 +859,18 @@ public final class MainActivity extends Activity {
             }
             if(taskPanel.submitGoal(attachments!=null&&attachments.hasFiles()))return;
             String action = composerAction();
-            if ("interrupt".equals(action)) {
+            if ("queue-resume".equals(action) || "goal-resume".equals(action) || "continue".equals(action)) {
+                try {
+                    if ("queue-resume".equals(action)) {
+                        command(new JSONObject().put("op", action).put("messageId", currentThread.getJSONArray("queuedMessages").getJSONObject(0).getString("id")), false);
+                    } else if ("goal-resume".equals(action)) {
+                        command(new JSONObject().put("op","goal-set").put("status","active").put("version",currentThread.getJSONObject("tasks").getString("goalVersion")), false);
+                    } else {
+                        JSONArray turns=currentThread.getJSONArray("turns");
+                        command(new JSONObject().put("op",action).put("turnId",turns.getJSONObject(turns.length()-1).getString("id")),false);
+                    }
+                } catch (Exception e) { ui.toast(ui.error(e)); }
+            } else if ("interrupt".equals(action)) {
                 try {
                     command(new JSONObject().put("op", "interrupt").put("turnId", MobileState.activeTurnId(currentThread)), false);
                 } catch (Exception e) {
@@ -1281,7 +1293,8 @@ public final class MainActivity extends Activity {
         boolean hasFiles = attachments != null && attachments.hasFiles();
         boolean empty = composer.getText().toString().trim().isEmpty() && !hasFiles;
         boolean stop = "interrupt".equals(action) && !dictating;
-        boolean voice = empty && !stop && !isSending() && (voiceReady || dictating);
+        boolean resume = !dictating && (action.endsWith("-resume") || "continue".equals(action));
+        boolean voice = empty && !stop && !resume && !isSending() && (voiceReady || dictating);
 
         send.setEnabled((ready && !"none".equals(action) || voice) && (!hasFiles || attachments.ready()));
         send.setAlpha(send.isEnabled() ? 1f : .35f);
@@ -1290,12 +1303,12 @@ public final class MainActivity extends Activity {
             addAttachment.setAlpha(addAttachment.isEnabled() ? 1f : .4f);
         }
 
-        String iconName = stop ? "stop" : voice ? "voice" : "send";
+        String iconName = stop ? "stop" : resume ? "play" : voice ? "voice" : "send";
         String visualKey = iconName + ":" + empty + ":" + palette.dark;
         if (!visualKey.equals(lastSendVisualKey)) {
             lastSendVisualKey = visualKey;
             send.setStateListAnimator(null);
-            int fill = voice || stop ? 0xff1e1f21 : empty ? ui.muted : palette.dark ? 0xff3478f6 : 0xff2867d7;
+            int fill = voice || stop || resume ? 0xff1e1f21 : empty ? ui.muted : palette.dark ? 0xff3478f6 : 0xff2867d7;
             send.setBackground(new android.graphics.drawable.InsetDrawable(ui.pressable(ui.rounded(fill,18),18,true),ui.dp(4)));
             send.setPadding(ui.dp(12),0,ui.dp(12),0);
             send.setGravity(Gravity.CENTER);
@@ -1308,6 +1321,7 @@ public final class MainActivity extends Activity {
             dictating && empty ? "正在语音输入，点击结束"
                 : isSending() ? "正在提交"
                 : stop ? (voiceReady ? "停止当前回复，长按语音输入" : "停止当前回复")
+                : resume ? ("queue-resume".equals(action) ? "继续队列" : "goal-resume".equals(action) ? "恢复目标" : "发送继续")
                 : voice ? "语音输入，长按开始"
                 : "queue".equals(action) ? "排队发送"
                 : "steer".equals(action) ? "插话发送"
@@ -1326,13 +1340,13 @@ public final class MainActivity extends Activity {
 
         if (sendStatus != null) {
             if (currentState == null || !currentState.optBoolean("online")) {
-                sendStatus.setStatusText(SessionService.message);
+                sendStatus.setStatusText(SessionService.phase == SessionService.ConnectionPhase.CONNECTING ? "" : "点此重连");
             } else if (creationChoice == chatChoice) {
                 sendStatus.setStatusText("正在创建新会话…");
             } else if (modelChanges.containsKey(selectedThreadId)) {
                 sendStatus.setStatusText("正在更新模型设置…");
             } else if (bridgeUnavailable(currentThread)) {
-                sendStatus.setStatusText("请在电脑的 Codex++ 中热重载拓展 · 点此重试");
+                sendStatus.setStatusText("拓展离线 · 重试");
             } else if (!openingChat.isEmpty() && openingChat.equals(selectedThreadId)) {
                 sendStatus.setStatusText("正在同步新会话…");
             } else if (currentThread != null && currentThread.optBoolean("ready") && (active || currentThread.optJSONObject("requestStatus") != null)) {
@@ -1577,7 +1591,7 @@ public final class MainActivity extends Activity {
         String stopSummary = MobileState.turnStopSummary(thread);
         if (thread.optJSONArray("approvals") != null && thread.optJSONArray("approvals").length() > 0) return "等待审批";
         if (thread.optJSONArray("questions") != null && thread.optJSONArray("questions").length() > 0) return "等待回复";
-        if (!MobileState.activeTurnId(thread).isEmpty()) return "正在处理";
+        if (ConversationStatus.working(thread)) return "正在处理";
         if (!MobileState.terminalStatusReady(thread)
                 && (thread.optBoolean("historyPending") || !thread.optBoolean("historyReady", true))) {
             return "已连接电脑 · 历史补充中";
@@ -1823,7 +1837,7 @@ public final class MainActivity extends Activity {
         if((usage==null||usage.isNull("contextPercent"))&&Double.isFinite(taskPanel.percent()))
             stats+=(stats.isEmpty()?"":" · ")+"上下文 "+UsagePresentation.percentText(taskPanel.percent());
         usageStrip.setText(stats);
-        usageStrip.setVisibility(stats.isEmpty()?View.GONE:View.VISIBLE);
+        usageStrip.setVisibility(stats.isEmpty()?View.INVISIBLE:View.VISIBLE);
         String permission=currentThread==null?"":currentThread.optString("accessMode");
         access.setText(switch(permission){
             case "dangerFullAccess" -> "完全访问";
@@ -2710,6 +2724,8 @@ public final class MainActivity extends Activity {
             } else if ("tool".equals(row.type)) {
                 wrapper.setPadding(0, 0, 0, 0);
                 wrapper.addView(toolCard(row.data, row.key));
+            } else if ("modelChange".equals(row.type)) {
+                wrapper.addView(modelChangeRow(row.data));
             } else if ("contextCompaction".equals(row.type)) {
                 TextView compacted = ui.text("上下文已自动压缩", 13, ui.muted);
                 UiIcon compact = new UiIcon("compact", ui.muted);
@@ -2857,31 +2873,46 @@ public final class MainActivity extends Activity {
         return wrapper;
     }
 
+    private View modelChangeRow(JSONObject data) {
+        android.widget.FrameLayout row=new android.widget.FrameLayout(this);
+        row.setPadding(0,ui.dp(8),0,ui.dp(8));
+        View line=new View(this);
+        line.setBackgroundColor(palette.dark?0xff47484b:0xffdedfe2);
+        row.addView(line,new android.widget.FrameLayout.LayoutParams(-1,Math.max(1,ui.dp(1)),Gravity.CENTER));
+        TextView text=ui.text("模型已从 "+data.optString("from")+" 更改为 "+data.optString("to")+"。",12,ui.muted);
+        text.setGravity(Gravity.CENTER);
+        text.setPadding(ui.dp(6),0,ui.dp(6),0);
+        UiIcon cube=new UiIcon("cube",ui.muted), info=new UiIcon("info",ui.muted);
+        for (UiIcon icon:new UiIcon[]{cube,info}) icon.setBounds(0,0,ui.dp(15),ui.dp(15));
+        text.setCompoundDrawablesRelative(cube,null,info,null);
+        text.setCompoundDrawablePadding(ui.dp(5));
+        text.setBackgroundColor(ui.background);
+        android.widget.FrameLayout.LayoutParams position=new android.widget.FrameLayout.LayoutParams(-2,-2,Gravity.CENTER);
+        position.setMargins(ui.dp(12),0,ui.dp(12),0);
+        row.addView(text,position);
+        return row;
+    }
+
     private View noticeCard(JSONObject data) {
-        boolean isError = data.optBoolean("error");
-        LinearLayout card = ui.vertical();
-        card.setPadding(ui.dp(14), ui.dp(10), ui.dp(14), ui.dp(10));
-        GradientDrawable shape = ui.rounded(
-            isError ? (palette.dark ? 0xff362224 : 0xfffdecea) : (palette.dark ? 0xff2b2a24 : 0xfff6f3e8),
-            14
-        );
-        shape.setStroke(
-            Math.max(1, ui.dp(1)),
-            isError ? (palette.dark ? 0xff7a3438 : 0xffe5a8a6) : (palette.dark ? 0xff5a5544 : 0xffdcd3b8)
-        );
+        LinearLayout card = new LinearLayout(this);
+        card.setPadding(ui.dp(12), ui.dp(12), ui.dp(12), ui.dp(12));
+        GradientDrawable shape=ui.rounded(palette.dark?0xff202124:Color.WHITE,12);
+        shape.setStroke(Math.max(1,ui.dp(1)),palette.dark?0xff494a4d:0xffdedfe2);
         card.setBackground(shape);
-
-        TextView title = ui.text(data.optString("title", "任务已停止"), 14, isError ? (palette.dark ? 0xffff9e99 : 0xffb3261e) : ui.foreground);
-        title.setTypeface(null, Typeface.BOLD);
-        title.setPadding(0, 0, 0, ui.dp(2));
-        card.addView(title);
-
-        String detail = data.optString("detail");
-        if (!detail.isEmpty()) {
-            TextView body = ui.text(detail, 13, ui.muted);
-            body.setPadding(0, ui.dp(2), 0, 0);
-            card.addView(body);
-        }
+        View icon=new View(this);
+        icon.setBackground(new UiIcon(data.optBoolean("error")?"alert":"info",ui.foreground));
+        card.addView(icon,new LinearLayout.LayoutParams(ui.dp(18),ui.dp(18)));
+        String detail=data.optString("detail");
+        if(detail.isEmpty())detail=data.optString("title","任务已中断");
+        android.text.SpannableString styled=new android.text.SpannableString(detail);
+        java.util.regex.Matcher urls=java.util.regex.Pattern.compile("https?://[^\\s]+").matcher(detail);
+        while(urls.find())styled.setSpan(new android.text.style.ForegroundColorSpan(palette.dark?0xff83b6ff:0xff1667cf),
+            urls.start(),urls.end(),android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        TextView body=ui.text("",14,ui.foreground);
+        body.setText(styled);
+        body.setTextIsSelectable(true);
+        body.setPadding(ui.dp(10),0,0,0);
+        card.addView(body,new LinearLayout.LayoutParams(0,-2,1));
 
         LinearLayout wrapper = ui.vertical();
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
@@ -3046,7 +3077,6 @@ public final class MainActivity extends Activity {
     }
 
     private void chooseChat() {
-        if(split.reopen(0))return;
         if (conversationDrawer != null && conversationDrawer.isShowing()) {conversationDrawer.dismiss();return;}
         if (currentState == null) {
             ui.toast("尚无聊天列表，请先连接电脑");
@@ -3055,7 +3085,7 @@ public final class MainActivity extends Activity {
         refreshCatalogNow();
         try {
             List<JSONObject> rows = ChatCatalog.rows(currentState);
-            Dialog drawer = split.panel(0);
+            Dialog drawer = split.overlay();
             TextView archiving = ui.text("", 13, ui.accent);
             archiving.setTextIsSelectable(false);
             archiving.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -3103,7 +3133,7 @@ public final class MainActivity extends Activity {
                     composer.setText(drafts.containsKey(id) ? drafts.get(id) : "");
                     try { render(currentState); } catch (Exception ignored) {}
                     beginPolling();
-                    if(!split.wide())drawer.dismiss();
+                    drawer.dismiss();
                 },
                 id -> {
                     drawer.dismiss();
@@ -3112,7 +3142,7 @@ public final class MainActivity extends Activity {
                 this::showChatActions
             );
             JSONArray spaces = currentState.optJSONArray("workspaces");
-            if (spaces != null && spaces.length() > 0) {
+            if (spaces != null && spaces.length() > 1) {
                 LinearLayout line = new LinearLayout(this);
                 line.setGravity(Gravity.CENTER_VERTICAL);
                 TextView picker = ui.text("全部工作区  ⌄", 15, ui.foreground);

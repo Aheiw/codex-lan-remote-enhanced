@@ -132,7 +132,7 @@ final class MobileState {
                         turns.put(id, cached);
                     }
                     while(turns.size()>50)turns.remove(turns.keySet().iterator().next());row=copyFields(history).put("turns",new JSONArray(turns.values()));
-                    if(live.optBoolean("ready"))for(String field:new String[]{"ready","writable","activeTurnId","approvals","questions","queueSupported","queueResumeSupported","queuedMessages","metadataOnly","model","reasoningEffort","serviceTier","revision","runtimeStatus","activity","requestStatus","tasks","tasksSupported"})if(live.has(field))row.put(field,live.get(field));
+                    if(live.optBoolean("ready"))for(String field:new String[]{"ready","writable","activeTurnId","approvals","questions","queueSupported","queueResumeSupported","queuedMessages","metadataOnly","model","reasoningEffort","serviceTier","revision","runtimeStatus","activity","requestStatus","tasks","tasksSupported","ownerPending","ownerWorking","continueSupported"})if(live.has(field))row.put(field,live.get(field));
                     for(String field:new String[]{"liveSyncStatus","liveSyncStage","liveSyncAttempts","liveSyncWaitMs"})if(live.has(field))row.put(field,live.get(field));
                 }
                 row.put("historyUpdatedAt",history.optLong("historyUpdatedAt"));}
@@ -198,6 +198,16 @@ final class MobileState {
     static String composerAction(JSONObject state, JSONObject thread, boolean sending, String draft,String mode) {
         if (!unavailableReason(state,thread,sending).isEmpty()) return "none";
         boolean active=!activeTurnId(thread).isEmpty(), hasText=draft!=null && !draft.trim().isEmpty();
+        if (!active && !hasText && terminalStatusReady(thread) && !ConversationStatus.working(thread)) {
+            JSONArray queue = thread.optJSONArray("queuedMessages");
+            if (queue != null && queue.length() > 0) return thread.optBoolean("queueResumeSupported") ? "queue-resume" : "none";
+            JSONObject tasks=thread.optJSONObject("tasks"), goal=tasks==null?null:tasks.optJSONObject("goal");
+            if (goal!=null && "paused".equals(goal.optString("status")) && !tasks.optString("goalVersion").isEmpty()) return "goal-resume";
+            JSONArray turns=thread.optJSONArray("turns");
+            JSONObject last=turns==null?null:turns.optJSONObject(turns.length()-1);
+            if (thread.optBoolean("continueSupported") && last!=null && !last.optString("id").isEmpty()
+                    && last.optString("status").matches("failed|interrupted|cancelled")) return "continue";
+        }
         if(active&&hasText&&"steer".equals(mode))return "steer";
         if(active&&hasText&&"queue".equals(mode)&&!thread.optBoolean("queueSupported"))return "none";
         boolean queued=thread.optBoolean("queueSupported")&&(active||thread.optJSONArray("queuedMessages")!=null&&thread.optJSONArray("queuedMessages").length()>0);
@@ -266,7 +276,7 @@ final class MobileState {
             && "retrying".equals(thread.optString("liveSyncStatus"));
     }
     static boolean terminalStatusReady(JSONObject thread) {
-        if (thread == null || !thread.optBoolean("ready") || thread.optBoolean("historyPending")) return false;
+        if (thread == null || !thread.optBoolean("ready") || thread.optBoolean("historyPending") || thread.optBoolean("ownerPending")) return false;
         return thread.has("historyReady") ? thread.optBoolean("historyReady") : thread.optJSONArray("turns") != null;
     }
     /**
@@ -387,31 +397,14 @@ final class MobileState {
     }
     static String failureTitle(String failureReason) {
         if (failureReason == null || failureReason.isEmpty()) return "";
-        switch (failureReason) {
-            case "quota": return "额度不足，任务已中断";
-            case "rateLimit": return "请求受限，任务已中断";
-            case "contextLimit": return "上下文已满，任务已中断";
-            case "auth": return "鉴权失效，任务已中断";
-            case "network": return "网络异常，任务已中断";
-            case "server": return "服务异常，任务已中断";
-            default: return "电脑端任务出错";
-        }
+        return "任务已中断";
     }
     static String failureDetail(String failureReason) {
-        if (failureReason == null) return "";
-        switch (failureReason) {
-            case "quota": return "请检查电脑端账号额度或服务商余额后重试。";
-            case "rateLimit": return "触发接口速率限制，请稍等片刻再重试。";
-            case "contextLimit": return "当前会话上下文超出模型上限，可新建会话继续。";
-            case "auth": return "请在电脑端 Codex 检查登录状态或 API 密钥配置。";
-            case "network": return "电脑端请求连接超时或断开，请检查网络后重试。";
-            case "server": return "模型服务返回异常，可稍后重新发送任务。";
-            default: return "电脑端执行未能完成，请重试或查看电脑端详情。";
-        }
+        return failureTitle(failureReason);
     }
     static String turnStopSummary(JSONObject thread) {
-        if (!terminalStatusReady(thread) || !activeTurnId(thread).isEmpty()) return "";
-        if ("systemError".equals(thread.optString("runtimeStatus"))) return "电脑端运行异常";
+        if (!terminalStatusReady(thread) || ConversationStatus.working(thread)) return "";
+        if ("systemError".equals(thread.optString("runtimeStatus"))) return "任务已中断";
         JSONArray turns = thread.optJSONArray("turns");
         JSONObject last = turns == null || turns.length() == 0 ? null : turns.optJSONObject(turns.length() - 1);
         if (last == null) return "";

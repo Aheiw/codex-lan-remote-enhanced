@@ -989,9 +989,9 @@ public class MobileStateTest {
         assertEquals(2, rows.size());
         assertEquals("notice", rows.get(1).type);
         assertTrue(rows.get(1).data.getBoolean("error"));
-        assertEquals("网络异常，任务已中断", rows.get(1).data.getString("title"));
+        assertEquals("任务已中断", rows.get(1).data.getString("title"));
         assertEquals("连接 api.example.test 超时（ETIMEDOUT）", rows.get(1).data.getString("detail"));
-        assertEquals("网络异常，任务已中断", MobileState.turnStopSummary(failedThread));
+        assertEquals("任务已中断", MobileState.turnStopSummary(failedThread));
 
         JSONObject interruptedThread = new JSONObject()
             .put("id", "c2")
@@ -1014,7 +1014,7 @@ public class MobileStateTest {
         assertEquals(1, sysRows.size());
         assertEquals("notice", sysRows.get(0).type);
         assertTrue(sysRows.get(0).data.getBoolean("error"));
-        assertEquals("电脑端运行异常", MobileState.turnStopSummary(systemErrorThread));
+        assertEquals("任务已中断", MobileState.turnStopSummary(systemErrorThread));
 
         JSONObject prev = new JSONObject().put("online", true).put("threads", new JSONArray().put(new JSONObject()
             .put("id", "c2").put("ready", true).put("historyReady", true)
@@ -1030,6 +1030,27 @@ public class MobileStateTest {
         JSONObject currPartiallySynced = new JSONObject().put("online", true).put("threads",
             new JSONArray().put(MobileState.copyFields(failedThread).put("historyReady", false)));
         assertEquals(0, MobileState.alerts(prev, currPartiallySynced).length());
+    }
+    @Test public void liveRequestsHideStaleStopsAndResumeUsesTheRightTarget() throws Exception {
+        JSONObject state=new JSONObject().put("online",true);
+        JSONObject last=new JSONObject().put("id","t").put("status","interrupted");
+        JSONObject chat=new JSONObject().put("ready",true).put("activeTurnId","").put("continueSupported",true)
+            .put("turns",new JSONArray().put(last));
+        for(String field:new String[]{"requestStatus","ownerWorking","ownerPending"}){
+            chat.put(field,"requestStatus".equals(field)?new JSONObject():Boolean.TRUE);
+            assertEquals("", MobileState.turnStopSummary(chat));
+            assertTrue(ChatRows.build(chat).isEmpty());
+            assertEquals("none",MobileState.composerAction(state,chat,false,""));
+            chat.remove(field);
+        }
+        assertEquals("continue",MobileState.composerAction(state,chat,false,""));
+        assertEquals("start",MobileState.composerAction(state,chat,false,"新消息"));
+        chat.put("tasks",new JSONObject().put("goalVersion","v").put("goal",new JSONObject().put("status","paused")));
+        assertEquals("goal-resume",MobileState.composerAction(state,chat,false,""));
+        chat.put("queueResumeSupported",true).put("queuedMessages",new JSONArray().put(new JSONObject().put("id","q")));
+        assertEquals("queue-resume",MobileState.composerAction(state,chat,false,""));
+        last.put("usage",new JSONObject().put("modelChanges",new JSONArray().put(new JSONObject().put("from","A").put("to","B"))));
+        assertEquals("modelChange",ChatRows.build(chat).get(1).type);
     }
     @Test public void selectionAndReconnectCannotExposeOldStopUntilServiceCatchesUp() throws Exception {
         JSONObject thread = state("interrupted", "old", true).getJSONArray("threads").getJSONObject(0);
