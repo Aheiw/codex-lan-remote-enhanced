@@ -288,6 +288,7 @@ final class RichMessageView extends WebView {
         if(!disposed){
             onResume();
             if(renderQueue.hasPending())requestRender();
+            postInvalidateOnAnimation();
         }
     }
     @Override protected void onDetachedFromWindow(){

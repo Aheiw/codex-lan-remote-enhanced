@@ -225,6 +225,21 @@
     }
     return out;
   }
+  function syncMathScroll(container){
+    if(!container||root.document?.hidden)return;
+    const scrollers=[...container.querySelectorAll('.math-scroll')];
+    if(!scrollers.length)return;
+    // Only promote overflowing formulas to scroll containers so Android WebView
+    // does not allocate extra compositing layers for ordinary equations.
+    const states=scrollers.map(el=>el.clientWidth>0&&!el.closest('[hidden]')?el.scrollWidth>el.clientWidth+1:null);
+    for(let i=0;i<scrollers.length;i++){if(states[i]!==null)scrollers[i].classList.toggle('is-scrollable',states[i]);}
+  }
+  function unwrapDisplayMath(fragment){
+    for(const paragraph of [...fragment.querySelectorAll('p')]){
+      const kids=[...paragraph.childNodes].filter(n=>!(n.nodeType===3&&!n.nodeValue.trim()));
+      if(kids.length===1&&kids[0].nodeType===1&&kids[0].classList?.contains('math-block'))paragraph.replaceWith(kids[0]);
+    }
+  }
   let version=0,lastHeight=-1,lastVersion=-1;
   function copyBody() {
     flushPendingRender();
@@ -236,7 +251,7 @@
     if (event.target.closest('a,button,input,summary,.code-bar,.visual-block') || root.getSelection?.()?.isCollapsed === false) return;
     root.CodexNative?.messageTapped?.(version);
   });
-  function notifyHeight(){const el=document.getElementById('content');if(!el)return;const height=Math.max(1,Math.ceil(el.getBoundingClientRect().height));if(height===lastHeight&&version===lastVersion)return;lastHeight=height;lastVersion=version;root.CodexNative?.heightChanged(height,version);}
+  function notifyHeight(){const el=document.getElementById('content');if(!el)return;syncMathScroll(el);const height=Math.max(1,Math.ceil(el.getBoundingClientRect().height));if(height===lastHeight&&version===lastVersion)return;lastHeight=height;lastVersion=version;root.CodexNative?.heightChanged(height,version);}
   function renderUpdate(source,dark,revision,preview,streaming,fullscreen=false,restored=false) {
     document.documentElement.dataset.fullscreen = String(fullscreen);
     version=revision||0;document.documentElement.dataset.theme=dark?'dark':'light';
@@ -260,14 +275,16 @@
                 rendered=root.katex.renderToString(normalized,{displayMode:token.display,throwOnError:true,trust:false,strict:'ignore',maxExpand:1000,maxSize:20});
                 cacheSet(mathCache,key,rendered,128);
               }
-              const formula=document.createElement('span');formula.innerHTML=rendered;math.append(formula);
-              if(token.display)math.append(button('复制公式',token.latex));
+              const formula=document.createElement('span');formula.innerHTML=rendered;
+              if(token.display){const scroller=document.createElement('div');scroller.className='math-scroll';scroller.append(formula);math.append(scroller,button('复制公式',token.latex));}
+              else math.append(formula);
             }catch(error){math.classList.add('math-error');math.title='部分公式不受支持';math.replaceChildren();const partial=document.createElement('span');try{root.katex.render(normalized,partial,{displayMode:token.display,throwOnError:false,trust:false,strict:'ignore',maxExpand:1000,maxSize:20});math.append(partial);}catch{}const details=document.createElement('details'),summary=document.createElement('summary'),source=document.createElement('pre');summary.textContent='公式包含不支持的语法 · 查看源码';source.textContent=token.raw;details.append(summary,source);math.append(details);}
           }
           replacement.append(math);
         }
         node.replaceWith(replacement);
       }
+      unwrapDisplayMath(fragment);
       for(const table of [...fragment.querySelectorAll('table')]){const wrap=document.createElement('div');wrap.className='wide';table.replaceWith(wrap);wrap.append(table);}
       for(const pre of [...fragment.querySelectorAll('pre')]){
         const code=pre.querySelector('code');if(!code)continue;
