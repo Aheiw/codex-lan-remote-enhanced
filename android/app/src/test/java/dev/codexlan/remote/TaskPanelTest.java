@@ -94,4 +94,24 @@ public class TaskPanelTest {
         delta.getJSONArray("threads").getJSONObject(0).put("id","missing");
         assertThrows(MobileState.SnapshotRequired.class,()->MobileState.merge(old,delta));
     }
+    @Test public void mergeHistoryRetainsAccessModeOnMetadataOnlyLiveRows()throws Exception{
+        JSONObject live=fields("id","chat-1","ready",true,"metadataOnly",true,"accessMode","dangerFullAccess","activeTurnId","turn-2","turns",new JSONArray());
+        JSONObject history=fields("id","chat-1","turns",new JSONArray().put(fields("id","turn-1","input","hello")));
+        JSONObject previous=fields("threads",new JSONArray().put(live));
+        JSONObject merged=MobileState.mergeHistory(previous,history).getJSONArray("threads").getJSONObject(0);
+        assertEquals("dangerFullAccess",merged.optString("accessMode"));
+        assertEquals("turn-2",merged.optString("activeTurnId"));
+    }
+    @Test public void usagePresentationFormatsPercentageAndErrorBalances()throws Exception{
+        JSONObject percentage=fields("kind","percentage","dailyUsedPercent",100.16,"weeklyUsedPercent",32.99,"planName","GPT + Gemini Plus");
+        JSONObject subResp=fields("currentProvider","k站订阅","balance",percentage);
+        assertEquals("日余 0% · 周67%",UsagePresentation.balanceBadgeText(subResp));
+        assertEquals(0,UsagePresentation.remainingPercent(120));
+        assertEquals(67,UsagePresentation.remainingPercent(33));
+
+        JSONObject error=fields("kind","error","status",403,"code","GROUP_NOT_ALLOWED","message","分组受限");
+        JSONObject errResp=fields("currentProvider","k站余额","balance",error);
+        assertEquals("k站余额 --",UsagePresentation.balanceBadgeText(errResp));
+        assertEquals("HTTP 403 · GROUP_NOT_ALLOWED：分组受限",UsagePresentation.balanceErrorText(error));
+    }
 }

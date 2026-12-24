@@ -104,6 +104,7 @@ public final class MainActivity extends Activity {
     private SplitHost split;
     private TextView access;
     private TextView usageStrip;
+    private boolean planPromptActive;
     private PromptManagerDialog promptManager;
     private ApprovalAndQuestionUi approvalAndQuestionUi;
 
@@ -616,8 +617,6 @@ public final class MainActivity extends Activity {
         status.setEllipsize(TextUtils.TruncateAt.END);
         status.setContentDescription("切换连接方式");
         statusLine.addView(status, new LinearLayout.LayoutParams(0, -1, 1));
-        sendStatus = new ComposerStatusView(ui);
-        statusLine.addView(sendStatus, new LinearLayout.LayoutParams(0, -1, 1));
         heading.addView(statusLine, new LinearLayout.LayoutParams(-1, ui.dp(25)));
         connectionProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         connectionProgress.setIndeterminate(true);
@@ -675,7 +674,7 @@ public final class MainActivity extends Activity {
         scroll.setCacheColorHint(Color.TRANSPARENT);
         scroll.setSelector(android.R.color.transparent);
         scroll.setClipToPadding(false);
-        scroll.setPadding(0, ui.dp(20), 0, ui.dp(20));
+        scroll.setPadding(0, ui.dp(20), 0, ui.dp(16));
         scroll.setVerticalScrollBarEnabled(false);
         chatAdapter = new ChatAdapter();
         scroll.setAdapter(chatAdapter);
@@ -702,7 +701,7 @@ public final class MainActivity extends Activity {
             if (chatAdapter.getCount() > 0) scroll.showLatest();
         });
         FrameLayout.LayoutParams jumpParams = new FrameLayout.LayoutParams(-2, ui.dp(40), Gravity.BOTTOM | Gravity.RIGHT);
-        jumpParams.setMargins(0, 0, ui.dp(12), ui.dp(10));
+        jumpParams.setMargins(0, 0, ui.dp(12), ui.dp(14));
         transcript.addView(latestJump, jumpParams);
         latestJump.setVisibility(View.GONE);
         historyArea.addView(transcript, new LinearLayout.LayoutParams(0, -1, 1));
@@ -749,7 +748,7 @@ public final class MainActivity extends Activity {
 
         LinearLayout dock = ui.vertical();
         dock.setPadding(ui.dp(10), ui.dp(4), ui.dp(10), ui.dp(5));
-        dock.setBackground(ui.cardSurface(38,38,38,24));
+        dock.setBackground(ui.cardSurface(38,38,38,16));
         voiceReady = VoiceModels.ready(this) && getPreferences(MODE_PRIVATE).getBoolean("voiceEnabled", true);
 
         queueChip = ui.text("", 12, ui.accent);
@@ -802,13 +801,15 @@ public final class MainActivity extends Activity {
         modelChoice.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         modelChoice.setMinHeight(ui.dp(48));
         modelChoice.setEllipsize(TextUtils.TruncateAt.END);
-        modelChoice.setPadding(ui.dp(6), ui.dp(3), ui.dp(2), ui.dp(3));
+        modelChoice.setPadding(ui.dp(6), ui.dp(3), ui.dp(6), ui.dp(3));
         modelChoice.setBackground(ui.pressable(ui.rounded(Color.TRANSPARENT, 12), 12, false));
         modelChoice.setContentDescription("选择模型与思考强度");
         modelChoice.setOnClickListener(v -> modelPicker.openDialog());
         FrameLayout modelSlot = new FrameLayout(this);
         modelSlot.addView(modelChoice, new FrameLayout.LayoutParams(-2,-2,Gravity.END | Gravity.CENTER_VERTICAL));
-        controls.addView(modelSlot,new LinearLayout.LayoutParams(0,-2,1));
+        LinearLayout.LayoutParams modelSlotParams = new LinearLayout.LayoutParams(0,-2,1);
+        modelSlotParams.rightMargin = ui.dp(6);
+        controls.addView(modelSlot, modelSlotParams);
 
         send = ui.icon("send", "发送消息", true);
         controls.addView(send, new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
@@ -830,7 +831,36 @@ public final class MainActivity extends Activity {
                 .setPositiveButton("关闭",null).show();
         });
         dock.addView(usageStrip,new LinearLayout.LayoutParams(-1,ui.dp(20)));
-        root.addView(dock);
+        LinearLayout.LayoutParams dockParams = new LinearLayout.LayoutParams(-1, -2);
+        dockParams.topMargin = ui.dp(8);
+        root.addView(dock, dockParams);
+        sendStatus = new ComposerStatusView(ui);
+        root.addView(sendStatus, new LinearLayout.LayoutParams(-1, ui.dp(26)));
+        taskPanel.onPromptVisibilityChanged(ask -> {
+            planPromptActive = ask;
+            dockParams.topMargin = ui.dp(ask ? 2 : 8);
+            dock.setLayoutParams(dockParams);
+            dock.setBackground(ask ? null : ui.cardSurface(38, 38, 38, 16));
+            dock.setPadding(ui.dp(ask ? 6 : 10), ui.dp(ask ? 2 : 4), ui.dp(ask ? 6 : 10), ui.dp(ask ? 0 : 5));
+            composer.setVisibility(ask ? View.GONE : View.VISIBLE);
+            attachmentScroll.setVisibility(ask ? View.GONE : (attachments != null && attachments.hasFiles() ? View.VISIBLE : View.GONE));
+            addAttachment.setVisibility(ask ? View.GONE : View.VISIBLE);
+            send.setVisibility(ask ? View.GONE : View.VISIBLE);
+            if (ask) {
+                queueChip.setVisibility(View.GONE);
+                access.setVisibility(View.GONE);
+                usageStrip.setVisibility(View.GONE);
+            }
+            FrameLayout.LayoutParams mp = (FrameLayout.LayoutParams) modelChoice.getLayoutParams();
+            mp.gravity = (ask ? Gravity.START : Gravity.END) | Gravity.CENTER_VERTICAL;
+            modelChoice.setLayoutParams(mp);
+            modelChoice.setGravity((ask ? Gravity.START : Gravity.END) | Gravity.CENTER_VERTICAL);
+            if (!ask) {
+                if (attachments != null) attachments.sync();
+                setButtons(currentThread != null && currentThread.optBoolean("ready"));
+                updateUsageStrip();
+            }
+        });
 
         send.setOnLongClickListener(v -> {
             if (speechInput != null && speechInput.running()) speechInput.stop();
@@ -1342,7 +1372,7 @@ public final class MainActivity extends Activity {
         JSONArray queued = currentThread == null ? null : currentThread.optJSONArray("queuedMessages");
         if (queueChip != null) {
             int count = queued == null ? 0 : queued.length();
-            queueChip.setVisibility(count == 0 ? View.GONE : View.VISIBLE);
+            queueChip.setVisibility(planPromptActive || count == 0 ? View.GONE : View.VISIBLE);
             queueChip.setText(
                 (!active && currentThread != null && currentThread.optBoolean("queueResumeSupported") ? "队列待继续 " : "已排队 ")
                     + count + " 条 · " + (!active ? "点击继续或查看" : "点击查看")
@@ -1860,7 +1890,7 @@ public final class MainActivity extends Activity {
         if((usage==null||usage.isNull("contextPercent"))&&Double.isFinite(taskPanel.percent()))
             stats+=(stats.isEmpty()?"":" · ")+"上下文 "+UsagePresentation.percentText(taskPanel.percent());
         usageStrip.setText(stats);
-        usageStrip.setVisibility(stats.isEmpty()?View.INVISIBLE:View.VISIBLE);
+        usageStrip.setVisibility(planPromptActive ? View.GONE : (stats.isEmpty()?View.INVISIBLE:View.VISIBLE));
         String permission=currentThread==null?"":currentThread.optString("accessMode");
         access.setText(switch(permission){
             case "dangerFullAccess" -> "完全访问";
@@ -1868,7 +1898,7 @@ public final class MainActivity extends Activity {
             case "readOnly" -> "只读";
             default -> "";
         });
-        access.setVisibility(access.length()==0?View.GONE:View.VISIBLE);
+        access.setVisibility(planPromptActive || access.length()==0?View.GONE:View.VISIBLE);
     }
 
     private String usageScope() {
@@ -2101,6 +2131,33 @@ public final class MainActivity extends Activity {
             amountView.setPadding(0, ui.dp(6), 0, ui.dp(12));
             usageBreakdown.addView(amountView);
             if (!value.optString("currentModel").isEmpty()) usageBreakdown.addView(ui.text(value.optString("currentModel"), 13, ui.muted));
+        } else if ("percentage".equals(kind)) {
+            String planName = balance.optString("planName", "").trim();
+            if (!planName.isEmpty()) usageBreakdown.addView(ui.text(planName, 14, ui.foreground));
+            if (balance.opt("dailyUsedPercent") instanceof Number && Double.isFinite(balance.optDouble("dailyUsedPercent"))) {
+                double used = balance.optDouble("dailyUsedPercent");
+                usageBreakdown.addView(ui.text("日已用 " + String.format(Locale.US, "%.1f%%", used)
+                    + "（剩余 " + UsagePresentation.remainingPercent(used) + "%）", 13, ui.foreground));
+            }
+            if (balance.opt("weeklyUsedPercent") instanceof Number && Double.isFinite(balance.optDouble("weeklyUsedPercent"))) {
+                double used = balance.optDouble("weeklyUsedPercent");
+                usageBreakdown.addView(ui.text("周已用 " + String.format(Locale.US, "%.1f%%", used)
+                    + "（剩余 " + UsagePresentation.remainingPercent(used) + "%）", 13, ui.foreground));
+            }
+            String expiresAt = balance.optString("expiresAt", "").trim();
+            if (!expiresAt.isEmpty()) {
+                String clean = expiresAt.replace('T', ' ');
+                if (clean.length() > 16) clean = clean.substring(0, 16);
+                usageBreakdown.addView(ui.text("到期时间 · " + clean, 12, ui.muted));
+            }
+        } else if ("error".equals(kind)) {
+            String errorText = UsagePresentation.balanceErrorText(balance);
+            usageBreakdown.addView(ui.text("暂未取得「" + provider + "」的余额数据。", 13, ui.foreground));
+            if (!errorText.isEmpty()) {
+                TextView detail = ui.text(errorText, 12, ui.muted);
+                detail.setPadding(0, ui.dp(6), 0, 0);
+                usageBreakdown.addView(detail);
+            }
         } else if ("unlimited".equals(kind)) {
             usageBreakdown.addView(ui.text("当前 Key 不限额，供应商未返回账户余额。", 13, ui.muted));
         } else if ("expired".equals(kind)) {

@@ -39,29 +39,74 @@ function vendorBalance(host, result) {
   return money(data?.available_balance ?? data?.totalBalance, host.endsWith('.cn') ? 'CNY' : 'USD');
 }
 
+function sanitizeErrorText(value, secret) {
+  let text = String(value ?? '').replace(/\s+/g, ' ').trim();
+  if (secret && text.includes(secret)) text = text.split(secret).join('[redacted]');
+  text = text.replace(/sk-[A-Za-z0-9_-]{8,}/g, '[redacted]');
+  return text.slice(0, 160);
+}
+
+function makeError(status, payload, secret) {
+  const errObj = payload && typeof payload === 'object' ? (payload.error && typeof payload.error === 'object' ? payload.error : payload) : null;
+  const code = sanitizeErrorText(errObj?.code ?? '', secret).slice(0, 64);
+  const message = sanitizeErrorText(errObj?.message ?? '', secret);
+  return {
+    kind: 'error',
+    status: Number.isFinite(status) ? status : 0,
+    ...(code ? { code } : {}),
+    ...(message ? { message } : {}),
+  };
+}
+
+function percentageBalance(usage) {
+  if (!usage?.percentage_only || !usage.subscription || typeof usage.subscription !== 'object') return null;
+  const dailyUsedPercent = numeric(usage.subscription.daily_percentage);
+  const weeklyUsedPercent = numeric(usage.subscription.weekly_percentage);
+  if (dailyUsedPercent === null && weeklyUsedPercent === null) return null;
+  const planName = typeof usage.planName === 'string' ? usage.planName.trim().slice(0, 80) : '';
+  const expiresAt = typeof usage.subscription.expires_at === 'string' ? usage.subscription.expires_at.trim().slice(0, 64) : '';
+  return {
+    kind: 'percentage',
+    ...(dailyUsedPercent !== null ? { dailyUsedPercent } : {}),
+    ...(weeklyUsedPercent !== null ? { weeklyUsedPercent } : {}),
+    ...(planName ? { planName } : {}),
+    ...(expiresAt ? { expiresAt } : {}),
+  };
+}
+
 async function readBalance(provider, base, key, request) {
   const signal = AbortSignal.timeout(8000);
+  let firstError = null;
   async function get(endpoint, bearer, extraHeaders = {}) {
     const url = new URL(endpoint, base);
     if (url.origin !== base.origin) return null;
     const headers = { accept: 'application/json', ...extraHeaders };
     if (bearer) headers.authorization = `Bearer ${bearer}`;
     const response = await request(url, { headers, signal, redirect: 'error' });
-    if (!response.ok) { await response.body?.cancel(); return null; }
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      let payload = null;
+      try { payload = JSON.parse(text); } catch { payload = null; }
+      const err = makeError(response.status, payload, key);
+      if (!firstError || (firstError.status === 404 && err.status !== 404)) firstError = err;
+      return null;
+    }
     return response.json().catch(() => null);
   }
   const vendorPath = vendorRoutes.get(base.hostname);
-  if (vendorPath) return vendorBalance(base.hostname, await get(vendorPath, key));
+  if (vendorPath) return vendorBalance(base.hostname, await get(vendorPath, key)) ?? firstError;
   const prefix = base.pathname.replace(/\/+$/, '');
   const root = prefix.replace(/\/v\d+(?:beta\d*)?$/i, '');
   const usage = await get(`${prefix === root ? root + '/v1' : prefix}/usage`, key);
   if (['quota_limited', 'unrestricted'].includes(usage?.mode)) {
     if (usage.isValid === false) return { kind: 'expired' };
+    const percent = percentageBalance(usage);
+    if (percent) return percent;
     const kind = usage.mode === 'quota_limited' ? 'keyQuota' : usage.balance != null ? 'wallet' : 'subscription';
     return money(usage.remaining ?? usage.balance ?? usage.quota?.remaining, usage.unit || 'USD', kind);
   }
   const token = (await get(`${root}/api/usage/token/`, key))?.data;
-  if (token?.object !== 'token_usage') return null;
+  if (token?.object !== 'token_usage') return firstError;
   let points = token.unlimited_quota ? token.user_quota?.total_available : token.total_available;
   const access = provider.newapiAccess ?? provider.newApiAccess;
   if (token.unlimited_quota && points == null && access?.token) {
@@ -69,7 +114,7 @@ async function readBalance(provider, base, key, request) {
     const account = await get(`${root}/api/user/self`, access.token, headers);
     if (account?.success) points = account.data?.quota;
   }
-  if (numeric(points) === null) return token.unlimited_quota ? { kind: 'unlimited' } : null;
+  if (numeric(points) === null) return token.unlimited_quota ? { kind: 'unlimited' } : firstError;
   const unit = (await get(`${root}/api/status`))?.data;
   const scale = numeric(unit?.quota_per_unit);
   const rate = numeric(unit?.usd_exchange_rate);

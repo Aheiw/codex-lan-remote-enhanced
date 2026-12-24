@@ -12,7 +12,7 @@ import android.widget.TextView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** Request details share the header line so state changes never move the composer. */
+/** Fixed-height row below the composer so state changes never shift the input box. */
 final class ComposerStatusView extends LinearLayout {
     private final UiKit ui;
     private final TextView label;
@@ -29,7 +29,7 @@ final class ComposerStatusView extends LinearLayout {
         super(ui.activity);
         this.ui = ui;
         setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        setVisibility(GONE);
+        setVisibility(INVISIBLE);
         pulse = new AnimatedMark(getContext(), RequestStatus.color("requesting"));
         addView(pulse, new LayoutParams(ui.dp(15), ui.dp(15)));
         label = ui.text("", 11, ui.muted);
@@ -56,7 +56,7 @@ final class ComposerStatusView extends LinearLayout {
         pulse.setVisibility(GONE);
         label.setText(value);
         setContentDescription(value);
-        setVisibility(TextUtils.isEmpty(value)?GONE:VISIBLE);
+        setVisibility(TextUtils.isEmpty(value) ? INVISIBLE : VISIBLE);
     }
 
     void showGeneration(JSONObject thread) {
@@ -75,7 +75,7 @@ final class ComposerStatusView extends LinearLayout {
         }
         request = thread.optJSONObject("requestStatus");
         if (request == null) closeDetails();
-        setVisibility(persistent || request != null ? VISIBLE : GONE);
+        setVisibility(persistent || request != null ? VISIBLE : INVISIBLE);
         pulse.setVisibility(request == null ? GONE : VISIBLE);
         if (request != null) {
             pulse.color = RequestStatus.color(request.optString("phase"));

@@ -81,6 +81,7 @@ final class UiIcon extends Drawable {
             case "reset": canvas.drawArc(4,4,20,20,-145,310,false,paint); line(canvas,4,4,4,10); line(canvas,4,10,10,10); break;
             case "menu": line(canvas,4,7,20,7); line(canvas,4,12,16,12); line(canvas,4,17,20,17); break;
             case "send": line(canvas,12,19,12,5); line(canvas,6,11,12,5); line(canvas,12,5,18,11); break;
+            case "arrowRight": line(canvas,5,12,19,12); line(canvas,13,6,19,12); line(canvas,13,18,19,12); break;
             case "stop": canvas.drawRoundRect(6,6,18,18,2,2,paint); break;
             case "back": line(canvas,19,12,5,12); line(canvas,5,12,11,6); line(canvas,5,12,11,18); break;
             case "expand": line(canvas,15,4,20,4); line(canvas,20,4,20,9); line(canvas,20,4,14,10); line(canvas,9,20,4,20); line(canvas,4,20,4,15); line(canvas,4,20,10,14); break;

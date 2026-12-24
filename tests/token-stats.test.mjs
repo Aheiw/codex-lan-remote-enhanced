@@ -86,6 +86,48 @@ test('provider balances only query the configured provider and preserve zero, cu
   assert.deepEqual([other.amount,other.currency,other.kind],[7,'CNY','keyQuota']);
 });
 
+test('provider balances surface sanitized HTTP errors and percentage-only subscription quotas', async t => {
+  const home = makeTempHome();
+  t.after(() => rmSync(home, {recursive:true,force:true}));
+  const configPath = path.join(home, 'gateway.json');
+  const secretKey = 'sk-secret-value-123456';
+  const providers = [
+    {enabled:true,relay:{name:'bal',id:'bal',relayMode:'pureApi',upstreamBaseUrl:'https://bal.test/v1',apiKeys:[{id:'k1',apiKey:secretKey}]}},
+    {enabled:true,relay:{name:'sub',id:'sub',relayMode:'pureApi',upstreamBaseUrl:'https://sub.test/v1',apiKeys:[{id:'k2',apiKey:'demo-sub'}]}},
+  ];
+  writeFileSync(configPath, JSON.stringify({providers}));
+  const request = async url => {
+    if (url.hostname === 'bal.test' && url.pathname === '/v1/usage') {
+      return Response.json({code:'GROUP_NOT_ALLOWED',message:`API Key ${secretKey} 分组受限`},{status:403});
+    }
+    if (url.hostname === 'bal.test') return new Response('not found',{status:404});
+    if (url.hostname === 'sub.test' && url.pathname === '/v1/usage') {
+      return Response.json({
+        mode:'unrestricted',
+        isValid:true,
+        percentage_only:true,
+        planName:'GPT + Gemini Plus',
+        subscription:{daily_percentage:100.16,weekly_percentage:32.99,expires_at:'2026-12-28T14:27:45+08:00'},
+      });
+    }
+    return new Response('not found',{status:404});
+  };
+  const reader = new ProviderBalanceReader({configPath, request});
+  const err = await reader.forProvider('bal');
+  assert.equal(err.kind, 'error');
+  assert.equal(err.status, 403);
+  assert.equal(err.code, 'GROUP_NOT_ALLOWED');
+  assert.ok(err.message.includes('分组受限'));
+  assert.ok(!JSON.stringify(err).includes(secretKey));
+
+  const sub = await reader.forProvider('sub');
+  assert.equal(sub.kind, 'percentage');
+  assert.equal(sub.planName, 'GPT + Gemini Plus');
+  assert.equal(sub.dailyUsedPercent, 100.16);
+  assert.equal(sub.weeklyUsedPercent, 32.99);
+  assert.equal(sub.expiresAt, '2026-12-28T14:27:45+08:00');
+});
+
 function makeTempHome() {
   return mkdtempSync(path.join(tmpdir(), 'codex-token-stats-'));
 }

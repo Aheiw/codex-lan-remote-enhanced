@@ -47,6 +47,8 @@ final class TaskPanel {
 
     private final SplitHost split;
     private final LinearLayout prompt;
+    private Consumer<Boolean> onPromptChanged;
+    private boolean lastAsk;
     private String dismissed="";
     private String drawerKey="";
     private RichMessageView livePlan;
@@ -101,53 +103,97 @@ final class TaskPanel {
             bar.addView(item,landscape?new LinearLayout.LayoutParams(0,-2,1):
                 new LinearLayout.LayoutParams(-1,-2));
         }
-        prompt=landscape?new LinearLayout(ui.activity):ui.vertical();
-        prompt.setGravity(Gravity.CENTER_VERTICAL);
-        prompt.setBackground(ui.cardSurface(41,41,44,12));
+        prompt=ui.vertical();
+        prompt.setBackground(ui.cardSurface(38,38,38,16));
+        prompt.setPadding(ui.dp(16),ui.dp(14),ui.dp(16),ui.dp(14));
         prompt.setVisibility(View.GONE);
-        dock.addView(prompt);
+        LinearLayout.LayoutParams promptLp=new LinearLayout.LayoutParams(-1,-2);
+        promptLp.topMargin=ui.dp(8);
+        dock.addView(prompt,promptLp);
+
         LinearLayout title=new LinearLayout(ui.activity);
         title.setGravity(Gravity.CENTER_VERTICAL);
-        title.addView(label("实施此计划？",ui.foreground),new LinearLayout.LayoutParams(0,-2,1));
-        Button edit=ui.icon("edit","编辑计划",false);
-        edit.setOnClickListener(v->editPlan(prefs.contains("draft/"+key)));
-        title.addView(edit,new LinearLayout.LayoutParams(ui.dp(44),ui.dp(44)));
+        TextView heading=ui.text("实施此计划？",15,ui.foreground);
+        heading.setTypeface(null,android.graphics.Typeface.BOLD);
+        heading.setTextIsSelectable(false);
+        title.addView(heading,new LinearLayout.LayoutParams(0,-2,1));
         Button close=ui.icon("close","关闭",false);
+        close.setPadding(ui.dp(8),ui.dp(8),ui.dp(8),ui.dp(8));
         close.setOnClickListener(v->skip());
-        title.addView(close,new LinearLayout.LayoutParams(ui.dp(44),ui.dp(44)));
-        prompt.addView(title,landscape?new LinearLayout.LayoutParams(0,-2,1):new LinearLayout.LayoutParams(-1,-2));
-        TextView yes=label("是，实施此计划",ui.foreground);
-        yes.setBackground(ui.rounded(ui.palette.dark?0xff363636:0xfff1f1f1,8));
-        UiIcon arrow=new UiIcon("chevron",ui.muted);
-        arrow.setBounds(0,0,ui.dp(16),ui.dp(16));
-        yes.setCompoundDrawables(null,null,arrow,null);
+        title.addView(close,new LinearLayout.LayoutParams(ui.dp(36),ui.dp(36)));
+        prompt.addView(title,new LinearLayout.LayoutParams(-1,-2));
+
+        LinearLayout yes=new LinearLayout(ui.activity);
+        yes.setGravity(Gravity.CENTER_VERTICAL);
+        yes.setPadding(ui.dp(12),0,ui.dp(12),0);
+        yes.setBackground(ui.pressable(ui.rounded(ui.surface(49,49,49),10),10,false));
+        yes.setClickable(true);
+        yes.setFocusable(true);
+        FrameLayout badge=new FrameLayout(ui.activity);
+        badge.setBackground(ui.rounded(ui.foreground,6));
+        View dot=new View(ui.activity);
+        dot.setBackground(ui.rounded(ui.background,3));
+        badge.addView(dot,new FrameLayout.LayoutParams(ui.dp(6),ui.dp(6),Gravity.CENTER));
+        LinearLayout.LayoutParams badgeLp=new LinearLayout.LayoutParams(ui.dp(20),ui.dp(20));
+        badgeLp.rightMargin=ui.dp(10);
+        yes.addView(badge,badgeLp);
+        TextView yesText=ui.text("是，实施此计划",14,ui.foreground);
+        yesText.setTextIsSelectable(false);
+        yesText.setTypeface(null,android.graphics.Typeface.BOLD);
+        yes.addView(yesText,new LinearLayout.LayoutParams(0,-2,1));
+        ImageView arrowIcon=new ImageView(ui.activity);
+        arrowIcon.setImageDrawable(new UiIcon("arrowRight",ui.muted));
+        yes.addView(arrowIcon,new LinearLayout.LayoutParams(ui.dp(18),ui.dp(18)));
         yes.setOnClickListener(v->{
             if(prefs.contains("draft/"+key))editPlan(true);
             else if(MobileState.activeTurnId(thread).isEmpty()&&plan().optBoolean("awaitingApproval"))applyPlan(plan());
         });
-        prompt.addView(yes,new LinearLayout.LayoutParams(landscape?-2:-1,ui.dp(44)));
+        LinearLayout.LayoutParams yesLp=new LinearLayout.LayoutParams(-1,ui.dp(44));
+        yesLp.topMargin=ui.dp(10);
+        yesLp.bottomMargin=ui.dp(10);
+        prompt.addView(yes,yesLp);
+
         LinearLayout bottom=new LinearLayout(ui.activity);
-        TextView change=label(landscape?"继续讨论":"不，告诉 Codex 该如何调整",ui.muted);
+        bottom.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout change=new LinearLayout(ui.activity);
+        change.setGravity(Gravity.CENTER_VERTICAL);
+        change.setPadding(ui.dp(4),ui.dp(6),ui.dp(8),ui.dp(6));
+        change.setBackground(ui.pressable(ui.rounded(Color.TRANSPARENT,8),8,false));
+        change.setClickable(true);
+        change.setFocusable(true);
+        ImageView pencil=new ImageView(ui.activity);
+        pencil.setImageDrawable(new UiIcon("edit",ui.muted));
+        LinearLayout.LayoutParams pencilLp=new LinearLayout.LayoutParams(ui.dp(16),ui.dp(16));
+        pencilLp.rightMargin=ui.dp(8);
+        change.addView(pencil,pencilLp);
+        TextView changeText=ui.text("不，告诉 Codex 该如何调整",13,ui.muted);
+        changeText.setTextIsSelectable(false);
+        changeText.setSingleLine(true);
+        changeText.setEllipsize(TextUtils.TruncateAt.END);
+        change.addView(changeText,new LinearLayout.LayoutParams(0,-2,1));
         change.setOnClickListener(v->{
             skip();
             setMode(true);
             input.requestFocus();
             input.post(()->ui.activity.getSystemService(android.view.inputmethod.InputMethodManager.class).showSoftInput(input,0));
         });
-        bottom.addView(change,landscape?new LinearLayout.LayoutParams(-2,-2):new LinearLayout.LayoutParams(0,-2,1));
-        TextView skip=label("跳过",ui.foreground);
+        bottom.addView(change,new LinearLayout.LayoutParams(0,-2,1));
+        TextView skip=ui.text("跳过",13,ui.foreground);
+        skip.setTextIsSelectable(false);
+        skip.setGravity(Gravity.CENTER);
+        skip.setMinHeight(ui.dp(32));
+        skip.setPadding(ui.dp(14),ui.dp(5),ui.dp(14),ui.dp(5));
+        skip.setBackground(ui.pressable(ui.cardSurface(38,38,38,18),18,false));
         skip.setOnClickListener(v->skip());
-        bottom.addView(skip);
-        prompt.addView(bottom);
-        if(landscape)prompt.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
-            boolean narrow=r-l<ui.dp(510);
-            if(narrow==(prompt.getOrientation()==LinearLayout.VERTICAL))return;
-            prompt.setOrientation(narrow?LinearLayout.VERTICAL:LinearLayout.HORIZONTAL);
-            title.setLayoutParams(narrow?new LinearLayout.LayoutParams(-1,-2):new LinearLayout.LayoutParams(0,-2,1));
-            yes.setLayoutParams(new LinearLayout.LayoutParams(narrow?-1:-2,ui.dp(44)));
-            change.setLayoutParams(narrow?new LinearLayout.LayoutParams(0,-2,1):new LinearLayout.LayoutParams(-2,-2));
-        });
+        LinearLayout.LayoutParams skipLp=new LinearLayout.LayoutParams(-2,-2);
+        skipLp.leftMargin=ui.dp(10);
+        bottom.addView(skip,skipLp);
+        prompt.addView(bottom,new LinearLayout.LayoutParams(-1,-2));
         input.dismissMenu=this::dismissMenu;
+    }
+    void onPromptVisibilityChanged(Consumer<Boolean> listener){
+        this.onPromptChanged=listener;
+        if(listener!=null)listener.accept(lastAsk);
     }
     void attachComposer(LinearLayout controls){
         mode.setVisibility(View.GONE);
@@ -262,7 +308,6 @@ final class TaskPanel {
         JSONObject g=data.optJSONObject("goal");
         goal.setVisibility(g==null||hidden?View.GONE:View.VISIBLE);
         if(g!=null)goal.setText("目标 · "+status(g.optString("status"))+"   "+g.optString("objective"));
-        mode.setVisibility(planning||composingGoal?View.VISIBLE:View.GONE);
         mode.setText(composingGoal?"目标":"计划");
         UiIcon symbol=new UiIcon(composingGoal?"goal":"bulb",ui.muted);
         symbol.setBounds(0,0,ui.dp(16),ui.dp(16));
@@ -276,7 +321,12 @@ final class TaskPanel {
         boolean pending=hasProposal()&&plan().optBoolean("awaitingApproval")&&!plan().optBoolean("streaming")
             &&!version.isEmpty()&&!planSubmitted.equals(version)&&MobileState.activeTurnId(thread).isEmpty();
         boolean ask=pending&&online&&!hidden&&!composingGoal&&!dismissed.equals(version)&&input.length()==0;
+        mode.setVisibility(!ask&&(planning||composingGoal)?View.VISIBLE:View.GONE);
         prompt.setVisibility(ask?View.VISIBLE:View.GONE);
+        if(ask!=lastAsk){
+            lastAsk=ask;
+            if(onPromptChanged!=null)onPromptChanged.accept(ask);
+        }
         if(pending&&!ask&&!dismissed.equals(version))action="查看计划 · 编辑或确认执行  ›";
         notice.setText(action);
         notice.setVisibility(!hidden&&!action.isEmpty()?View.VISIBLE:View.GONE);

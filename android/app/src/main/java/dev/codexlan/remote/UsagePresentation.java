@@ -116,11 +116,47 @@ final class UsagePresentation {
         return symbol + String.format(Locale.US, "%,." + decimals + "f", value);
     }
 
+    static int remainingPercent(double usedPercent) {
+        return (int) Math.max(0, Math.min(100, Math.round(100.0 - usedPercent)));
+    }
+
+    static String percentageBadgeText(JSONObject balance) {
+        if (balance == null || !"percentage".equals(balance.optString("kind"))) return "";
+        boolean hasDaily = balance.opt("dailyUsedPercent") instanceof Number && Double.isFinite(balance.optDouble("dailyUsedPercent"));
+        boolean hasWeekly = balance.opt("weeklyUsedPercent") instanceof Number && Double.isFinite(balance.optDouble("weeklyUsedPercent"));
+        if (hasDaily && hasWeekly) {
+            return "日余 " + remainingPercent(balance.optDouble("dailyUsedPercent")) + "% · 周" + remainingPercent(balance.optDouble("weeklyUsedPercent")) + "%";
+        }
+        if (hasDaily) return "日余 " + remainingPercent(balance.optDouble("dailyUsedPercent")) + "%";
+        if (hasWeekly) return "周余 " + remainingPercent(balance.optDouble("weeklyUsedPercent")) + "%";
+        return "";
+    }
+
+    static String balanceErrorText(JSONObject balance) {
+        if (balance == null || !"error".equals(balance.optString("kind"))) return "";
+        int status = balance.optInt("status", 0);
+        String code = balance.optString("code", "").trim();
+        String message = balance.optString("message", "").trim();
+        StringBuilder out = new StringBuilder();
+        if (status > 0) out.append("HTTP ").append(status);
+        if (!code.isEmpty()) {
+            if (out.length() > 0) out.append(" · ");
+            out.append(code);
+        }
+        if (!message.isEmpty()) {
+            if (out.length() > 0) out.append("：");
+            out.append(message);
+        }
+        return out.toString();
+    }
+
     static String balanceBadgeText(JSONObject usageResponse) {
         String provider = currentProvider(usageResponse);
         JSONObject balance = usageResponse == null ? null : usageResponse.optJSONObject("balance");
         String amount = balanceAmount(balance);
         if (!amount.isEmpty()) return "余额 " + amount;
+        String pct = percentageBadgeText(balance);
+        if (!pct.isEmpty()) return pct;
         if (balance != null && "unlimited".equals(balance.optString("kind"))) return "Key 不限额";
         if (isCodexProvider(provider) || usageResponse != null && !usageResponse.has("currentProvider")) {
             JSONObject primary = usageResponse == null ? null : usageResponse.optJSONObject("primary");
