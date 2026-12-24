@@ -6,19 +6,31 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** One round visits each catalog entry once, even while the user scrolls or filters. */
 final class SidebarStatus {
     private static final int BATCH = 12;
-    private static final long STALE_MS = 15000;
     private static final long FALSE_GRACE_MS = 4000;
     private final Set<String> remaining = new LinkedHashSet<>();
-    private final Map<String, Long> lastActive = new HashMap<>();
     private final Map<String, Long> falseSince = new HashMap<>();
     private Set<String> lastCatalog = new LinkedHashSet<>();
     private boolean roundComplete;
     final Map<String, Boolean> working = new HashMap<>();
+    private final Set<String> live = new LinkedHashSet<>();
+    private String computer = "";
+
+    void bind(String fingerprint) {
+        if (computer.equals(fingerprint)) return;
+        clear();
+        computer = fingerprint;
+    }
+
+    void beginRound() {
+        remaining.clear();
+        roundComplete = false;
+    }
 
     List<String> next(List<String> catalog, List<String> visible) {
         Set<String> available = new LinkedHashSet<>(catalog);
@@ -27,7 +39,6 @@ final class SidebarStatus {
             remaining.clear();
             roundComplete = false;
         }
-        remaining.retainAll(available);
         if (roundComplete) return new ArrayList<>();
         if (remaining.isEmpty()) {
             remaining.addAll(visible);
@@ -35,6 +46,8 @@ final class SidebarStatus {
             remaining.retainAll(available);
             remaining.addAll(available);
         }
+        remaining.retainAll(available);
+        remaining.removeAll(live);
         List<String> batch = new ArrayList<>();
         for (String id : visible) {
             if (batch.size() == BATCH) break;
@@ -52,72 +65,82 @@ final class SidebarStatus {
     boolean more() { return !remaining.isEmpty(); }
     boolean needsRefresh() { return !roundComplete; }
 
-    boolean merge(Map<String, Boolean> result, long now) {
-        for (Map.Entry<String, Boolean> entry : result.entrySet()) {
-            String id = entry.getKey();
-            if (entry.getValue()) {
-                lastActive.put(id, now);
-                falseSince.remove(id);
-            } else if (lastActive.containsKey(id)) {
-                falseSince.putIfAbsent(id, now);
-                Long started = falseSince.get(id);
-                if (started != null && now - started >= FALSE_GRACE_MS
-                        && now - lastActive.get(id) >= STALE_MS) {
-                    lastActive.remove(id);
-                    falseSince.remove(id);
-                }
-            }
+    long queueIdleCheck(long now) {
+        if (!roundComplete || falseSince.isEmpty()) return -1;
+        long delay = 0;
+        for (Map.Entry<String,Long> entry : falseSince.entrySet()) {
+            if (live.contains(entry.getKey()) || !lastCatalog.contains(entry.getKey())) continue;
+            remaining.add(entry.getKey());
+            delay = Math.max(delay, entry.getValue() + FALSE_GRACE_MS - now);
         }
-        java.util.Iterator<Map.Entry<String, Long>> idle = lastActive.entrySet().iterator();
-        while (idle.hasNext()) {
-            Map.Entry<String, Long> entry = idle.next();
-            Long since = falseSince.get(entry.getKey());
-            if (since != null && now - since >= FALSE_GRACE_MS
-                    && now - entry.getValue() >= STALE_MS) {
-                falseSince.remove(entry.getKey());
-                idle.remove();
-            }
-        }
-        if (working.keySet().equals(lastActive.keySet())) return false;
-        working.clear();
-        for (String id : lastActive.keySet()) working.put(id, true);
-        return true;
+        if (remaining.isEmpty()) return -1;
+        roundComplete = false;
+        return delay;
     }
 
-    /**
-     * The main state stream is authoritative. A row without a usable live
-     * status is retained until a later snapshot explicitly says it is idle.
-     */
-    boolean applySnapshot(List<JSONObject> rows, long now) {
-        Set<String> available = new LinkedHashSet<>();
-        for (JSONObject row : rows) {
-            String id = row.optString("id");
-            if (id.isEmpty()) continue;
-            available.add(id);
-            if (!row.optBoolean("ready", false) || row.optBoolean("historyPending") || row.optBoolean("metadataOnly")) continue;
-            boolean hasExplicitStatus = row.has("activeTurnId") || row.has("runtimeStatus");
-            if (!hasExplicitStatus) continue;
-            if (ConversationStatus.working(row)) {
-                lastActive.put(id, now);
+    boolean merge(Map<String, Boolean> result, long now) {
+        boolean changed = false;
+        for (Map.Entry<String, Boolean> entry : result.entrySet()) {
+            String id = entry.getKey();
+            if (live.contains(id)) continue;
+            if (entry.getValue()) {
+                changed |= working.put(id, true) == null;
                 falseSince.remove(id);
-            } else {
-                lastActive.remove(id);
-                falseSince.remove(id);
+            } else if (working.containsKey(id)) {
+                falseSince.putIfAbsent(id, now);
+                if (now - falseSince.get(id) >= FALSE_GRACE_MS) {
+                    working.remove(id);
+                    falseSince.remove(id);
+                    changed = true;
+                }
             }
-        }
-        lastActive.keySet().retainAll(available);
-        falseSince.keySet().retainAll(available);
-        boolean changed = !working.keySet().equals(lastActive.keySet());
-        if (changed) {
-            working.clear();
-            for (String id : lastActive.keySet()) working.put(id, true);
         }
         return changed;
     }
 
+    // Metadata-only means the transcript was omitted, not the live task state.
+    private void observe(JSONObject row) {
+        String id = row.optString("id");
+        if (id.isEmpty() || !row.optBoolean("ready")) return;
+        if (ConversationStatus.working(row)) {
+            working.put(id, true);
+        } else {
+            if (row.optBoolean("ownerPending") || (row.optBoolean("historyPending") && !row.optBoolean("metadataOnly"))) return;
+            if (row.optBoolean("metadataOnly") && (!row.has("activeTurnId")
+                    || !"idle".equals(row.optString("runtimeStatus")))) return;
+            if (!row.has("activeTurnId") && !"idle".equals(row.optString("runtimeStatus"))) return;
+            working.remove(id);
+        }
+        live.add(id);
+        falseSince.remove(id);
+    }
+
+    void observeThreads(JSONArray threads) {
+        if (threads == null) return;
+        live.clear();
+        for (int i = 0; i < threads.length(); i++) {
+            JSONObject row = threads.optJSONObject(i);
+            if (row != null) observe(row);
+        }
+    }
+
+    void applySnapshot(List<JSONObject> rows) {
+        Set<String> available = new LinkedHashSet<>();
+        live.clear();
+        for (JSONObject row : rows) {
+            String id = row.optString("id");
+            if (id.isEmpty()) continue;
+            available.add(id);
+            observe(row);
+        }
+        if (available.isEmpty()) return;
+        falseSince.keySet().retainAll(available);
+        working.keySet().retainAll(available);
+    }
+
     void clear() {
         remaining.clear();
-        lastActive.clear();
+        live.clear();
         falseSince.clear();
         working.clear();
         lastCatalog = new LinkedHashSet<>();

@@ -140,6 +140,28 @@ final class MobileState {
         }
         if(!found)after.put(history);result.put("threads",after);return result;
     }
+    private static String lastId(JSONArray rows) {
+        JSONObject last=rows==null?null:rows.optJSONObject(rows.length()-1);
+        return last==null?"":last.optString("id");
+    }
+    private static int indexOfTurn(JSONArray rows,String id){
+        if(rows!=null&&!id.isEmpty())for(int i=rows.length()-1;i>=0;i--){
+            if(id.equals(rows.optJSONObject(i).optString("id")))return i;
+        }
+        return -1;
+    }
+    // Keep the selected chat's paged history connected as the five-turn window advances.
+    // Never mutate an array already handed to the render or pagination worker.
+    static JSONObject advancePage(JSONObject page,JSONObject live)throws Exception{
+        if(live==null||!live.optBoolean("ready")||live.optBoolean("metadataOnly")
+            ||live.optBoolean("historyPending")||!live.optBoolean("historyPartial"))return page;
+        if(!live.getString("id").equals(page.getString("id")))throw new SnapshotRequired("聊天已变化");
+        JSONArray recent=live.optJSONArray("turns"),older=page.optJSONArray("turns");
+        String tip=lastId(older);
+        if(tip.equals(lastId(recent))||recent==null||recent.length()==0)return page;
+        if(indexOfTurn(recent,tip)<0)return null;
+        return copyFields(page).put("turns",prependHistory(live,page).getJSONArray("turns"));
+    }
     static JSONObject prependHistory(JSONObject live,JSONObject page)throws Exception{
         if(!live.getString("id").equals(page.getString("id")))throw new SnapshotRequired("聊天已变化");
         LinkedHashMap<String,JSONObject> turns=new LinkedHashMap<>();
@@ -151,12 +173,11 @@ final class MobileState {
                 JSONObject item=older.getJSONObject(i);
                 turns.put(item.getString("id"),item);
             }
-            JSONArray tail=live.optJSONArray("recentTurnOrder");
-            int start=recent==null?0:Math.max(0,recent.length()-(tail==null?5:tail.length()));
+            int join=indexOfTurn(recent,lastId(older));
             if(recent!=null)for(int i=0;i<recent.length();i++){
                 JSONObject item=recent.getJSONObject(i);
                 String id=item.getString("id");
-                if(i>=start||turns.containsKey(id))turns.put(id,item);
+                if((join>=0&&i>join)||turns.containsKey(id))turns.put(id,item);
             }
             return copyFields(live).put("turns",new JSONArray(turns.values()));
         }
@@ -343,9 +364,9 @@ final class MobileState {
                     if(tail!=null){
                         LinkedHashMap<String,JSONObject> sorted=new LinkedHashMap<>();
                         JSONArray cached=old==null?null:old.optJSONArray("turns");
-                        if(cached!=null)for(int j=0;j<cached.length();j++){
+                        int overlap=indexOfTurn(cached,tail.optString(0));
+                        for(int j=0;j<overlap;j++){
                             String key=cached.getJSONObject(j).getString("id");
-                            if(key.equals(tail.optString(0)))break;
                             sorted.put(key,turns.get(key));
                         }
                         for(int j=0;j<tail.length();j++){

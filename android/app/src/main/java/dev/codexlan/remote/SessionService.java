@@ -24,6 +24,7 @@ public final class SessionService extends Service {
     static final String ACTION_ARCHIVE = "archive-thread";
     // Main-thread only. Keep pending actions across drawer and Activity recreation.
     static final PendingArchives archives = new PendingArchives();
+    static final SidebarStatus sidebarStatus = new SidebarStatus();
     private final ExecutorService archiveWorker = Executors.newSingleThreadExecutor();
     static final String ACTION_THREAD_RENAMED = "thread-renamed";
     static final String ACTION_THREAD_CREATED = "thread-created";

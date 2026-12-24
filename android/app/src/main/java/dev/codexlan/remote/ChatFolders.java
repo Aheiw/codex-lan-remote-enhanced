@@ -46,10 +46,12 @@ final class ChatFolders extends ListView {
     private final String computer;
     private final Executor worker;
     private final Supplier<RemoteApi> onlineApi;
-    private final SidebarStatus statuses = new SidebarStatus();
+    private final SidebarStatus statuses;
     private final Map<String, List<JSONObject>> groups = new LinkedHashMap<>();
     private RemoteApi statusChannel;
     private boolean legacyGateway;
+    private boolean checkingIdle;
+    private long idleCheckAt;
     private final Runnable refreshStatus = this::readCatalogStatus;
     private String selected;
     private final Consumer<String> open;
@@ -354,7 +356,6 @@ final class ChatFolders extends ListView {
                     signature = "";
                 }
                 rows = ChatCatalog.rows(state);
-                statuses.applySnapshot(rows, SystemClock.elapsedRealtime());
                 String active = state.optString("selectedThreadId");
                 if (!active.isEmpty() || rows.isEmpty()) selected = active;
                 rebuild(false);
@@ -362,11 +363,14 @@ final class ChatFolders extends ListView {
         }
     };
 
-    ChatFolders(Activity activity, List<JSONObject> rows, TextView archiving, Executor worker, Supplier<RemoteApi> onlineApi,
+    ChatFolders(Activity activity, SidebarStatus statuses, List<JSONObject> rows, TextView archiving, Executor worker, Supplier<RemoteApi> onlineApi,
             String computer, String selected,
             Consumer<String> open, Consumer<String> create, BiConsumer<JSONObject, View> manage) {
         super(activity);
         this.activity = activity;
+        this.statuses = statuses;
+        statuses.bind(computer);
+        statuses.beginRound();
         this.archiving = archiving;
         this.worker = worker;
         this.onlineApi = onlineApi;
@@ -401,7 +405,7 @@ final class ChatFolders extends ListView {
         removeCallbacks(refreshStatus);
         if (!legacyGateway && isAttachedToWindow() && getWindowVisibility() == VISIBLE
                 && statusChannel == null && statuses.needsRefresh()) {
-            postDelayed(refreshStatus, delay);
+            postDelayed(refreshStatus, Math.max(delay, idleCheckAt - SystemClock.elapsedRealtime()));
         }
     }
 
@@ -417,16 +421,17 @@ final class ChatFolders extends ListView {
 
     private void readCatalogStatus() {
         RemoteApi owner = onlineApi.get();
+        if (owner == null || !computer.equals(owner.fingerprint)) {
+            scheduleStatus(2000);
+            return;
+        }
         List<String> catalog = new ArrayList<>();
         for (JSONObject row : rows) {
             String id = row.optString("id");
             if (!id.isEmpty() && !SessionService.archives.hides(computer, id)) catalog.add(id);
         }
         List<String> ids = statuses.next(catalog, visibleIds());
-        if (owner == null || !computer.equals(owner.fingerprint) || ids.isEmpty()) {
-            if (!ids.isEmpty()) scheduleStatus(2000);
-            return;
-        }
+        if (ids.isEmpty()) return;
         RemoteApi channel = owner.readChannel();
         statusChannel = channel;
         worker.execute(() -> {
@@ -459,9 +464,18 @@ final class ChatFolders extends ListView {
                         adapter.notifyDataSetChanged();
                     }
                 } else if (statuses.merge(result, SystemClock.elapsedRealtime())) {
-                    adapter.notifyDataSetChanged();
+                    rebuild(true);
                 }
                 if (statuses.more()) scheduleStatus(result.isEmpty() ? 1000 : 80);
+                else if (current && !legacyGateway && !checkingIdle) {
+                    long now = SystemClock.elapsedRealtime();
+                    long delay = statuses.queueIdleCheck(now);
+                    if (delay >= 0) {
+                        checkingIdle = true;
+                        idleCheckAt = now + delay;
+                        scheduleStatus(delay);
+                    }
+                }
             });
         });
     }
@@ -520,7 +534,7 @@ final class ChatFolders extends ListView {
 
     private void rebuild(boolean force) {
         PendingArchives archives = SessionService.archives;
-        statuses.applySnapshot(rows, SystemClock.elapsedRealtime());
+        statuses.applySnapshot(rows);
         String progress = archives.label(computer);
         StringBuilder next = new StringBuilder(query).append('|').append(selected).append('|').append(progress);
         for (JSONObject row : rows) {
@@ -537,6 +551,7 @@ final class ChatFolders extends ListView {
                 .append(row.optBoolean("ready"))
                 .append(row.optBoolean("historyPending"))
                 .append(row.optBoolean("metadataOnly"))
+                .append(working(row))
                 .append(row.optString("activeTurnId"))
                 .append(row.optString("runtimeStatus"))
                 .append(ConversationUnread.turnId(activity, computer, row.optString("id")));

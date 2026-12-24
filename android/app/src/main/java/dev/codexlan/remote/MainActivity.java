@@ -74,7 +74,7 @@ public final class MainActivity extends Activity {
     private RemoteApi olderChannel;
     private JSONObject olderPage;
     private String historyKey="",olderCursor="";
-    private boolean historyEnd,historyFailed;
+    private boolean historyEnd,historyFailed,historyRebased;
     private TextView historyNotice;
     private final ChatFiles chatFiles = new ChatFiles(this);
     void openCachedTransfer(File local,JSONArray source){chatFiles.openCached(local,source);}
@@ -100,6 +100,7 @@ public final class MainActivity extends Activity {
     private ModelPickerController modelPicker;
     private SettingsDialogs settingsDialogs;
     private Dialog conversationDrawer;
+    private final SidebarStatus sidebarStatus = SessionService.sidebarStatus;
     private SplitHost split;
     private TextView access;
     private TextView usageStrip;
@@ -931,7 +932,7 @@ public final class MainActivity extends Activity {
         if(olderChannel!=null)olderChannel.cancel();
         olderChannel=null;
         historyKey=key;
-        historyEnd=historyFailed=false;
+        historyEnd=historyFailed=historyRebased=false;
         olderCursor="";
         olderPage=null;
         if(historyNotice!=null)historyNotice.setVisibility(View.GONE);
@@ -945,6 +946,7 @@ public final class MainActivity extends Activity {
             historyNotice.setText(historyFailed&&!retry?"历史加载失败，点击重试":"正在加载更早的消息…");
         }
         if(olderChannel!=null||historyFailed&&!retry)return;
+        if(retry)historyRebased=false;
         historyFailed=false;
         String chat=selectedThreadId,cursor=olderCursor;
         JSONObject previous=olderPage;
@@ -962,20 +964,29 @@ public final class MainActivity extends Activity {
                     if(channel!=olderChannel)return;
                     olderChannel=null;
                     historyNotice.setVisibility(View.GONE);
-                    JSONArray live=currentThread==null?null:currentThread.optJSONArray("turns");
-                    JSONArray incoming=page.optJSONArray("turns");
-                    boolean covered=false;
-                    if(live!=null&&incoming!=null&&incoming.length()>0){
-                        String first=incoming.optJSONObject(0).optString("id");
-                        for(int i=0;i<live.length();i++)if(first.equals(live.optJSONObject(i).optString("id"))){covered=true;break;}
+                    try{
+                        // A new turn may have arrived while loading an older cursor.
+                        JSONObject base=previous==olderPage?merged:MobileState.prependHistory(olderPage,page);
+                        olderPage=MobileState.advancePage(base,currentThread);
+                    }catch(Exception invalid){
+                        Diagnostics.recordEvent("history.page.invalid");
+                        olderPage=null;
                     }
-                    olderPage=merged;
-                    olderCursor=next;
-                    historyEnd=next.isEmpty();
-                    if(covered&&!historyEnd&&scroll.getFirstVisiblePosition()<=3&&!scroll.followingResize()){
-                        loadOlder(false);
+                    if(olderPage==null){
+                        olderCursor="";
+                        if(!historyRebased){
+                            historyRebased=true;
+                            loadOlder(false);
+                        }else{
+                            historyFailed=true;
+                            historyNotice.setText("历史记录已变化，点击重新加载");
+                            if(scroll.getFirstVisiblePosition()<=3)historyNotice.setVisibility(View.VISIBLE);
+                        }
                         return;
                     }
+                    historyRebased=false;
+                    olderCursor=next;
+                    historyEnd=next.isEmpty();
                     renderRevision++;
                     scheduleRows();
                 });
@@ -1635,6 +1646,11 @@ public final class MainActivity extends Activity {
 
         JSONArray threads = state.optJSONArray("threads");
         if (threads == null) threads = new JSONArray();
+        String sidebarComputer=state.optString("computer");
+        if(!sidebarComputer.isEmpty() && (api==null||sidebarComputer.equals(api.fingerprint))){
+            sidebarStatus.bind(sidebarComputer);
+            sidebarStatus.observeThreads(threads);
+        }
         if (selectedThreadId.isEmpty()) selectedThreadId = state.optString("selectedThreadId");
         if (selectedThreadId.isEmpty() && threads.length() > 0 && state.optString("recoveredSelectionFrom").isEmpty()) {
             selectedThreadId = threads.getJSONObject(0).getString("id");
@@ -1671,8 +1687,15 @@ public final class MainActivity extends Activity {
         }
         String nextHistoryKey=state.optString("computer")+"/"+selectedThreadId;
         if(!historyKey.equals(nextHistoryKey))resetHistory(nextHistoryKey);
-        if(olderPage!=null&&currentThread!=null&&currentThread.has("turnOrder")
+        if((olderPage!=null||olderChannel!=null)&&currentThread!=null&&currentThread.has("turnOrder")
                 &&currentThread.optBoolean("historyReady")&&!currentThread.optBoolean("historyPartial"))resetHistory(nextHistoryKey);
+        if(olderPage!=null){
+            olderPage=MobileState.advancePage(olderPage,currentThread);
+            if(olderPage==null){
+                Diagnostics.recordEvent("history.window.disconnected");
+                resetHistory(nextHistoryKey);
+            }
+        }
         renderGate.selectChat(currentThread == null ? "" : currentThread.optString("id"));
         String diagnosticChat = currentThread == null ? "" : currentThread.optString("id");
         if (!diagnosticChat.equals(diagnosticSelectedChat)) {
@@ -3121,6 +3144,7 @@ public final class MainActivity extends Activity {
 
             ChatFolders folders = new ChatFolders(
                 this,
+                sidebarStatus,
                 rows,
                 archiving,
                 worker, () -> visible && currentState != null && currentState.optBoolean("online") ? api : null,
