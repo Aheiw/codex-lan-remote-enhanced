@@ -126,16 +126,49 @@ public class ConnectionRecoveryTest {
         assertFalse(ReconnectPolicy.shouldCheckTunnel(6, "lan", timeout));
     }
 
-    @Test public void orderedStreamSeparatesHeartbeatsAndRejectsTruncatedFrames() throws Exception {
+    private static byte[] gzip(byte[] plain) throws Exception {
         java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
         try (java.util.zip.GZIPOutputStream gzip = new java.util.zip.GZIPOutputStream(bytes)) {
-            gzip.write("{\"version\":42}".getBytes("UTF-8"));
+            gzip.write(plain);
         }
+        return bytes.toByteArray();
+    }
+    @Test public void gzipChecksActualLimitAndValidatesTrailerEvenWhenBufferIsFull() throws Exception {
+        byte[] plain = new byte[4096];
+        byte[] data = gzip(plain);
+        assertArrayEquals(plain, BoundedGzip.inflate(data, plain.length, "limit"));
+        assertEquals("limit", assertThrows(java.io.IOException.class,
+            () -> BoundedGzip.inflate(data, plain.length - 1, "limit")).getMessage());
+        byte[] corrupt = data.clone();
+        corrupt[corrupt.length - 8] ^= 1;
+        assertThrows(java.io.IOException.class, () -> BoundedGzip.inflate(corrupt, plain.length, "limit"));
+        java.util.Arrays.fill(data, data.length - 4, data.length, (byte) 0xff);
+        assertThrows(java.io.IOException.class, () -> BoundedGzip.inflate(data, plain.length, "limit"));
+        assertThrows(java.io.IOException.class, () -> BoundedGzip.inflate(new byte[2], 10, "limit"));
+    }
+    @Test public void gzipAccountsForAllMembersAndGrowsBeyondTheInitialHint() throws Exception {
+        byte[] first = gzip(new byte[8192]), last = gzip(new byte[]{42});
+        byte[] joined = java.nio.ByteBuffer.allocate(first.length + last.length).put(first).put(last).array();
+        assertEquals(42, BoundedGzip.inflate(joined, 8193, "limit")[8192]);
+        assertThrows(java.io.IOException.class, () -> BoundedGzip.inflate(joined, 8192, "limit"));
+        byte[] plain = new byte[1024 * 1024 + 51];
+        plain[plain.length - 1] = 42;
+        assertArrayEquals(plain, BoundedGzip.inflate(gzip(plain), 8 * 1024 * 1024, "limit"));
+    }
+    @Test public void compressedStateCannotExceedEightMiBOrConsumeTheNextFrame() throws Exception {
+        byte[] data = gzip(new byte[8 * 1024 * 1024 + 1]);
+        byte[] wire = java.nio.ByteBuffer.allocate(data.length + 8).putInt(data.length).put(data).putInt(0).array();
+        var input = new java.io.DataInputStream(new java.io.ByteArrayInputStream(wire));
+        assertEquals("同步帧过大", assertThrows(java.io.IOException.class, () -> RemoteApi.readFrame(input)).getMessage());
+        assertNull(RemoteApi.readFrame(input));
+    }
+    @Test public void orderedStreamSeparatesHeartbeatsAndRejectsTruncatedFrames() throws Exception {
+        byte[] bytes = gzip("{\"version\":42}".getBytes("UTF-8"));
         java.io.ByteArrayOutputStream wire = new java.io.ByteArrayOutputStream();
         java.io.DataOutputStream out = new java.io.DataOutputStream(wire);
         out.writeInt(0);
-        out.writeInt(bytes.size());
-        out.write(bytes.toByteArray());
+        out.writeInt(bytes.length);
+        out.write(bytes);
         out.writeInt(Integer.MAX_VALUE);
         out.writeInt(100);
         java.io.DataInputStream input = new java.io.DataInputStream(new java.io.ByteArrayInputStream(wire.toByteArray()));

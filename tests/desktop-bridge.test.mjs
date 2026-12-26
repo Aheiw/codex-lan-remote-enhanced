@@ -3,7 +3,56 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { DesktopBridge } from '../server/desktop-bridge.mjs';
 import { mobileStateWindow } from '../server/state-sync.mjs';
+import { registerUploadedFile, unregisterUploadedFile } from '../server/chat-files.mjs';
 import {pendingQuestions} from '../server/user-questions.mjs';
+
+test('native snapshots reuse only unchanged projections and invalidate history, edits and metrics', t => {
+  const bridge = new DesktopBridge([{id:'chat'}]);
+  t.after(() => bridge.close());
+  const entry = bridge.entries.get('chat');
+  entry.ready = true;
+  const state = {id:'chat', canonicalWindow:true, turns:[
+    {turnId:'a',status:'completed',items:[]},
+    {turnId:'b',status:'inProgress',items:[{id:'m',type:'agentMessage',text:'start'}]},
+  ]};
+  const publish = revision => {
+    entry.store.apply({type:'snapshot', revision, conversationState:state});
+    return bridge.thread('chat');
+  };
+  const first = publish(1);
+  const base = mobileStateWindow([first], null, 1);
+  state.turns[1].items[0].text += ' next';
+  assert.equal(entry.store.state.turns[1].items[0].text, 'start');
+  const second = publish(2);
+  assert.equal(second.turns[0], first.turns[0]);
+  assert.notEqual(second.turns[1], first.turns[1]);
+  assert.deepEqual(mobileStateWindow([second], base.baseline, 2, '1').payload.threads[0].turns.map(t=>t.id), ['b']);
+  entry.history = [{id:'a',input:'late history'}];
+  assert.equal(bridge.thread('chat').turns[0].input, 'late history');
+  entry.turnMetrics = new Map([['a',{total:42}]]);
+  entry.metricsEpoch = 1;
+  assert.equal(bridge.thread('chat').turns[0].usage.total, 42);
+  state.turns[0].items.push({type:'userMessage',id:'u',content:[{type:'text',text:'edited'}]});
+  assert.equal(publish(2).turns[0].input, 'edited');
+  assert.equal(first.turns[0].input, undefined);
+  state.turns.shift();
+  assert.deepEqual(publish(3).turns.map(t=>t.id), ['b']);
+});
+
+test('registering or removing a file refreshes unchanged attachment projections', t => {
+  const bridge = new DesktopBridge([{id:'chat'}]);
+  const file = {path:'D:/example/test-upload.bin', name:'test-upload.bin', kind:'document', id:'example'};
+  t.after(() => { unregisterUploadedFile(file); bridge.close(); });
+  bridge.entries.get('chat').store.apply({type:'snapshot', revision:1, conversationState:{
+    turns:[{turnId:'a',items:[{id:'m',type:'agentMessage',text:`[file](${file.path})`}]}],
+  }});
+  const attachments = () => bridge.thread('chat').turns[0].timeline[0].files;
+  assert.deepEqual(attachments(), []);
+  registerUploadedFile(file);
+  assert.equal(attachments()[0].uploadId, file.id);
+  unregisterUploadedFile(file);
+  assert.deepEqual(attachments(), []);
+});
 
 class Client extends EventEmitter {
   initialized = true;
@@ -334,6 +383,34 @@ test('model selection validates the real catalog, rejects read-only chats, and r
   await bridge.command('active',{op:'model',model:'two',effort:'high'});assert.equal(bridge.snapshot()[0].model,'two');
   bridge.entries.get('active').writable=false;await assert.rejects(bridge.command('active',{op:'model',model:'one',effort:'low'}),/只|读取/);assert.equal(calls,1);
 });
+test('a changed Codex++ catalog refreshes before cache expiry without switching the active model', async t => {
+  const {bridge,client} = fixture([{id:'active'}]);
+  t.after(()=>bridge.close());
+  await bridge.connect();
+  let revision = 'first', reads = 0;
+  const current = {model:'one',reasoningEffort:'high'};
+  client.readModelSettings = async () => current;
+  bridge.historyReader.modelCatalogRevision = async () => revision;
+  bridge.historyReader.models = async version => {
+    reads++;
+    if (version === 'failed') throw Error('busy');
+    return (version === 'first' ? ['one'] : ['one','two']).map(model=>({model, efforts:['high']}));
+  };
+  const first = await bridge.modelOptions('active');
+  assert.equal(first.models.length, 1);
+  assert.equal((await bridge.modelOptions('active')).models, first.models);
+  revision = 'failed';
+  await assert.rejects(bridge.modelOptions('active'), /busy/);
+  revision = 'second';
+  const [left,right] = await Promise.all([bridge.modelOptions('active'), bridge.modelOptions('active')]);
+  assert.equal(reads, 3);
+  assert.equal(left.models, right.models);
+  assert.deepEqual(left.models.map(m=>m.model), ['one','two']);
+  assert.deepEqual(left.current, first.current);
+  revision = 'first';
+  await assert.rejects(bridge.command('active',{op:'model',model:'two',effort:'high'}), /可用列表/);
+});
+
 test('speed must exist in the model catalog and be confirmed by live thread state',async t=>{
   const {bridge,client}=fixture([{id:'active'}]);t.after(()=>bridge.close());await bridge.connect();
   bridge.historyReader.models=async()=>[{model:'one',efforts:['high'],serviceTiers:[{id:'priority'}]}];
@@ -403,6 +480,18 @@ test('snapshot reuses unchanged entry projections and invalidates on updates', a
   assert.equal(bridge.hasThread('missing'), false);
   assert.equal(bridge.thread('active'), first[0]);
   assert.equal(bridge.thread('missing'), undefined);
+
+  client.tasksAvailable = true;
+  client.continueTurn = () => {};
+  const enabled = bridge.thread('active');
+  assert.ok(enabled.tasksSupported && enabled.tasks.version && enabled.continueSupported);
+  assert.equal(bridge.thread('active'), enabled);
+  client.tasksAvailable = false;
+  const noTasks = bridge.thread('active');
+  assert.equal(noTasks.tasks, undefined);
+  assert.equal(noTasks.continueSupported, true);
+  client.continueTurn = undefined;
+  assert.equal(bridge.thread('active').continueSupported, false);
 
   client.emit('threadState', {
     conversationId: 'active',

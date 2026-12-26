@@ -70,6 +70,25 @@ test('mobileStateWindow delta detects frozen cached turns and mutable in-place u
   assert.deepEqual(deltaMutated.payload.threads[0].turns.map(t => t.id), ['t2']);
 });
 
+test('background metadata reuses only immutable summaries and switching restores full content', () => {
+  const active = {id:'a',turns:[]};
+  const frozen = Object.freeze({id:'t',status:'completed',input:'selected only',timeline:[{type:'message',text:'body'}]});
+  const mutable = {...frozen};
+  const threads = [active,{id:'b',turns:[frozen]},{id:'c',turns:[mutable]}];
+  const first = prioritizeThreads(threads,'a');
+  const base = mobileStateWindow(first,null,1,'',true);
+  mutable.status = 'failed';
+  const second = prioritizeThreads(threads,'a');
+  assert.equal(second[1].turns[0],first[1].turns[0]);
+  assert.ok(Object.isFrozen(second[1].turns[0]));
+  const delta = mobileStateWindow(second,base.baseline,2,'1',true);
+  assert.deepEqual(delta.payload.threads[1].turns,[]);
+  assert.equal(delta.payload.threads[2].turns[0].status,'failed');
+  assert.equal(delta.payload.threads[2].turns[0].input,undefined);
+  const selected = mobileStateWindow(prioritizeThreads(threads,'b'),delta.baseline,3,'2',true);
+  assert.equal(selected.payload.threads[0].turns[0].input,'selected only');
+});
+
 test('selected chat sends a small recent window and marks older history for background hydration', () => {
   const turns = Array.from({length: 8}, (_, index) => ({id: `t${index}`, input: `message-${index}`}));
   const rows = prioritizeThreads([{id: 'c1', ready: true, historyReady: true, turns}], 'c1');

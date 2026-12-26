@@ -2,7 +2,7 @@ import https from 'node:https';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { mobileStateWindow,prioritizeThreads } from './state-sync.mjs';
-import { fileReference, findChatFile, openChatFile, htmlAsset } from './chat-files.mjs';
+import { chatFiles, fileReference, findChatFile, openChatFile, htmlAsset } from './chat-files.mjs';
 import { ComputerFiles } from './computer-files.mjs';
 import { pipeline } from 'node:stream/promises';
 import { lanPeer } from './lan-access.mjs';
@@ -11,6 +11,7 @@ import { streamState } from './state-stream.mjs';
 const hash = value => createHash('sha256').update(value).digest('hex');
 const MAX_PAIRED_DEVICES = 16;
 const MAX_DIRECT_DEVICES = 128;
+const MAX_HISTORY_FILES_PER_DEVICE = 1024;
 function fail(status, message) { return Object.assign(new Error(message), { status }); }
 async function body(request,maxBytes=65536) {
   if (!request.headers['content-type']?.startsWith('application/json')) throw fail(415, '需要 JSON 请求');
@@ -41,6 +42,24 @@ function reply(response, status, value) {
 export function createGateway({ tls, bridge, uploadStore, computerFiles = new ComputerFiles(), desktopVersion = '', deviceName = 'Codex 电脑', deviceId, connectionAddresses = {}, networkPathProvider = () => ({}), lanNoPair = false, lanHost = '', directHosts = [], devices = [], saveDevices = async () => {}, pairingCode = randomBytes(16).toString('hex'), pairingTtlMs = 600000, maxIdempotencyEntries = 2000, idempotencyTtlMs = 86400000, maxCommandBytes = 16 * 1024 * 1024, now = Date.now }) {
   const allowsDirect = request => lanNoPair && [lanHost,...directHosts].some(host => lanPeer(request.socket.remoteAddress,request.socket.localAddress,host));
   const sessions = new Map(devices.map(device => [device.tokenHash, device]));
+  const historyFiles = new WeakMap();
+  function rememberHistoryPage(device, thread, options) {
+    let files = historyFiles.get(device);
+    if (!files) {
+      files = new Map();
+      historyFiles.set(device, files);
+    }
+    // Store only the page location. Edits can remove a link while the chat stays open.
+    const page = {options, cwd:bridge.fileRoot?.(thread.id), scope:bridge.historyFileScope?.(thread.id)};
+    for (const {turnId, file} of chatFiles(thread)) {
+      const key = `${thread.id}:${file.id}`;
+      files.delete(key);
+      files.set(key, {turnId, page});
+      if (files.size > MAX_HISTORY_FILES_PER_DEVICE) files.delete(files.keys().next().value);
+    }
+  }
+  const currentThread = id => bridge.thread ? bridge.thread(id) : bridge.snapshot().find(thread => thread.id === id);
+  const hasThread = id => bridge.hasThread ? bridge.hasThread(id) : bridge.snapshot().some(thread => thread.id === id);
   const syncWindows = new Map();
   const streams = new Map();
   const listenerOptions = { ...tls, minVersion: 'TLSv1.2', maxHeaderSize: 8192,
@@ -174,7 +193,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       if (request.method === 'POST' && ['/v1/computer-files/list', '/v1/computer-files/attach'].includes(url.pathname)) {
         if (!uploadStore) throw fail(503, '电脑端尚未启用附件');
         const { threadId, id, offset,query,descending } = await body(request);
-        const thread = bridge.thread ? bridge.thread(threadId) : bridge.snapshot().find(row => row.id === threadId);
+        const thread = currentThread(threadId);
         if (typeof threadId !== 'string' || !thread?.writable) throw fail(403, '请先连接可发送消息的会话');
         const cwd = bridge.fileRoot?.(threadId);
         const scope = JSON.stringify([sessionHash, threadId, cwd]);
@@ -199,7 +218,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       const chunked = url.pathname === '/v1/upload/chunk' && ['GET','POST'].includes(request.method);
       if (chunked || (url.pathname === '/v1/upload' && ['POST','DELETE'].includes(request.method))) {
         if(!uploadStore)throw fail(503,'电脑端尚未启用附件上传');
-        const threadId=url.searchParams.get('threadId'),thread=bridge.thread?bridge.thread(threadId):bridge.snapshot().find(row=>row.id===threadId);
+        const threadId=url.searchParams.get('threadId'),thread=currentThread(threadId);
         if(!thread||thread.writable===false)throw fail(403,'此聊天未授权上传附件');
         if(request.method==='DELETE'){reply(response,200,await uploadStore.discard(url.searchParams.get('id'),sessionHash,threadId));return;}
         if(request.method==='POST'&&!request.headers['content-type']?.startsWith('application/octet-stream'))throw fail(415,'文件上传需要二进制请求');
@@ -215,30 +234,53 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       }
       if (request.method === 'GET' && url.pathname === '/v1/file') {
         const threadId=url.searchParams.get('threadId');
-        const thread=bridge.thread?bridge.thread(threadId):bridge.snapshot().find(thread=>thread.id===threadId);
+        const thread=currentThread(threadId);
         if(!thread)throw fail(403,'聊天不在授权范围内');
         const id = url.searchParams.get('id');
+        const cwd = bridge.fileRoot?.(threadId);
         let reference;
+        let history;
         if(url.searchParams.get('computer')==='1'){
           if(!thread.writable)throw fail(403,'当前聊天无法下载电脑文件');
-          reference=await computerFiles.download(JSON.stringify([sessionHash,threadId,bridge.fileRoot?.(threadId)]),id);
+          reference=await computerFiles.download(JSON.stringify([sessionHash,threadId,cwd]),id);
         }else if (url.searchParams.get('draft') === '1') {
           if (!uploadStore || !thread.writable) throw fail(403, '当前聊天无法查看附件草稿');
           const [draft] = await uploadStore.resolve([id], sessionHash, threadId);
           if (draft.kind !== 'image' || draft.committed) throw fail(403, '请选择草稿中的图片');
           reference = fileReference(draft.path);
-        } else reference = findChatFile(thread, id);
+        } else {
+          reference = findChatFile(thread, id);
+          if (!reference) history = historyFiles.get(sessions.get(sessionHash))?.get(`${threadId}:${id}`);
+        }
         const asset=url.searchParams.get('asset');
-        if(asset)reference=await htmlAsset(reference,bridge.fileRoot?.(thread.id),asset);
         if(fileReads>=(asset?8:2))throw fail(429,'文件正在读取，请稍后重试');
         fileReads++;
         try{
-          const {handle,size}=await openChatFile(reference,bridge.fileRoot?.(thread.id));
+          const checkHistory = () => {
+            if (!history) return;
+            const live = currentThread(threadId);
+            if (!live || history.page.scope !== bridge.historyFileScope?.(threadId) ||
+                history.page.cwd !== bridge.fileRoot?.(threadId) || live.turns.some(turn => turn.id === history.turnId)) {
+              throw fail(403, '聊天已变化，请重新加载历史');
+            }
+          };
+          if (history) {
+            checkHistory();
+            const {page, turnId} = history;
+            // Concurrent HTML subresources share one read of the original opaque cursor.
+            page.pending ??= bridge.history(threadId, page.options).finally(() => { page.pending = null; });
+            const previous = await page.pending.catch(() => { throw fail(403, '请重新加载聊天历史'); });
+            checkHistory();
+            reference = findChatFile(previous, id, turnId);
+          }
+          if(asset)reference=await htmlAsset(reference,cwd,asset);
+          const {handle,size}=await openChatFile(reference,cwd);
           try{
-            if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');
             if(asset&&size>8*1024*1024)throw fail(413,'预览资源超过 8 MiB');
             if(response.destroyed)return;
             const info=await handle.stat({bigint:true});
+            if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');
+            checkHistory();
             const etag='"'+hash(`${id}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`)+'"';
             const range=request.headers.range;
             const resume=range && (!request.headers['if-range']||request.headers['if-range']===etag);
@@ -354,16 +396,19 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
           const rawLimit=url.searchParams.get('limit');
           const limit=rawLimit?Math.max(1,Math.min(50,Number.parseInt(rawLimit,10)||10)):10;
           const threadId=url.searchParams.get('threadId');
-          const thread=paged?await bridge.history(threadId,{limit,paged,cursor}):
+          const options = {limit, paged, cursor};
+          const thread=paged?await bridge.history(threadId,options):
             limit===10?await bridge.history(threadId):await bridge.history(threadId,{limit});
-          if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');reply(response,200,{thread});
+          if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');
+          if (paged && !response.destroyed) rememberHistoryPage(sessions.get(sessionHash), thread, options);
+          reply(response,200,{thread});
         }
         catch(error){throw fail(error.status||403,error.message);}finally{historyReads--;}return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/tool-detail') {
         const threadId = url.searchParams.get('threadId');
         const turnId = url.searchParams.get('turnId'), itemId = url.searchParams.get('itemId');
-        const thread = bridge.thread ? bridge.thread(threadId) : bridge.snapshot().find(row => row.id === threadId);
+        const thread = currentThread(threadId);
         const turn = thread?.turns?.find(row => row.id === turnId);
         if (!threadId || !turnId || !itemId || !turn?.timeline?.some(row => row.id === itemId && row.type === 'tool')) {
           throw fail(403, '此工具记录不在当前聊天中');
@@ -375,10 +420,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       }
       if (request.method === 'GET' && url.pathname === '/v1/usage') {
         const requestedThreadId = url.searchParams.get('threadId');
-        if (requestedThreadId) {
-          const known = bridge.hasThread ? bridge.hasThread(requestedThreadId) : bridge.snapshot().some(thread => thread.id === requestedThreadId);
-          if (!known) throw fail(403, '聊天不在授权范围内');
-        }
+        if (requestedThreadId && !hasThread(requestedThreadId)) throw fail(403, '聊天不在授权范围内');
         const effectiveThreadId = requestedThreadId || selections.get(sessionHash) || undefined;
         reply(response, 200, await bridge.usage(url.searchParams.get('date') || undefined, effectiveThreadId)); return;
       }
@@ -424,8 +466,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       }
       if (request.method === 'GET' && url.pathname === '/v1/models') {
         const threadId=url.searchParams.get('threadId');
-        const known = bridge.hasThread ? bridge.hasThread(threadId) : bridge.snapshot().some(thread=>thread.id===threadId);
-        if(!known)throw fail(403,'聊天不在授权范围内');
+        if(!hasThread(threadId))throw fail(403,'聊天不在授权范围内');
         try{reply(response,200,await bridge.modelOptions(threadId));}catch(error){throw fail(400,error.message);}return;
       }
       if (request.method === 'POST' && url.pathname === '/v1/select') {
@@ -436,7 +477,10 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         changed(); reply(response, 200, { selected: input.threadId }); return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/state') {
+        const timelineReplies = url.searchParams.get('timelineReplies') === '1';
         if (url.searchParams.get('stream') === '1' && url.searchParams.get('delta') === '1') {
+          const replyPrefixes = url.searchParams.get('replyPrefixes');
+          const prefixMin = replyPrefixes === '2' ? 4096 : replyPrefixes === '1' ? 8192 : 0;
           streams.get(sessionHash)?.stop();
           const requestedAfter = url.searchParams.get('after') || '';
           const cached = syncWindows.get(sessionHash);
@@ -444,7 +488,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
           const stream = streamState(response, previous => {
             const threads = prioritizeThreads(bridge.snapshot(), selections.get(sessionHash));
             const baseline = previous || seeded;
-            const result = mobileStateWindow(threads, baseline, version, String(baseline?.version));
+            const result = mobileStateWindow(threads, baseline, version, String(baseline?.version), timelineReplies, prefixMin);
             syncWindows.set(sessionHash, result.baseline);
             return { baseline: result.baseline, payload: { version, desktopVersion, deviceId, connectionAddresses, networkPath: networkPathProvider() || {}, ...result.payload } };
           }, () => {
@@ -467,7 +511,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         }
         if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
         if (url.searchParams.get('delta') === '1') {
-          const result = mobileStateWindow(prioritizeThreads(bridge.snapshot(),selections.get(sessionHash)), syncWindows.get(sessionHash), version, url.searchParams.get('after'));
+          const result = mobileStateWindow(prioritizeThreads(bridge.snapshot(),selections.get(sessionHash)), syncWindows.get(sessionHash), version, url.searchParams.get('after'), timelineReplies);
           syncWindows.set(sessionHash, result.baseline);
           reply(response, 200, { version, desktopVersion, deviceId, connectionAddresses, networkPath: networkPathProvider() || {}, ...result.payload });
         } else reply(response, 200, { version, desktopVersion, deviceId, connectionAddresses, networkPath: networkPathProvider() || {}, threads: prioritizeThreads(bridge.snapshot(),selections.get(sessionHash)) });
@@ -488,8 +532,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
 
 
         if(input.attachments!==undefined&&(!['start','steer','queue'].includes(input.op)||!Array.isArray(input.attachments)||input.attachments.some(id=>typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id))))throw fail(400,'附件列表无效');
-        const known = bridge.hasThread ? bridge.hasThread(input.threadId) : bridge.snapshot().some(thread => thread.id === input.threadId);
-        if (!known) throw fail(403, '聊天不在授权范围内');
+        if (!hasThread(input.threadId)) throw fail(403, '聊天不在授权范围内');
         const id = request.headers['idempotency-key'];
         if (typeof id !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(id)) throw fail(400, '缺少有效操作编号');
         const key = `${sessionHash}:${id}`;

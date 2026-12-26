@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { adminCall, dataRoot } from '../desktop/client.mjs';
+import { adminCall } from '../desktop/client.mjs';
 const plugin = process.argv[2]; if (!plugin) throw Error('Pass the installed plugin directory');
 const manifest = JSON.parse(await readFile(join(plugin, '.codex-plugin', 'plugin.json'), 'utf8'));
 const hashes = JSON.parse((await readFile(join(plugin, 'dependency-hashes.json'), 'utf8')).replace(/^\uFEFF/, ''));

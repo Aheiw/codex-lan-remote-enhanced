@@ -12,11 +12,14 @@ final class ProcessRows {
     }
 
     static List<ChatRows.Row> prepare(List<ChatRows.Row> rows) throws Exception {
-        List<ChatRows.Row> result = new ArrayList<>();
+        List<ChatRows.Row> result = new ArrayList<>(rows.size());
         int lastBody = -1;
-        for (int i = 0; i < rows.size(); i++) {
+        for (int i = rows.size() - 1; i >= 0; i--) {
             String type = rows.get(i).type;
-            if ("message".equals(type) || "user".equals(type) && !rows.get(i).data.has("queuedId")) lastBody = i;
+            if ("message".equals(type) || "user".equals(type) && !rows.get(i).data.has("queuedId")) {
+                lastBody = i;
+                break;
+            }
         }
         for (int start = 0; start < rows.size();) {
             ChatRows.Row first = rows.get(start);
@@ -37,18 +40,28 @@ final class ProcessRows {
             }
             boolean current = start > lastBody;
             // Manual choices for an in-progress block expire once the next body arrives.
-            String key = first.key + (current ? ":current" : ":past");
+            String suffix = current ? ":current" : ":past";
             if (tools > 0) {
-                JSONObject data = new JSONObject().put("count", end - start).put("current", current)
-                    .put("tools", tools).put("failed", failed).put("thinking", lastSummary >= 0);
-                result.add(new ChatRows.Row(key, "process", data));
+                // A block can span turns; the first row alone does not identify its tail.
+                JSONObject old = first.processHeader == null ? null : first.processHeader.data;
+                if (old == null || old.optInt("count") != end - start || old.optBoolean("current") != current
+                    || old.optInt("tools") != tools || old.optInt("failed") != failed || old.optBoolean("thinking") != (lastSummary >= 0)) {
+                    JSONObject data = new JSONObject().put("count", end - start).put("current", current)
+                        .put("tools", tools).put("failed", failed).put("thinking", lastSummary >= 0);
+                    first.processHeader = new ChatRows.Row(first.key + suffix, "process", data);
+                }
+                result.add(first.processHeader);
             }
             for (int i = start; i < end; i++) {
                 ChatRows.Row row = rows.get(i);
                 if ("summaries".equals(row.type)) {
-                    JSONObject data = MobileState.copyFields(row.data).put("defaultOpen", i == lastSummary && (current || tools > 0))
-                        .put("choiceKey", row.key + (current ? ":current" : ":past"));
-                    row = new ChatRows.Row(row.key, row.type, data);
+                    boolean open = i == lastSummary && (current || tools > 0);
+                    JSONObject old = row.preparedSummary == null ? null : row.preparedSummary.data;
+                    if (old == null || old.optBoolean("defaultOpen") != open || !old.optString("choiceKey").endsWith(suffix)) {
+                        JSONObject data = MobileState.copyFields(row.data).put("defaultOpen", open).put("choiceKey", row.key + suffix);
+                        row.preparedSummary = new ChatRows.Row(row.key, row.type, data);
+                    }
+                    row = row.preparedSummary;
                 }
                 result.add(row);
             }

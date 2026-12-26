@@ -315,7 +315,6 @@ final class RemoteApi {
     final String address;
     final String fingerprint;
     volatile String token;
-    private final SSLContext ssl;
     private final javax.net.ssl.SSLSocketFactory socketFactory;
     private final javax.net.ssl.HostnameVerifier verifier;
     private final Set<HttpsURLConnection> connections = ConcurrentHashMap.newKeySet();
@@ -335,7 +334,7 @@ final class RemoteApi {
         this.fingerprint = fingerprint.replace(":", "").replaceAll("\\s", "").toLowerCase(java.util.Locale.ROOT);
         if (!this.fingerprint.matches("[a-f0-9]{64}")) throw new Exception("证书指纹应为 64 位十六进制字符");
         this.token = token;
-        ssl = SSLContext.getInstance("TLS");
+        SSLContext ssl = SSLContext.getInstance("TLS");
         ssl.init(null, new TrustManager[] { new X509TrustManager() {
             public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
             public void checkClientTrusted(X509Certificate[] chain, String auth) throws java.security.cert.CertificateException { throw new java.security.cert.CertificateException("仅支持服务端证书"); }
@@ -350,7 +349,7 @@ final class RemoteApi {
         socketFactory=ssl.getSocketFactory();
         verifier=(host,session)->{try{return matches(session.getPeerCertificates()[0]);}catch(Exception e){return false;}};
     }
-    private RemoteApi(RemoteApi owner){address=owner.address;fingerprint=owner.fingerprint;token=owner.token;ssl=owner.ssl;socketFactory=owner.socketFactory;verifier=owner.verifier;}
+    private RemoteApi(RemoteApi owner){address=owner.address;fingerprint=owner.fingerprint;token=owner.token;socketFactory=owner.socketFactory;verifier=owner.verifier;}
     // Share TLS sessions and connection-pool identity, with independent cancellation.
     RemoteApi readChannel(){return new RemoteApi(this);}
     // The UI and background service create separate API owners for the same desktop.
@@ -387,6 +386,8 @@ final class RemoteApi {
     JSONObject probe(String path, int remainingMs) throws Exception {
         return call("GET", path, null, null, Math.min(3000, remainingMs), Math.min(5000, remainingMs), remainingMs);
     }
+    private static final String STATE_PATH = "/v1/state?delta=1&timelineReplies=1";
+    private static final String STREAM_PATH = STATE_PATH + "&stream=1&replyPrefixes=2";
     private java.io.DataInputStream frames;
     private HttpsURLConnection streamConnection;
     boolean streaming() { return frames != null; }
@@ -397,16 +398,8 @@ final class RemoteApi {
         if (length < 0 || length > 9 * 1024 * 1024) throw new java.io.IOException("无效同步帧");
         byte[] data = new byte[length];
         input.readFully(data);
-        try (InputStream gzip = new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(data))) {
-            ByteArrayOutputStream result = new ByteArrayOutputStream();
-            byte[] block = new byte[8192];
-            int count;
-            while ((count = gzip.read(block)) != -1) {
-                if (result.size() + count > 8 * 1024 * 1024) throw new java.io.IOException("同步帧过大");
-                result.write(block, 0, count);
-            }
-            return new JSONObject(result.toString("UTF-8"));
-        }
+        byte[] plain = BoundedGzip.inflate(data, 8 * 1024 * 1024, "同步帧过大");
+        return new JSONObject(new String(plain, StandardCharsets.UTF_8));
     }
 
     JSONObject readState(String after, boolean offerStream) throws Exception {
@@ -417,8 +410,8 @@ final class RemoteApi {
         }
         // A normal gateway poll can wait 20s. Bound the entire response, including a stalled body.
         boolean longPoll = !after.isEmpty();
-        String streamAfter = offerStream && !after.isEmpty() ? "&after=" + after : "";
-        return call("GET", "/v1/state?delta=1" + (offerStream ? "&stream=1" + streamAfter : longPoll ? "&after=" + after : ""),
+        String path = (offerStream ? STREAM_PATH : STATE_PATH) + (longPoll ? "&after=" + after : "");
+        return call("GET", path,
             null, null, 4000, longPoll || offerStream ? 26000 : 12000, longPoll && !offerStream ? 30000 : 45000);
     }
     private JSONObject call(String method, String path, JSONObject body, String operationId, int connectTimeout,
@@ -456,15 +449,15 @@ final class RemoteApi {
             InputStream input = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
             if (input == null) throw new Exception("电脑未返回数据（" + status + "）");
             requestStage = "read";
-            if (status == 200 && (path.equals("/v1/state?delta=1&stream=1")
-                    || path.startsWith("/v1/state?delta=1&stream=1&after="))
+            if (status == 200 && (path.equals(STREAM_PATH) || path.startsWith(STREAM_PATH + "&after="))
                     && "application/x-codex-state-v1".equals(connection.getContentType())) {
-                frames = new java.io.DataInputStream(input);
-                JSONObject first = readFrame(frames);
+                java.io.DataInputStream stream = new java.io.DataInputStream(input);
+                JSONObject first = readFrame(stream);
                 boolean full = first != null && "full".equals(first.optString("sync"));
                 boolean resumed = first != null && "delta".equals(first.optString("sync"))
                     && first.has("baseVersion");
                 if (!full && !resumed) throw new java.io.IOException("缺少初始状态");
+                frames = stream;
                 streamConnection = connection;
                 requestStage = "complete";
                 return first;
@@ -695,7 +688,7 @@ final class RemoteApi {
                 digest.update(block,0,count);
             }
         }
-        final String sha256 = knownDigest.isEmpty()?hexDigest(digest.digest()):knownDigest;
+        final String sha256 = knownDigest.isEmpty()?Digests.hex(digest.digest()):knownDigest;
         String path = "/v1/upload/chunk?threadId=" + java.net.URLEncoder.encode(thread,"UTF-8")
                     + "&name=" + java.net.URLEncoder.encode(name,"UTF-8")
                     + "&mime=" + java.net.URLEncoder.encode(mime,"UTF-8")
@@ -807,10 +800,5 @@ final class RemoteApi {
                     Diagnostics.recordRequest("POST","/v1/upload/chunk",stage,status,requestOutcome(status,failure),(System.nanoTime()-started)/1000000);
                     throw failure;
                 }finally{timeout.cancel(false);connections.remove(connection);connection.disconnect();}
-    }
-    static String hexDigest(byte[] bytes) {
-        StringBuilder result=new StringBuilder(bytes.length*2);
-        for(byte value:bytes)result.append(String.format(java.util.Locale.ROOT,"%02x",value&255));
-        return result.toString();
     }
 }

@@ -16,14 +16,12 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
 import java.io.ByteArrayInputStream;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Set;
-import java.util.WeakHashMap;
 import org.json.JSONObject;
 
 /** Offline, sandboxed message renderer. Markdown never supplies executable code. */
-final class RichMessageView extends WebView {
+final class RichMessageView extends PreviewWebView {
     @Override public android.view.ActionMode startActionMode(android.view.ActionMode.Callback callback, int type) {
         android.view.ActionMode mode = super.startActionMode(callback, type);
         if (mode != null && getContext() instanceof MainActivity activity) {
@@ -46,11 +44,10 @@ final class RichMessageView extends WebView {
     private static final String ORIGIN="https://appassets.androidplatform.net";
     private static final String PREFIX="/assets/renderer/";
     private static final int MAX_HEIGHT_CACHE=256;
-    private static final Set<RichMessageView> active=Collections.newSetFromMap(new WeakHashMap<>());
     private String source="";
     private String chatId="";
     private org.json.JSONArray linkFiles;
-    private boolean loaded,disposed,dark,streaming;
+    private boolean loaded,dark,streaming;
     private boolean fullscreenVisual;
     private boolean restoreFirstRender;
     void restoreFirstRender() { restoreFirstRender = true; }
@@ -103,6 +100,7 @@ final class RichMessageView extends WebView {
     }
     private final boolean fitContent;
     private int revision;
+    private int fileScope;
     private Runnable messageTap;
 
     RichMessageView(Context context,String markdown) {
@@ -110,7 +108,7 @@ final class RichMessageView extends WebView {
     }
     @SuppressLint({"SetJavaScriptEnabled","JavascriptInterface"})
     RichMessageView(Context context,String markdown,boolean fitContent) {
-        super(context);this.fitContent=fitContent;active.add(this);dark=UiPalette.of(context).dark;
+        super(context);this.fitContent=fitContent;dark=UiPalette.of(context).dark;
         setBackgroundColor(Color.TRANSPARENT);setVerticalScrollBarEnabled(!fitContent);setHorizontalScrollBarEnabled(false);
         setOverScrollMode(fitContent?OVER_SCROLL_NEVER:OVER_SCROLL_IF_CONTENT_SCROLLS);setFocusable(true);
         WebSettings settings=getSettings();settings.setJavaScriptEnabled(true);
@@ -146,13 +144,16 @@ final class RichMessageView extends WebView {
     private static WebResourceResponse blocked(){return new WebResourceResponse("text/plain","UTF-8",403,"Blocked",Collections.emptyMap(),new ByteArrayInputStream(new byte[0]));}
     private int dp(int value){return Math.round(value*getResources().getDisplayMetrics().density);}
     void bindFiles(String chatId, org.json.JSONArray files) {
-        boolean changed = !this.chatId.equals(chatId) || !String.valueOf(linkFiles).equals(String.valueOf(files));
+        boolean changed = !this.chatId.equals(chatId) || (linkFiles != files && !String.valueOf(linkFiles).equals(String.valueOf(files)));
         this.chatId = chatId;
         linkFiles = files;
-        if (changed && loaded) {
-            revision++;
-            apply();
-        } else if (!changed) {
+        if (changed) {
+            fileScope++;
+            if (loaded) {
+                revision++;
+                apply();
+            }
+        } else {
             post(this::hideShownCards);
         }
     }
@@ -195,12 +196,26 @@ final class RichMessageView extends WebView {
     }
     private void renderLatest(){
         if(disposed||!loaded)return;
+        if (!shownPictures.isEmpty() && getParent() instanceof ViewGroup parent) {
+            for (String id : shownPictures) {
+                android.view.View card = parent.findViewWithTag("attachment:" + id);
+                if (card != null) card.setVisibility(VISIBLE);
+            }
+        }
         shownPictures.clear();
+        loadingPictures.clear();
         String quoted=JSONObject.quote(source).replace("\u2028","\\u2028").replace("\u2029","\\u2029");
-        evaluateJavascript("window.CodexRich&&window.CodexRich.update("+quoted+","+dark+","+revision+","+(!fitContent)+","+streaming+","+fullscreenVisual+","+restoreFirstRender+")",null);
+        evaluateJavascript("window.CodexRich&&window.CodexRich.update("+quoted+","+dark+","+revision+","+(!fitContent)+","+streaming+","+fullscreenVisual+","+restoreFirstRender+","+fileScope+")",null);
         restoreFirstRender = false;
     }
     private final Set<String> shownPictures = new java.util.HashSet<>();
+    private final Set<String> loadingPictures = new java.util.HashSet<>();
+
+    @Override void onPreviewRestored() {
+        if (loaded && !disposed && !streaming && !renderQueue.hasPending()) {
+            evaluateJavascript("window.CodexRich?.restore()", null);
+        }
+    }
     private void hideShownCards() {
         if (disposed || !(getParent() instanceof ViewGroup parent)) return;
         for (String id : shownPictures) {
@@ -214,9 +229,11 @@ final class RichMessageView extends WebView {
             post(() -> {
                 if (disposed || forRevision != revision || !(getContext() instanceof MainActivity host)) return;
                 JSONObject file = ChatRows.linkedFile(linkFiles, path);
-                if (file == null) return;
+                if (file == null || !loadingPictures.add(path)) return;
                 host.loadPicture(chatId, file, (mime, data) -> {
                     if (disposed || forRevision != revision) return;
+                    loadingPictures.remove(path);
+                    if (data == null) return;
                     evaluateJavascript("window.CodexRich.showPicture(" + JSONObject.quote(path) + "," + forRevision
                         + ",'" + mime + "','" + data + "')", null);
                 });
@@ -295,6 +312,11 @@ final class RichMessageView extends WebView {
         if(!disposed){onPause();removeCallbacks(renderFrame);renderQueue.detach();}
         super.onDetachedFromWindow();
     }
-    void dispose(){if(disposed)return;disposed=true;removeCallbacks(renderFrame);renderQueue.dispose();active.remove(this);stopLoading();removeJavascriptInterface("CodexNative");if(getParent() instanceof ViewGroup)((ViewGroup)getParent()).removeView(this);destroy();}
-    static void release(Context context){for(RichMessageView view:new ArrayList<>(active))if(view.getContext()==context)view.dispose();}
+    @Override void onDispose() {
+        removeCallbacks(renderFrame);
+        renderQueue.dispose();
+        messageTap = null;
+        linkFiles = null;
+        removeJavascriptInterface("CodexNative");
+    }
 }

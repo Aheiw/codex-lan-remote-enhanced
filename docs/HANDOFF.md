@@ -4,6 +4,10 @@
 
 ## 版本对账
 
+`fix/upload-connections-resumable` 分支的 Android 与桌面插件均为 `0.5.0-render.76`。Android 包名仍为 `dev.codexlan.remote.render`，versionCode `107`。本次包含此前的预览、历史附件与模型目录修复，以及会话快照、增量传输和手机端缓存优化。新协议按客户端请求协商，旧端仍可接收完整回复。见[基准和限制](SYNC-BENCHMARK.md)。分支推送不发布 GitHub Release，个人完整版不随源码上传。
+
+### 以往版本
+
 | 产品 | 版本 | 身份与来源 |
 | --- | --- | --- |
 | Codex 桌面插件 | `0.5.0-render.55` | `codex-lan-desktop`。登录时端口临时占用会自动重试，设置页显示下次重试时间。恢复后台时核对 Windows 进程启动时间，避免进程号复用阻塞启动。分开显示桌面笔记库传输和手机复制检查点，支持 Note Guard 0.2.0 本机线路。 |

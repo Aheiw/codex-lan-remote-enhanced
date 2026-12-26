@@ -124,8 +124,8 @@ public final class NatPierceActivity extends Activity {
         actionsSpace.topMargin = ui.dp(6);
         accountCard.addView(accountActions, actionsSpace);
 
-        login.setOnClickListener(v -> login());
-        refresh.setOnClickListener(v -> refresh());
+        login.setOnClickListener(v -> loadComputers(true));
+        refresh.setOnClickListener(v -> loadComputers(false));
 
         computers = ui.vertical();
         LinearLayout.LayoutParams listSpace = new LinearLayout.LayoutParams(-1, -2);
@@ -268,67 +268,35 @@ public final class NatPierceActivity extends Activity {
         return NatPierceProfile.credentials(config, user.getText().toString(), password.getText().toString());
     }
 
-    private void login() {
+    private void loadComputers(boolean signingIn) {
         if (busy || NatPierceVpnService.running) {
-            ui.toast(NatPierceVpnService.running ? "请先断开当前连接再切换账号" : "正在处理中，请稍候");
+            String disconnect = signingIn ? "请先断开当前连接再切换账号" : "请先断开当前连接再刷新列表";
+            ui.toast(NatPierceVpnService.running ? disconnect : "正在处理中，请稍候");
             return;
         }
         final JSONObject next;
         try { next = credentials(); }
         catch (Exception failure) { progress(message(failure), true); return; }
         busy = true;
-        activeAction = "login";
-        feedback = "正在登录皎月连并获取电脑列表…";
+        activeAction = signingIn ? "login" : "refresh";
+        feedback = signingIn ? "正在登录皎月连并获取电脑列表…" : "正在刷新电脑列表…";
         renderStatus();
         NatPierceCore.WORK.execute(() -> {
             try {
-                if (NatPierceVpnService.running) throw new Exception("请先断开组网再切换账号");
+                if (NatPierceVpnService.running) throw new Exception(signingIn ? "请先断开组网再切换账号" : "请先断开组网");
                 NatPierceCore core = NatPierceCore.load(this, text -> progress(text, false));
                 core.login(this, next, true);
                 List<NatPierceProtocol.Computer> rows = NatPierceProtocol.computers(core.text("pClist"));
                 ui(() -> {
                     config = next;
                     computerRows = rows;
-                    if (config.optString("target").isEmpty() && !config.has("verifiedTarget") && rows.size() == 1) {
+                    if (signingIn && config.optString("target").isEmpty() && !config.has("verifiedTarget") && rows.size() == 1) {
                         NatPierceProtocol.Computer only = rows.get(0);
                         try {
                             config.put("target", only.id()).put("targetName", only.name()).put("targetPassword", "").put("shortId", only.id().length() < 8);
                             new SecureSession(this, "natpierce").save(config);
                         } catch (Exception ignored) {}
                     }
-                    showComputers(rows);
-                    feedback = listFeedback(rows);
-                    ui.toast(feedback);
-                });
-            } catch (Exception failure) {
-                progress(message(failure), true);
-            } finally {
-                ui(() -> { busy = false; activeAction = ""; renderStatus(); });
-            }
-        });
-    }
-
-    private void refresh() {
-        if (busy || NatPierceVpnService.running) {
-            ui.toast(NatPierceVpnService.running ? "请先断开当前连接再刷新列表" : "正在处理中，请稍候");
-            return;
-        }
-        final JSONObject next;
-        try { next = credentials(); }
-        catch (Exception failure) { progress(message(failure), true); return; }
-        busy = true;
-        activeAction = "refresh";
-        feedback = "正在刷新电脑列表…";
-        renderStatus();
-        NatPierceCore.WORK.execute(() -> {
-            try {
-                if (NatPierceVpnService.running) throw new Exception("请先断开组网");
-                NatPierceCore core = NatPierceCore.load(this, text -> progress(text, false));
-                core.login(this, next, true);
-                List<NatPierceProtocol.Computer> rows = NatPierceProtocol.computers(core.text("pClist"));
-                ui(() -> {
-                    config = next;
-                    computerRows = rows;
                     showComputers(rows);
                     feedback = listFeedback(rows);
                     ui.toast(feedback);

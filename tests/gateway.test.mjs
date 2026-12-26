@@ -11,12 +11,14 @@ import { X509Certificate,createHash } from 'node:crypto';
 import { createGateway } from '../server/gateway.mjs';
 import { streamState } from '../server/state-stream.mjs';
 import { DesktopBridge } from '../server/desktop-bridge.mjs';
+import { HistoryReader } from '../server/history-reader.mjs';
 import { gunzipSync } from 'node:zlib';
 import { fileReference } from '../server/chat-files.mjs';
 import { networkInterfaces } from 'node:os';
 import { privateV4 } from '../server/lan-access.mjs';
 import { UploadStore } from '../server/upload-store.mjs';
 import { ComputerFiles } from '../server/computer-files.mjs';
+import { computerFixture } from './computer-fixture.mjs';
 import { runInNewContext } from 'node:vm';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ModernDesktopClient } from '../server/modern-desktop.mjs';
@@ -130,9 +132,23 @@ test('fork switches only the requesting phone and duplicate delivery creates one
   assert.equal((await f.request('GET','/v1/state',undefined,{authorization:'Bearer '+await f.pair()})).data.threads[0].id,'allowed-chat');
 });
 
+test('only negotiated snapshots omit exactly duplicated timeline replies', async t => {
+  const f = await fixture(t);
+  const headers = { authorization: 'Bearer ' + await f.pair() };
+  const timeline = [{type:'message',text:'first'}, {type:'tool'}, {type:'message',text:'last'}];
+  const turns = [['first','last'], ['first'], ['last','first'], ['first','last','extra']].map((agentMessages, id) =>
+    Object.freeze({id: String(id), agentMessages, timeline}));
+  f.bridge.snapshot = () => [{id:'allowed-chat', turns}];
+  const read = async query => (await f.request('GET', '/v1/state?delta=1' + query, undefined, headers)).data.threads[0].turns;
+  const compact = await read('&timelineReplies=1');
+  assert.deepEqual(compact[0], {id:'0', timeline, repliesFromTimeline:2});
+  assert.deepEqual(compact.slice(1), turns.slice(1));
+  assert.deepEqual(await read(''), turns);
+});
+
 test('paired stream on secondary listener sends ordered updates and closes on revocation', {timeout:5000}, async t => {
   const f = await fixture(t);
-  const path = '/v1/state?delta=1&stream=1';
+  const path = '/v1/state?delta=1&timelineReplies=1&stream=1&replyPrefixes=1';
   assert.equal((await f.request('GET',path)).status,401);
   const listener = f.gateway.createListener();
   listener.listen(0,'127.0.0.1');
@@ -155,11 +171,21 @@ test('paired stream on secondary listener sends ordered updates and closes on re
   }
   const first = await read();
   assert.equal(first.sync,'full');
-  f.bridge.snapshot = () => [{id:'allowed-chat',turns:[{id:'new'}]}];
+  let text = 'a'.repeat(8192) + 'reply';
+  f.bridge.snapshot = () => [{id:'allowed-chat',turns:[{id:'new',status:'inProgress',agentMessages:[text],timeline:[{id:'a',type:'message',text}]}]}];
   f.bridge.emit('changed',true);
   const next = await read();
   assert.equal(next.baseVersion,first.version);
   assert.equal(next.threads[0].turns[0].id,'new');
+  assert.equal(next.threads[0].turns[0].repliesFromTimeline,1);
+  assert.equal(next.threads[0].turns[0].agentMessages,undefined);
+  assert.equal(next.threads[0].turns[0].timeline[0].text,text);
+  text += '!';
+  f.bridge.emit('changed',true);
+  const appended = await read();
+  assert.equal(appended.baseVersion,next.version);
+  assert.equal(appended.threads[0].turns[0].timeline[0].text,'reply!');
+  assert.equal(appended.threads[0].turns[0].replyPrefix.length,8192);
   const closed = new Promise(resolve => res.once('close',resolve));
   await f.gateway.revokeDevice(f.gateway.listDevices()[0].id);
   await closed;
@@ -167,22 +193,27 @@ test('paired stream on secondary listener sends ordered updates and closes on re
 
 test('reconnecting at version zero resumes tasks and a stale version gets a full repair',async t=>{
   const f=await fixture(t);
-  f.bridge.snapshot=()=>[{id:'allowed-chat',turns:[{id:'t'}],tasks:{version:'same'}}];
+  let text;
+  f.bridge.snapshot=()=>[{id:'allowed-chat',turns:[text ? {id:'t',status:'inProgress',agentMessages:[text],
+    timeline:[{type:'message',id:'m',text}]} : {id:'t'}],tasks:{version:'same'}}];
   const headers={authorization:'Bearer '+await f.pair()};
   const first=await f.request('GET','/v1/state?delta=1',undefined,headers);
   assert.equal(first.data.version,0);
-  async function resume(after){
+  async function resume(after,option=''){
+    const closed = new Promise(resolve => f.gateway.server.once('request', (_,response) => response.once('close',resolve)));
     const req=https.get({hostname:'127.0.0.1',port:f.gateway.server.address().port,
-      path:`/v1/state?delta=1&stream=1&after=${after}`,ca:certificate.toString(),headers});
+      path:`/v1/state?delta=1&stream=1&after=${after}${option}`,ca:certificate.toString(),headers});
     const [res]=await once(req,'response');
     let buffer=Buffer.alloc(0);
-    for await(const chunk of res){
-      buffer=Buffer.concat([buffer,chunk]);
-      if(buffer.length>=4&&buffer.length>=4+buffer.readUInt32BE()){
-        return JSON.parse(gunzipSync(buffer.subarray(4,4+buffer.readUInt32BE())));
+    try {
+      for await(const chunk of res){
+        buffer=Buffer.concat([buffer,chunk]);
+        if(buffer.length>=4&&buffer.length>=4+buffer.readUInt32BE()){
+          return JSON.parse(gunzipSync(buffer.subarray(4,4+buffer.readUInt32BE())));
+        }
       }
-    }
-    assert.fail('no reconnect frame');
+      assert.fail('no reconnect frame');
+    } finally { res.destroy(); await closed; }
   }
   const resumed=await resume(first.data.version);
   assert.equal(resumed.sync,'delta');
@@ -191,6 +222,19 @@ test('reconnecting at version zero resumes tasks and a stale version gets a full
   const repaired=await resume(-1);
   assert.equal(repaired.sync,'full');
   assert.equal(repaired.threads[0].tasks.version,'same');
+  const prefix='x'.repeat(4096);
+  for (const mode of ['1','2','unknown']) {
+    const option='&timelineReplies=1&replyPrefixes='+mode;
+    text=prefix+'first';
+    f.bridge.emit('changed',true);
+    const base=await resume(-1,option);
+    assert.equal(base.threads[0].turns[0].timeline[0].text,text);
+    text=prefix+'next';
+    f.bridge.emit('changed',true);
+    const turn=(await resume(base.version,option)).threads[0].turns[0];
+    assert.equal(turn.timeline[0].text,mode==='2'?'next':text);
+    assert.equal(turn.replyPrefix?.length,mode==='2'?4096:undefined);
+  }
 });
 
 test('a slow reader receives a single catch-up frame and idle heartbeat', {timeout:2000}, async t => {
@@ -515,8 +559,7 @@ test('HTTP upload disconnect removes a queued waiter and an interrupted key can 
 });
 
 test('computer files use scoped selection, immutable drafts and the existing attachment command', async t => {
-  const root = await mkdtemp(join(process.cwd(), 'computer-files-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await computerFixture(t);
   const project = join(root, 'project');
   const folder = join(project, '文件 1');
   await mkdir(folder, { recursive: true });
@@ -777,6 +820,64 @@ test('background chat history requires pairing and validates catalog membership'
   const token=await f.pair(),headers={authorization:'Bearer '+token};
   assert.equal((await f.request('GET','/v1/history?threadId=allowed-chat',undefined,headers)).data.thread.historyReady,true);
   assert.equal((await f.request('GET','/v1/history?threadId=unknown',undefined,headers)).status,403);
+});
+
+test('paged history authorizes older SVG and HTML previews only for the requesting device and open chat', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'gateway-history-'));
+  t.after(() => rm(root, {recursive:true, force:true}));
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"/>';
+  const html = '<img src="chart.svg">';
+  await writeFile(join(root, 'chart.svg'), svg);
+  await writeFile(join(root, 'index.html'), html);
+  const turns = Array.from({length:51}, (_, i) => ({id:`turn-${i}`, items:[], status:'completed'}));
+  turns[0].items.push({id:'answer', type:'agentMessage', text:'[chart](chart.svg) [page](index.html)'});
+  const reader = new HistoryReader();
+  reader.threadDirectories = new Map([['chat', root], ['other', root]]);
+  reader.connect = async () => {};
+  reader.request = async (method, {threadId, cursor, limit}) => {
+    assert.equal(method, 'thread/turns/list');
+    assert.equal(threadId, 'chat');
+    const end = cursor ? turns.findIndex(turn => turn.id === cursor) : turns.length;
+    const start = Math.max(0, end - limit);
+    return {data:turns.slice(start, end).reverse(), nextCursor:start ? turns[start].id : null};
+  };
+  const bridge = new DesktopBridge([{id:'chat'}, {id:'other'}], {historyReader:reader});
+  t.after(() => bridge.close());
+  bridge.entries.get('chat').history = await reader.turns('chat');
+  assert.equal(bridge.thread('chat').turns[0].id, 'turn-1');
+  const f = await fixture(t, {bridge});
+  const auth = {authorization:'Bearer ' + await f.pair()};
+  const second = {authorization:'Bearer ' + await f.pair()};
+  const get = (path, headers = auth) => f.request('GET', path, undefined, headers);
+  const file = (id, threadId = 'chat') => `/v1/file?threadId=${threadId}&id=${id}`;
+  assert.equal((await get(file(fileReference('chart.svg').id))).status, 403);
+  let page;
+  do {
+    const cursor = page?.nextCursor || '';
+    const result = await get('/v1/history?paged=1&threadId=chat&limit=15&cursor=' + cursor);
+    assert.equal(result.status, 200);
+    page = result.data.thread;
+  } while (page.nextCursor);
+  const [chart, index] = page.turns[0].timeline[0].files;
+  const asset = file(index.id) + '&asset=chart.svg';
+  assert.equal((await get(file(chart.id))).data.toString(), svg);
+  assert.equal((await get(file(index.id))).data.toString(), html);
+  assert.equal((await get(asset)).data.toString(), svg);
+  assert.equal((await get(file(index.id) + '&asset=../chart.svg')).status, 403);
+  assert.equal((await get(file(chart.id), second)).status, 403);
+  assert.equal((await get(asset, second)).status, 403);
+  assert.equal((await get(file(chart.id, 'other'))).status, 403);
+  assert.equal(bridge.thread('chat').turns.length, 50);
+
+  turns[0].items[0].text = '[page](index.html)';
+  assert.equal((await get(file(chart.id))).status, 403);
+  reader.threadDirectories.set('chat', join(root, 'moved'));
+  assert.equal((await get(asset)).status, 403);
+  reader.threadDirectories.set('chat', root);
+  bridge.dropEntry('chat');
+  assert.equal((await get(file(index.id))).status, 403);
+  bridge.entries.set('chat', {...bridge.entries.get('other'), id:'chat'});
+  assert.equal((await get(file(index.id))).status, 403);
 });
 
 test('file bytes require pairing and an exact file reference in the authorized chat',async t=>{

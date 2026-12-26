@@ -975,14 +975,16 @@ public final class SessionService extends Service {
                 retryBlocked = false;
                 synchronized (pollLock) { lastSnapshotAt = SystemClock.elapsedRealtime(); }
                 updatePhaseForState(merged);
-                notifications.update(previous, merged); rememberConnectedLan(owner);
+                MobileState.Changes changes = MobileState.changes(previous, merged);
+                notifications.update(changes.alerts, merged.optString("selectedThreadId"));
+                rememberConnectedLan(owner);
                 NatPierceVpnService.syncState(owner.address,true,"");
-                if (MobileState.alerts(previous, merged).length() > 0 || (!version.equals(savedVersion) && System.currentTimeMillis() - savedAt > 2000)) {
+                if (changes.alerts.length() > 0 || (!version.equals(savedVersion) && System.currentTimeMillis() - savedAt > 2000)) {
                     saveHistory(); savedAt = System.currentTimeMillis(); savedVersion = version;
                 }
                 // One brief success notice per sync session; polling/reconnection never reposts it.
                 if (phase == ConnectionPhase.CONNECTED && !connectionAnnounced) { connectionAnnounced = true; notifications.connected(); }
-                if (turnFinished(previous, merged)) usageFetchedAt = 0;
+                if (changes.turnFinished) usageFetchedAt = 0;
                 broadcast();refreshCatalog(owner,epoch);refreshUsage(owner);
                 if (polling.streaming()) { stream = polling; streamOwner = owner; }
             } catch (Exception error) {
@@ -1097,22 +1099,6 @@ public final class SessionService extends Service {
             }
         }
         if (stream != null) stream.retireReadChannel();
-    }
-    private static boolean turnFinished(JSONObject previous,JSONObject merged){
-        if(previous==null||merged==null)return false;
-        JSONArray prevThreads=previous.optJSONArray("threads"),nextThreads=merged.optJSONArray("threads");
-        if(prevThreads==null||nextThreads==null)return false;
-        for(int i=0;i<prevThreads.length();i++){
-            JSONObject prev=prevThreads.optJSONObject(i);if(prev==null)continue;
-            String prevActive=MobileState.activeTurnId(prev);
-            if(prevActive.isEmpty())continue;
-            String id=prev.optString("id");
-            for(int j=0;j<nextThreads.length();j++){
-                JSONObject next=nextThreads.optJSONObject(j);
-                if(next!=null&&id.equals(next.optString("id"))&&!prevActive.equals(MobileState.activeTurnId(next)))return true;
-            }
-        }
-        return false;
     }
     private void refreshUsage(RemoteApi owner) {
         String target = selection == null ? "" : selection;

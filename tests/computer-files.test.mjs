@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, readdir, rename, writeFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, writeFile, rm } from 'node:fs/promises';
+import { computerFixture } from './computer-fixture.mjs';
 import { join, parse } from 'node:path';
 import { ComputerFiles } from '../server/computer-files.mjs';
 import { UploadStore } from '../server/upload-store.mjs';
@@ -8,13 +9,13 @@ import { attachmentInput } from '../server/attachment-input.mjs';
 import { messageFiles, openChatFile } from '../server/chat-files.mjs';
 
 test('computer file picker lists desktop and drive roots, then browses folders with scoped IDs', async t => {
-  const root = await mkdtemp(join(process.cwd(), 'test-computer-files-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await computerFixture(t);
   const desktop = join(root, 'Desktop');
   const drive = join(root, 'Drive');
   const folder = join(desktop, '资料');
   await mkdir(folder, { recursive: true });
   await mkdir(drive);
+  await mkdir(join(desktop, 'CodexLAN'));
   await writeFile(join(desktop, 'readme.txt'), 'desktop file');
   await writeFile(join(folder, 'report.md'), 'report');
   await writeFile(join(folder, '.hidden'), 'private');
@@ -44,8 +45,7 @@ test('computer file picker lists desktop and drive roots, then browses folders w
 });
 
 test('computer file attachment cancels its source stream and closes the source file', async t => {
-  const root = await mkdtemp(join(process.cwd(), 'test-computer-file-cancel-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await computerFixture(t);
   const desktop = join(root, 'Desktop');
   const source = join(desktop, 'large.txt');
   await mkdir(desktop);
@@ -89,8 +89,7 @@ test('computer file attachment cancels its source stream and closes the source f
 });
 
 test('folder references survive restarts, remain scoped and never copy or remove source content', async t => {
-  const root = await mkdtemp(join(process.cwd(), 'test-computer-folders-'));
-  t.after(() => rm(root, {recursive:true, force:true}));
+  const root = await computerFixture(t);
   const desktop = join(root, 'Desktop');
   const target = join(desktop, '测试 100%.png');
   await mkdir(target, {recursive:true});

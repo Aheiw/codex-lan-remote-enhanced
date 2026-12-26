@@ -52,7 +52,6 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -113,7 +112,8 @@ public final class MainActivity extends Activity {
     private TextView status;
     private ProgressBar connectionProgress;
     private ComposerStatusView sendStatus;
-    private UsageRingsView usageRings;
+    private static final int SHORT_QUOTA_COLOR = 0xff30d158;
+    private static final int LONG_QUOTA_COLOR = 0xff0a84ff;
     private TextView usageBadge;
     private GradientDrawable connectionDot;
     private PopupWindow usagePopup;
@@ -162,6 +162,7 @@ public final class MainActivity extends Activity {
     private ChatAdapter chatAdapter;
 
     private final ExecutorService renderWorker = Executors.newSingleThreadExecutor();
+    private ChatRows.History rowHistory;
     private final Handler renderHandler = new Handler(Looper.getMainLooper());
     private int renderRevision;
     private final RenderGate renderGate = new RenderGate();
@@ -202,6 +203,8 @@ public final class MainActivity extends Activity {
     void loadPicture(String chat, JSONObject file, java.util.function.BiConsumer<String, String> ready) {
         if (api != null && currentThread != null && chat.equals(currentThread.optString("id"))) {
             chatFiles.loadPicture(api, chat, file, ready);
+        } else {
+            ready.accept(null, null);
         }
     }
 
@@ -225,15 +228,17 @@ public final class MainActivity extends Activity {
         final JSONObject thread = currentThread;
         final int revision = renderRevision;
         final int selectionGeneration = renderGate.selectionGeneration();
-        if (thread == null || isDestroyed() || !renderGate.begin()) return;
+        if (thread == null || !visible || isDestroyed() || !renderGate.begin()) return;
         final ChatAdapter page = chatAdapter;
         final JSONObject older=olderPage;
+        if (rowHistory == null) rowHistory = new ChatRows.History();
+        final ChatRows.History history = rowHistory;
         final String chat = thread.optString("id");
         renderWorker.execute(() -> {
             try {
                 long renderStarted = SystemClock.elapsedRealtime();
                 JSONObject transcript=older==null?thread:MobileState.prependHistory(thread,older);
-                List<ChatRows.Row> rows = ProcessRows.prepare(ChatRows.build(sentMessages.project(transcript)));
+                List<ChatRows.Row> rows = ProcessRows.prepare(ChatRows.build(sentMessages.project(transcript), history));
                 Diagnostics.recordPhase("render.build_rows", SystemClock.elapsedRealtime() - renderStarted);
                 runOnUiThread(() -> {
                     boolean samePage = !isDestroyed()
@@ -485,8 +490,7 @@ public final class MainActivity extends Activity {
     }
 
     private void base(String title, String subtitle) {
-        RichMessageView.release(this);
-        VisualWidgetView.release(this);
+        PreviewWebView.release(this);
         if (chatAdapter != null) chatAdapter.clearRichCache();
         root = ui.vertical();
         root.setBackgroundColor(ui.background);
@@ -572,6 +576,7 @@ public final class MainActivity extends Activity {
     private void chatPage() {
         connectionGuideVisible = false;
         currentThread = null;
+        rowHistory = null;
         lastSendVisualKey = "";
         base("", "");
         root.removeAllViews();
@@ -630,10 +635,6 @@ public final class MainActivity extends Activity {
         statusLine.setOnClickListener(v -> connection.connectionModeDialog(status));
 
         header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
-        usageRings = new UsageRingsView(this);
-        usageRings.setVisibility(View.GONE);
-        header.addView(usageRings, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
-        usageRings.setOnClickListener(v -> usageDialog());
 
         usageBadge = ui.text("余额 --", 12, ui.accent);
         usageBadge.setTextIsSelectable(false);
@@ -961,6 +962,7 @@ public final class MainActivity extends Activity {
     private void resetHistory(String key){
         if(olderChannel!=null)olderChannel.cancel();
         olderChannel=null;
+        rowHistory = null;
         historyKey=key;
         historyEnd=historyFailed=historyRebased=false;
         olderCursor="";
@@ -1664,6 +1666,7 @@ public final class MainActivity extends Activity {
             currentState = state;
             return;
         }
+        boolean backOnline = state.optBoolean("online") && (currentState == null || !currentState.optBoolean("online"));
         currentState = state;
         if (!selectedThreadId.isEmpty() && selectedThreadId.equals(state.optString("recoveredSelectionFrom"))) {
             drafts.put(selectedThreadId, composer == null ? "" : composer.getText().toString());
@@ -1747,6 +1750,7 @@ public final class MainActivity extends Activity {
         if (taskPanel != null) taskPanel.bind(api == null ? "" : api.fingerprint, selectedThreadId, currentThread, state.optBoolean("online"));
 
         if (currentThread == null) {
+            rowHistory = null;
             status.setText(connectionStatusText(state, null));
             updateNetworkPathIndicator(state);
             setButtons(false);
@@ -1760,7 +1764,7 @@ public final class MainActivity extends Activity {
             deferredRows = null;
             listScrolling = false;
             List<ChatRows.Row> placeholder = Collections.singletonList(pending);
-            if (!chatAdapter.matches(placeholder)) {
+            if (!chatAdapter.unchangedOrPatched(placeholder)) {
                 chatAdapter.clearRichCache();
                 scroll.contentWillChange();
                 chatAdapter.replace(placeholder);
@@ -1779,6 +1783,11 @@ public final class MainActivity extends Activity {
         updateNetworkPathIndicator(state);
 
         setButtons(currentThread.optBoolean("ready"));
+        if (backOnline && selectedThreadId.equals(displayedChat)) {
+            for (int i = 0; i < scroll.getChildCount(); i++) {
+                PreviewWebView.visit(scroll.getChildAt(i), PreviewWebView::onPreviewRestored);
+            }
+        }
         updateUsageStrip();
         modelPicker.loadModels(false);
 
@@ -1978,9 +1987,7 @@ public final class MainActivity extends Activity {
                 "priority".equals(currentThread.optString("serviceTier")));
         }
         boolean online = currentState != null && currentState.optBoolean("online");
-        if (usageRings != null) usageRings.setVisibility(View.GONE);
         if (usageBadge != null) {
-            usageBadge.setVisibility(View.VISIBLE);
             usageBadge.setText(UsagePresentation.balanceBadgeText(value));
             usageBadge.setContentDescription((provider.isEmpty() ? "查看余额" : "查看" + provider + "余额") + "与 Token 消耗统计");
             usageBadge.setAlpha(!online || value == null || value.optBoolean("stale") ? 0.65f : 1f);
@@ -2107,8 +2114,8 @@ public final class MainActivity extends Activity {
                 : "暂未取得当前聊天的 Token 统计，请稍候刷新。");
             usageBreakdown.removeAllViews();
             if (value != null && (value.optJSONObject("primary") != null || value.optJSONObject("secondary") != null)) {
-                usageBreakdown.addView(ui.text("外环 · " + usageLine(value.optJSONObject("primary"), "短周期"), 13, UsageRingsView.OUTER));
-                usageBreakdown.addView(ui.text("内环 · " + usageLine(value.optJSONObject("secondary"), "长周期"), 13, UsageRingsView.INNER));
+                usageBreakdown.addView(ui.text("外环 · " + usageLine(value.optJSONObject("primary"), "短周期"), 13, SHORT_QUOTA_COLOR));
+                usageBreakdown.addView(ui.text("内环 · " + usageLine(value.optJSONObject("secondary"), "长周期"), 13, LONG_QUOTA_COLOR));
             }
         }
         updateUsageTimestamp(value, online);
@@ -2166,8 +2173,8 @@ public final class MainActivity extends Activity {
             usageBreakdown.addView(ui.text("Codex 账号剩余额度", 13, ui.foreground));
             JSONObject primary = value.optJSONObject("primary");
             JSONObject secondary = value.optJSONObject("secondary");
-            if (primary != null) usageBreakdown.addView(ui.text("短周期 · " + usageLine(primary, "额度窗口"), 13, UsageRingsView.OUTER));
-            if (secondary != null) usageBreakdown.addView(ui.text("长周期 · " + usageLine(secondary, "额度窗口"), 13, UsageRingsView.INNER));
+            if (primary != null) usageBreakdown.addView(ui.text("短周期 · " + usageLine(primary, "额度窗口"), 13, SHORT_QUOTA_COLOR));
+            if (secondary != null) usageBreakdown.addView(ui.text("长周期 · " + usageLine(secondary, "额度窗口"), 13, LONG_QUOTA_COLOR));
         } else if (!UsagePresentation.currentProvider(value).isEmpty()) {
             usageBreakdown.addView(ui.text("暂未取得「" + provider + "」的余额数据。", 13, ui.muted));
         } else {
@@ -2264,9 +2271,8 @@ public final class MainActivity extends Activity {
         usageUpdated.setPadding(0, ui.dp(10), 0, 0);
         card.addView(usageUpdated);
         fillUsageDetails(visibleUsage(), currentState != null && currentState.optBoolean("online"));
-        View anchor = usageBadge != null && usageBadge.getVisibility() == View.VISIBLE ? usageBadge : usageRings;
         int popupWidth = Math.min(ui.dp(336), getResources().getDisplayMetrics().widthPixels - ui.dp(24));
-        usagePopup = AnchoredMenu.show(this, anchor, card, popupWidth, false);
+        usagePopup = AnchoredMenu.show(this, usageBadge, card, popupWidth, false);
         usagePopup.setOnDismissListener(() -> {
             usagePopup = null;
             usageTokensBtn = null;
@@ -2399,9 +2405,8 @@ public final class MainActivity extends Activity {
             List<ChatRows.Row> transcript = ProcessRows.visible(rows, processChoices);
             String chat = currentThread.optString("id");
             boolean switched = !chat.equals(displayedChat);
-            if (!switched && chatAdapter.matches(transcript)) return;
             if (switched) chatAdapter.clearRichCache();
-            if(!switched&&chatAdapter.patchStreaming(transcript))return;
+            else if (chatAdapter.unchangedOrPatched(transcript)) return;
             scroll.contentWillChange();
             displayedChat = chat;
             chatAdapter.replace(transcript);
@@ -2544,13 +2549,15 @@ public final class MainActivity extends Activity {
     }
 
     private void jumpDialog() {
-        List<ChatRows.Row> users = new ArrayList<>();
+        List<String> keys = new ArrayList<>();
         List<String> labels = new ArrayList<>();
+        int first = scroll.getFirstVisiblePosition(), active = 0;
         for (int i = 0; i < chatAdapter.getCount(); i++) {
             ChatRows.Row row = chatAdapter.getItem(i);
             if ("user".equals(row.type)) {
-                users.add(row);
-                labels.add(users.size() + ". " + ChatRows.navigationText(row.data));
+                if (i <= first) active = keys.size();
+                keys.add(row.key);
+                labels.add(keys.size() + ". " + ChatRows.navigationText(row.data));
             }
         }
         Dialog drawer = ui.fullscreenDialog();
@@ -2573,7 +2580,7 @@ public final class MainActivity extends Activity {
         });
         panel.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
         list.setOnItemClickListener((parent, view, position, id) -> {
-            jumpTo(users.get(position).key);
+            jumpTo(keys.get(position));
             drawer.dismiss();
         });
         Window window = drawer.getWindow();
@@ -2583,23 +2590,18 @@ public final class MainActivity extends Activity {
             window.setLayout((int) (getResources().getDisplayMetrics().widthPixels * .86), -1);
         }
         drawer.show();
-        int active = 0;
-        for (int i = 0; i < users.size(); i++) {
-            for (int j = 0; j <= scroll.getFirstVisiblePosition() && j < chatAdapter.getCount(); j++) {
-                if (chatAdapter.getItem(j).key.equals(users.get(i).key)) active = i;
-            }
-        }
         list.setSelection(active);
     }
 
     private final class ChatAdapter extends android.widget.BaseAdapter {
         private final Set<String> expandedPlans=new HashSet<>();
         private int patches;
-        boolean patchStreaming(List<ChatRows.Row> next){
+        boolean unchangedOrPatched(List<ChatRows.Row> next){
             if(next.size()!=rows.size())return false;
-            List<Integer> changed=new ArrayList<>();
+            List<Integer> changed=null;
             for(int i=0;i<rows.size();i++){
                 ChatRows.Row a=rows.get(i),b=next.get(i);
+                if (a == b) continue;
                 if(!a.key.equals(b.key)||!a.type.equals(b.type))return false;
                 if(a.signature.equals(b.signature))continue;
                 if(!"message".equals(b.type)&&!"plan".equals(b.type))return false;
@@ -2608,8 +2610,10 @@ public final class MainActivity extends Activity {
                 if(v!=null&&(!(v.getTag() instanceof Binding binding)||!binding.key.equals(b.key)
                     ||!binding.files.equals(fileSignature(b.data))||!binding.delivery.equals(b.data.optString("delivery"))
                     ||MessageBody.findRich(v)==null))return false;
+                if (changed == null) changed = new ArrayList<>();
                 changed.add(i);
             }
+            if (changed == null) return true;
             rows=next;
             for(int i:changed){
                 View v=scroll.getChildAt(i-scroll.getFirstVisiblePosition());
@@ -2619,14 +2623,28 @@ public final class MainActivity extends Activity {
             return true;
         }
         private final class Binding {
-            final String key, signature, files, delivery, choiceKey;
+            final String key, bindingState, files, delivery, choiceKey;
+            final ChatRows.Signature signature;
+            final int expectedVisuals;
+            final boolean expectsRichText;
 
-            Binding(ChatRows.Row row, String signature) {
+            Binding(ChatRows.Row row, String bindingState, View wrapper) {
                 this.key = row.key;
-                this.signature = signature;
+                this.signature = row.signature;
+                this.bindingState = bindingState;
                 this.files = fileSignature(row.data);
                 this.delivery = row.data.optString("delivery");
                 this.choiceKey = row.data.optString("choiceKey");
+                expectedVisuals = ChatRows.visualCount(row.data);
+                // Even plain text can still be hosted by the streaming WebView.
+                expectsRichText = "message".equals(row.type) && MessageBody.findRich(wrapper) != null;
+            }
+
+            boolean hasPreviews(View wrapper) {
+                // ListView may ask for the same row in a second wrapper during measurement.
+                // Moving the cached WebView leaves the first wrapper's old signature intact.
+                if (expectsRichText && MessageBody.findRich(wrapper) == null) return false;
+                return expectedVisuals == 0 || VisualWidgetView.count(wrapper) == expectedVisuals;
             }
         }
 
@@ -2672,48 +2690,25 @@ public final class MainActivity extends Activity {
             return line;
         }
         private final Map<String, Long> ids = new HashMap<>();
-        private final Map<String, RichMessageView> richCache = new java.util.LinkedHashMap<String, RichMessageView>(24, .75f, true) {
-            @Override protected boolean removeEldestEntry(Map.Entry<String, RichMessageView> eldest) {
-                if (size() > 24) {
-                    RichMessageView victim = eldest.getValue();
-                    if (victim != null && victim.getParent() == null) victim.dispose();
-                    return true;
-                }
-                return false;
-            }
-        };
-        private final Map<String, VisualWidgetView> visualCache = new java.util.LinkedHashMap<String, VisualWidgetView>(16, .75f, true) {
-            @Override protected boolean removeEldestEntry(Map.Entry<String, VisualWidgetView> eldest) {
-                if (size() > 16) {
-                    VisualWidgetView victim = eldest.getValue();
-                    if (victim != null && victim.getParent() == null) victim.dispose();
-                    return true;
-                }
-                return false;
-            }
-        };
+        private final Map<String, RichMessageView> richCache = PreviewWebView.cache(24);
+        private final Map<String, VisualWidgetView> visualCache = PreviewWebView.cache(16);
         private long nextId;
 
         void clearRichCache() {
             expandedPlans.clear();
-            for (RichMessageView view : new ArrayList<>(richCache.values())) {
-                if (view != null) view.dispose();
-            }
+            ids.clear();
             richCache.clear();
-            for (VisualWidgetView view : new ArrayList<>(visualCache.values())) {
-                if (view != null) view.dispose();
-            }
             visualCache.clear();
         }
 
-        boolean matches(List<ChatRows.Row> value) {
-            if (value.size() != rows.size()) return false;
-            for (int i = 0; i < value.size(); i++) {
-                if (!value.get(i).key.equals(rows.get(i).key) || !value.get(i).signature.equals(rows.get(i).signature)) {
-                    return false;
-                }
+        private void recyclePreview(PreviewWebView view) {
+            if (view instanceof RichMessageView rich && richCache.containsValue(rich)) {
+                rich.onMessageTap(null);
+            } else if (!(view instanceof VisualWidgetView) || !visualCache.containsValue(view)) {
+                view.dispose();
+                return;
             }
-            return true;
+            if (view.getParent() instanceof ViewGroup parent) parent.removeView(view);
         }
 
         void replace(List<ChatRows.Row> value) {
@@ -2753,14 +2748,18 @@ public final class MainActivity extends Activity {
             ChatRows.Row row = getItem(position);
             if (row == null) return recycled != null ? recycled : ui.vertical();
             LinearLayout wrapper = recycled instanceof LinearLayout ? (LinearLayout) recycled : ui.vertical();
-            String bound = row.key + ":" + row.signature + ":" + expandedTools.contains(row.key) + ":" + (api != null ? api.fingerprint : "");
+            String bound = expandedTools.contains(row.key) + ":" + (api != null ? api.fingerprint : "");
             if ("process".equals(row.type)) bound += ":" + ProcessRows.expanded(row, processChoices);
             Binding previous = wrapper.getTag() instanceof Binding ? (Binding) wrapper.getTag() : null;
-            if (previous != null && bound.equals(previous.signature)) return wrapper;
+            if (previous != null && row.key.equals(previous.key) && !previous.hasPreviews(wrapper)) {
+                previous = null;
+            }
+            if (previous != null && row.key.equals(previous.key) && bound.equals(previous.bindingState)
+                && row.signature.equals(previous.signature)) return wrapper;
             if(previous!=null&&row.key.equals(previous.key)&&"plan".equals(row.type)
                 &&wrapper.getChildAt(0) instanceof PlanCard card){
                 card.update(row.data.optString("text"),row.data.optBoolean("streaming"));
-                wrapper.setTag(new Binding(row,bound));
+                wrapper.setTag(new Binding(row, bound, wrapper));
                 return wrapper;
             }
 
@@ -2768,34 +2767,23 @@ public final class MainActivity extends Activity {
                 && previous.choiceKey.equals(row.data.optString("choiceKey"))
                 && wrapper.getChildAt(0) instanceof InlineSummaryView) {
                 ((InlineSummaryView) wrapper.getChildAt(0)).bind(row.data, summaryChoices.get(row.data.optString("choiceKey", row.key)), row.key);
-                wrapper.setTag(new Binding(row, bound));
+                wrapper.setTag(new Binding(row, bound, wrapper));
                 return wrapper;
             }
 
             if (previous != null
                 && "message".equals(row.type)
                 && row.key.equals(previous.key)
+                && !row.data.optString("text").isEmpty()
                 && previous.files.equals(fileSignature(row.data))
                 && previous.delivery.equals(row.data.optString("delivery"))
-                && MessageBody.update(wrapper, ChatRows.displayText(row.data.optString("text")), row.data.optBoolean("streaming"))) {
-                wrapper.setTag(new Binding(row, bound));
+                && MessageBody.update(wrapper, row.data.optString("text"), row.data.optBoolean("streaming"))) {
+                wrapper.setTag(new Binding(row, bound, wrapper));
                 return wrapper;
             }
 
-            RichMessageView preserved = MessageBody.findRich(wrapper);
-            if (preserved != null && richCache.containsValue(preserved)) {
-                preserved.onMessageTap(null);
-                if (preserved.getParent() instanceof ViewGroup) ((ViewGroup) preserved.getParent()).removeView(preserved);
-            }
-            for (VisualWidgetView preservedVisual : VisualWidgetView.findAll(wrapper)) {
-                if (visualCache.containsValue(preservedVisual)) {
-                    if (preservedVisual.getParent() instanceof ViewGroup) ((ViewGroup) preservedVisual.getParent()).removeView(preservedVisual);
-                }
-            }
-            MessageBody.dispose(wrapper);
-            VisualWidgetView.disposeAll(wrapper);
+            PreviewWebView.visit(wrapper, this::recyclePreview);
             wrapper.removeAllViews();
-            wrapper.setTag(new Binding(row, bound));
             wrapper.setPadding(0, 0, 0, ui.dp(6));
 
             if ("process".equals(row.type) || "processEnd".equals(row.type)) {
@@ -2823,7 +2811,7 @@ public final class MainActivity extends Activity {
                 boolean isUser = "user".equals(row.type);
                 String bodyText = isUser
                     ? (row.data.optString("text").isEmpty() ? "" : ChatRows.userText(row.data.optString("text")))
-                    : ChatRows.displayText(row.data.optString("text"));
+                    : row.data.optString("text");
                 wrapper.addView(bubble(isUser ? "" : row.key, bodyText, isUser, row.data));
             } else if ("summaries".equals(row.type)) {
                 String key = row.key;
@@ -2879,6 +2867,7 @@ public final class MainActivity extends Activity {
                 welcome.setPadding(ui.dp(8), ui.dp(90), ui.dp(8), ui.dp(32));
                 wrapper.addView(welcome);
             }
+            wrapper.setTag(new Binding(row, bound, wrapper));
             return wrapper;
         }
     }
@@ -2997,29 +2986,6 @@ public final class MainActivity extends Activity {
         LinearLayout wrapper = ui.vertical();
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
         params.setMargins(0, ui.dp(6), ui.dp(12), ui.dp(6));
-        wrapper.addView(card, params);
-        return wrapper;
-    }
-
-    private View turnUsageCard(JSONObject data) {
-        LinearLayout card = ui.vertical();
-        card.setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(8));
-        GradientDrawable shape = ui.rounded(
-            palette.dark ? 0xff162920 : 0xffedf9f3,
-            12
-        );
-        shape.setStroke(
-            Math.max(1, ui.dp(1)),
-            palette.dark ? 0xff2b5c44 : 0xff9ed9b9
-        );
-        card.setBackground(shape);
-        TextView text = ui.text(data.optString("summary"), 11, palette.dark ? 0xffb6e3ca : 0xff1f573b);
-        text.setLineSpacing(ui.dp(2), 1.0f);
-        card.addView(text);
-
-        LinearLayout wrapper = ui.vertical();
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
-        params.setMargins(0, ui.dp(2), ui.dp(12), ui.dp(8));
         wrapper.addView(card, params);
         return wrapper;
     }
@@ -3865,6 +3831,7 @@ public final class MainActivity extends Activity {
         if (pendingVpnMode.isEmpty()) networkRestoreAttempted = false;
         visible = false;
         renderGate.invalidate();
+        rowHistory = null;
         renderHandler.removeCallbacks(flushRows);
         deferredRows = null;
         listScrolling = false;
@@ -3918,8 +3885,7 @@ public final class MainActivity extends Activity {
         if (taskPanel != null) taskPanel.close();
         if (conversationDrawer != null) conversationDrawer.dismiss();
         if (attachments != null) attachments.close();
-        RichMessageView.release(this);
-        VisualWidgetView.release(this);
+        PreviewWebView.release(this);
         cancelVoice();
         if (speechInput != null) speechInput.destroy();
         if (voiceModels != null) voiceModels.close();

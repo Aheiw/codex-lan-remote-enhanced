@@ -16,25 +16,21 @@ final class MessageBody {
     }
 
     static void add(Context context, LinearLayout parent, String body, int foreground, int muted) {
-        add(context, parent, body, foreground, muted, false);
-    }
-
-    static void add(Context context, LinearLayout parent, String body, int foreground, int muted, boolean streaming) {
-        add(context, parent, body, foreground, muted, streaming, null);
+        add(context, parent, body, foreground, muted, false, null);
     }
 
     static RichMessageView add(Context context, LinearLayout parent, String body, int foreground, int muted, boolean streaming, RichMessageView reusable) {
         if (streaming || needsRich(body)) {
             RichMessageView view = reusable;
+            if (view != null && view.isShown()) view = null;
             if (view != null) {
                 if (view.getParent() instanceof android.view.ViewGroup) {
                     ((android.view.ViewGroup) view.getParent()).removeView(view);
                 }
-                view.setMarkdown(body, streaming);
             } else {
                 view = new RichMessageView(context, body);
-                view.setMarkdown(body, streaming);
             }
+            view.setMarkdown(body, streaming);
             parent.addView(view);
             return view;
         }
@@ -148,29 +144,13 @@ final class MessageBody {
     }
 
     static boolean update(android.view.View root, String text, boolean streaming) {
-        if (root instanceof RichMessageView) {
-            ((RichMessageView) root).setMarkdown(text, streaming);
-            return true;
-        }
-        if (root instanceof android.view.ViewGroup) {
-            android.view.ViewGroup group = (android.view.ViewGroup) root;
-            for (int i = 0; i < group.getChildCount(); i++) {
-                if (update(group.getChildAt(i), text, streaming)) return true;
-            }
-        }
-        return false;
+        RichMessageView view = findRich(root);
+        if (view == null) return false;
+        view.setMarkdown(text, streaming);
+        return true;
     }
 
     static void dispose(android.view.View root) {
-        if (root instanceof RichMessageView) {
-            ((RichMessageView) root).dispose();
-            return;
-        }
-        if (root instanceof android.view.ViewGroup) {
-            android.view.ViewGroup group = (android.view.ViewGroup) root;
-            for (int i = group.getChildCount() - 1; i >= 0; i--) {
-                dispose(group.getChildAt(i));
-            }
-        }
+        PreviewWebView.visit(root, PreviewWebView::dispose);
     }
 }

@@ -22,18 +22,15 @@ import android.widget.TextView;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import java.util.WeakHashMap;
 import java.util.regex.Pattern;
 
 /** Sandboxed inline renderer for Codex HTML/SVG visualization fragments. */
-final class VisualWidgetView extends WebView {
+final class VisualWidgetView extends PreviewWebView {
     private static final String ORIGIN = "https://appassets.androidplatform.net";
     private static final String PREFIX = "/assets/visualize/";
     private static final Set<String> ALLOWED_CDN_HOSTS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
@@ -50,7 +47,7 @@ final class VisualWidgetView extends WebView {
     private static final String CSP = "default-src 'none'; "
         + "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://esm.sh https://unpkg.com https://persistent.oaistatic.com; "
         + "style-src 'self' 'unsafe-inline' blob: data: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://esm.sh https://unpkg.com https://fonts.googleapis.com https://fonts.bunny.net https://persistent.oaistatic.com; "
-        + "img-src blob: data: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://esm.sh https://unpkg.com https://persistent.oaistatic.com; "
+        + "img-src 'self' blob: data: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://esm.sh https://unpkg.com https://persistent.oaistatic.com; "
         + "font-src blob: data: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://esm.sh https://unpkg.com https://fonts.gstatic.com https://fonts.bunny.net; "
         + "media-src blob: data:; "
         + "worker-src blob:; "
@@ -61,14 +58,14 @@ final class VisualWidgetView extends WebView {
         + "form-action 'none'";
     private static final Pattern CALENDAR_TAG = Pattern.compile("\\bviz-calendar(?![-\\w])", Pattern.CASE_INSENSITIVE);
     private static final Pattern DASH_SOURCES_TAG = Pattern.compile("<dash-sources\\b", Pattern.CASE_INSENSITIVE);
-    private static final Set<VisualWidgetView> active = Collections.newSetFromMap(new WeakHashMap<>());
     private static volatile String cachedKitTemplate;
 
     private final boolean fitContent;
     private final boolean dark;
     private String fragment = "";
     private volatile byte[] documentBytes = new byte[0];
-    private boolean disposed;
+    private volatile ChatFiles.HtmlAssets imageAssets;
+    private Runnable reload;
     private int revision;
 
     @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
@@ -76,7 +73,6 @@ final class VisualWidgetView extends WebView {
         super(context);
         this.fitContent = fitContent;
         this.dark = UiPalette.of(context).dark;
-        active.add(this);
         setBackgroundColor(Color.TRANSPARENT);
         setVerticalScrollBarEnabled(!fitContent);
         setHorizontalScrollBarEnabled(!fitContent);
@@ -113,6 +109,11 @@ final class VisualWidgetView extends WebView {
                     String relative = path.substring(PREFIX.length());
                     if ("host.html".equals(relative)) {
                         return new WebResourceResponse("text/html", "UTF-8", new ByteArrayInputStream(documentBytes));
+                    }
+                    ChatFiles.HtmlAssets assets = imageAssets;
+                    if (assets != null && !request.isForMainFrame() && "GET".equals(request.getMethod())
+                            && relative.matches("(?i).+\\.(png|jpe?g|webp|gif|svg|ico|avif)")) {
+                        return assets.response(relative);
                     }
                     if (relative.contains("..") || !relative.matches("[A-Za-z0-9_./-]+") || !relative.matches(".*\\.(html|js|css|woff2)")) {
                         return blocked();
@@ -163,6 +164,24 @@ final class VisualWidgetView extends WebView {
 
     boolean isDarkTheme() {
         return dark;
+    }
+
+    boolean isBoundTo(Runnable binding) {
+        return !disposed && reload == binding;
+    }
+
+    void setImageAssets(ChatFiles.HtmlAssets assets) {
+        if (imageAssets != null) imageAssets.close();
+        imageAssets = assets;
+    }
+
+    @Override void onPreviewRestored() {
+        if (disposed) return;
+        if (fragment.isEmpty()) {
+            if (reload != null) reload.run();
+        } else {
+            evaluateJavascript("window.restoreCodexVisual?.()", null);
+        }
     }
 
     void setFragment(String htmlFragment) {
@@ -254,48 +273,21 @@ final class VisualWidgetView extends WebView {
         super.onDetachedFromWindow();
     }
 
-    void dispose() {
-        if (disposed) return;
-        disposed = true;
-        active.remove(this);
-        stopLoading();
+    @Override void onDispose() {
+        reload = null;
+        setImageAssets(null);
         removeJavascriptInterface("CodexVisualHost");
-        if (getParent() instanceof ViewGroup) ((ViewGroup) getParent()).removeView(this);
-        destroy();
     }
 
-    static void release(Context context) {
-        for (VisualWidgetView view : new ArrayList<>(active)) {
-            if (view.getContext() == context) view.dispose();
-        }
+    static int count(View root) {
+        if (root instanceof VisualWidgetView) return 1;
+        int total = 0;
+        if (root instanceof ViewGroup group)
+            for (int i = 0; i < group.getChildCount(); i++) total += count(group.getChildAt(i));
+        return total;
     }
 
-    static List<VisualWidgetView> findAll(View root) {
-        List<VisualWidgetView> found = new ArrayList<>();
-        collect(root, found);
-        return found;
-    }
-
-    private static void collect(View root, List<VisualWidgetView> out) {
-        if (root instanceof VisualWidgetView) {
-            out.add((VisualWidgetView) root);
-            return;
-        }
-        if (root instanceof ViewGroup) {
-            ViewGroup group = (ViewGroup) root;
-            for (int i = 0; i < group.getChildCount(); i++) {
-                collect(group.getChildAt(i), out);
-            }
-        }
-    }
-
-    static void disposeAll(View root) {
-        for (VisualWidgetView view : findAll(root)) {
-            view.dispose();
-        }
-    }
-
-    static void openFullscreen(Activity host, String title, String fragment) {
+    private static void openFullscreen(Activity host, String title, String fragment, ChatFiles.HtmlAssets assets) {
         if (host == null || host.isDestroyed() || fragment == null || fragment.isEmpty()) return;
         UiPalette palette = UiPalette.of(host);
         UiKit ui = new UiKit(host, palette);
@@ -308,6 +300,7 @@ final class VisualWidgetView extends WebView {
         bar.setPadding(ui.dp(8), ui.dp(6), ui.dp(12), ui.dp(6));
         body.addView(bar);
         VisualWidgetView web = new VisualWidgetView(host, false);
+        if (assets != null) web.setImageAssets(assets.fork());
         web.setFragment(fragment);
         body.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
         dialog.setContentView(body);
@@ -324,6 +317,7 @@ final class VisualWidgetView extends WebView {
     }
 
     static View wrapInlineCard(Activity activity, String title, VisualWidgetView widget, TextView status, Runnable onReload) {
+        widget.reload = onReload;
         UiPalette palette = UiPalette.of(activity);
         float density = activity.getResources().getDisplayMetrics().density;
         int dp4 = Math.round(4 * density), dp8 = Math.round(8 * density), dp10 = Math.round(10 * density), dp32 = Math.round(32 * density);
@@ -359,7 +353,7 @@ final class VisualWidgetView extends WebView {
         expand.setOnClickListener(v -> {
             String src = widget.getFragment();
             if (src != null && !src.isEmpty()) {
-                openFullscreen(activity, heading.getText().toString(), src);
+                openFullscreen(activity, heading.getText().toString(), src, widget.imageAssets);
             } else if (onReload != null) {
                 onReload.run();
             }

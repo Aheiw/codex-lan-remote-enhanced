@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { createDesktopClient } from './modern-desktop.mjs';
 import { attachmentText } from './attachment-input.mjs';
-import { messageFiles } from './chat-files.mjs';
+import { messageFiles, uploadRevision } from './chat-files.mjs';
 import { turnTimeline } from './turn-timeline.mjs';
 import { ThreadState, getTurns, summarizeThread, activeTurn } from './thread-state.mjs';
 import { pendingQuestions, validateAnswers } from './user-questions.mjs';
@@ -275,10 +275,19 @@ export class DesktopBridge extends EventEmitter {
       ...(combinedStats ? { tokenStats: combinedStats } : {}),
     };
   }
-  async availableModels() {
-    if (this.modelCatalog && Date.now()-this.modelCatalogAt < 60000) return this.modelCatalog;
+  async availableModels(checkCatalog = false) {
     if (!this.historyReader?.models) throw Error('当前桌面版本不支持模型列表');
-    this.loadingModels ??= this.historyReader.models().then(models => {
+    const cached = this.modelCatalog && Date.now()-this.modelCatalogAt < 60000;
+    if (cached && !checkCatalog) return this.modelCatalog;
+    const revision = await this.historyReader.modelCatalogRevision?.();
+    if (cached && revision === this.modelCatalogRevision) return this.modelCatalog;
+    if (this.loadingModels) {
+      await this.loadingModels;
+      if (revision !== this.modelCatalogRevision) return this.availableModels(true);
+      return this.modelCatalog;
+    }
+    this.loadingModels = this.historyReader.models(revision).then(models => {
+      this.modelCatalogRevision = revision;
       this.modelCatalogAt = Date.now();
       return this.modelCatalog = models;
     }).finally(() => { this.loadingModels = null; });
@@ -575,6 +584,11 @@ export class DesktopBridge extends EventEmitter {
     this.reconnectTimer.unref();
   }
   fileRoot(threadId) { return this.entries.get(threadId)?.store.state?.cwd || this.historyReader?.threadDirectories?.get(threadId); }
+  historyFileScope(threadId) {
+    const entry = this.entries.get(threadId);
+    // An evicted or archived chat can reopen under the same ID.
+    return entry && (entry.historyFileScope ??= Symbol());
+  }
   hasThread(threadId) { return this.entries.has(threadId); }
   thread(threadId) {
     const entry = this.entries.get(threadId);
@@ -613,6 +627,11 @@ export class DesktopBridge extends EventEmitter {
     const queueSupported = !!this.client?.refreshQueue || !!this.historyReader?.queuedMessages;
     const queueResumeSupported = typeof this.client?.resumeQueue === 'function' && this.client.queueResumeAvailable !== false;
     const historyEditSupported = this.client?.historyEditAvailable === true;
+    const continueSupported = typeof this.client?.continueTurn === 'function';
+    const tasksSupported = !!(this.client?.tasksAvailable && state);
+    const name = entry.name || '桌面聊天';
+    const liveSyncStatus = entry.liveSyncStatus || (entry.ready ? 'ready' : 'connecting');
+    const requestStatus = entry.ready ? entry.requestStatus : undefined;
     const revision = entry.store.revision;
     const historyLength = entry.history ? entry.history.length : 0;
     const consumedEpoch = entry.consumedEpoch || 0;
@@ -621,39 +640,42 @@ export class DesktopBridge extends EventEmitter {
       : undefined;
     const liveSyncWaitBucket = liveSyncWaitMs === undefined ? -1 : Math.floor(liveSyncWaitMs / 5000);
     const cached = entry._snapshotCache;
+    const last = cached?.value;
     if (cached
-      && cached.revision === revision
+      && last.revision === revision
+      && cached.state === state
+      && cached.uploadRevision === uploadRevision
       && cached.history === entry.history
       && cached.historyLength === historyLength
-      && cached.ready === entry.ready
-      && cached.name === entry.name
-      && cached.writable === !!entry.writable
-      && cached.historyReady === !!entry.historyReady
+      && last.ready === entry.ready
+      && last.name === name
+      && last.writable === !!entry.writable
+      && last.historyReady === !!entry.historyReady
       && cached.queueEpoch === (entry.queueEpoch || 0)
       && cached.nativeQueue === entry.nativeQueue
       && cached.modelSettings === entry.modelSettings
-      && cached.liveSyncStatus === entry.liveSyncStatus
-      && cached.liveSyncStage === entry.liveSyncStage
-      && cached.liveSyncAttempts === (entry.liveSyncAttempts || 0)
+      && last.liveSyncStatus === liveSyncStatus
+      && last.liveSyncStage === (entry.liveSyncStage || '')
+      && last.liveSyncAttempts === (entry.liveSyncAttempts || 0)
       && cached.liveSyncWaitBucket === liveSyncWaitBucket
-      && cached.value.requestStatus === (entry.ready ? entry.requestStatus : undefined)
+      && last.requestStatus === requestStatus
       && cached.consumedEpoch === consumedEpoch
       && cached.metricsEpoch === (entry.metricsEpoch || 0)
-      && cached.queueSupported === queueSupported
-      && cached.historyEditSupported === historyEditSupported
-      && cached.queueResumeSupported === queueResumeSupported) {
-      return cached.value;
+      && last.queueSupported === queueSupported
+      && last.historyEditSupported === historyEditSupported
+      && last.continueSupported === continueSupported
+      && !!last.tasksSupported === tasksSupported
+      && last.queueResumeSupported === queueResumeSupported) {
+      return last;
     }
     const liveTurn = entry.ready ? activeTurn(state) : null;
-    if (!entry._turnSummaryCache) entry._turnSummaryCache = new WeakMap();
+    if (!entry._turnSummaryCache || cached?.uploadRevision !== uploadRevision) entry._turnSummaryCache = new WeakMap();
+    entry._mergedTurns ??= new WeakMap();
     const summary = summarizeThread(state, entry._turnSummaryCache);
-    const turns = new Map((entry.history || []).map(turn => {
-      const usage = entry.turnMetrics?.get(turn.id);
-      return [turn.id, Object.freeze(usage ? { ...turn, usage } : { ...turn })];
-    }));
+    const turns = new Map((entry.history || []).map(turn => [turn.id, turn]));
     // A complete owner window can shrink after a desktop edit. Keep cached
     // bodies for matching IDs only, even if a slow history read finishes later.
-    if (state?.canonicalWindow) {
+    if (turns.size && state?.canonicalWindow) {
       const liveIds = new Set(summary.turns.map(turn => turn.id));
       for (const id of turns.keys()) if (!liveIds.has(id)) turns.delete(id);
     }
@@ -664,7 +686,13 @@ export class DesktopBridge extends EventEmitter {
       // live turns in canonical order so late history hydration cannot leave
       // an ancient turn at the tail and trim a recent one from the window.
       turns.delete(turn.id);
-      turns.set(turn.id, Object.freeze({
+      // Preserve frozen turn identity so the per-device delta digest remains reusable.
+      const prior = entry._mergedTurns.get(turn);
+      if (prior && prior.history === previous && prior.usage === usage) {
+        turns.set(turn.id, prior.value);
+        continue;
+      }
+      const merged = Object.freeze({
         ...turn,
         failureDetail: turn.failureDetail || (turn.status === 'failed' ? previous?.failureDetail : '') || '',
         input: turn.input || previous?.input,
@@ -672,18 +700,20 @@ export class DesktopBridge extends EventEmitter {
         timeline: turn.timeline?.length ? turn.timeline : previous?.timeline || [],
         toolResults: turn.toolResults?.length ? turn.toolResults : previous?.toolResults || [],
         ...(usage ? { usage } : {}),
-      }));
+      });
+      entry._mergedTurns.set(turn, { history: previous, usage, value: merged });
+      turns.set(turn.id, merged);
     }
     const value = {
       id: entry.id,
-      name: entry.name || '桌面聊天',
+      name,
       ready: entry.ready,
       accessMode: state?.latestThreadSettings?.sandboxPolicy?.type??state?.accessMode,
       queueSupported,
       historyEditSupported,
-      ...(this.client?.tasksAvailable && state ? {tasksSupported:true,tasks:projectTasks(state).tasks} : {}),
+      ...(tasksSupported ? {tasksSupported,tasks:projectTasks(state, entry._reports ??= new WeakMap()).tasks} : {}),
       queueResumeSupported,
-      continueSupported: typeof this.client?.continueTurn === 'function',
+      continueSupported,
       ownerPending: !!state?.ownerPending,
       ownerWorking: entry.ready && summary.runtimeStatus === 'active' && !getTurns(state).at(-1)?.ownerEnded,
       queuedMessages: (entry.nativeQueue || []).slice(0, 100).map(message => {
@@ -692,12 +722,12 @@ export class DesktopBridge extends EventEmitter {
       }),
       model: state?.latestThreadSettings?.model || state?.latestModel || entry.modelSettings?.model || '',
       reasoningEffort: state?.latestReasoningEffort || state?.latestThreadSettings?.reasoningEffort || state?.latestThreadSettings?.effort || entry.modelSettings?.reasoningEffort || '',
-      requestStatus: entry.ready ? entry.requestStatus : undefined,
+      requestStatus,
       serviceTier: state?.latestThreadSettings?.serviceTier ?? 'default',
       activity: entry.ready ? summary.activity : undefined,
       writable: !!entry.writable,
       historyReady: !!entry.historyReady,
-      liveSyncStatus: entry.liveSyncStatus || (entry.ready ? 'ready' : 'connecting'),
+      liveSyncStatus,
       liveSyncStage: entry.liveSyncStage || '',
       liveSyncAttempts: entry.liveSyncAttempts || 0,
       ...(liveSyncWaitMs !== undefined ? { liveSyncWaitMs } : {}),
@@ -708,7 +738,11 @@ export class DesktopBridge extends EventEmitter {
       activeTurnId: liveTurn?.turnId ?? '',
       revision,
       runtimeStatus: summary.runtimeStatus || 'unavailable',
-      turns: [...turns.values()].slice(-50),
+      turns: [...turns.values()].slice(-50).map(turn => {
+        const usage = entry.turnMetrics?.get(turn.id);
+        if (Object.isFrozen(turn) && (!usage || usage === turn.usage)) return turn;
+        return Object.freeze(usage ? { ...turn, usage } : { ...turn });
+      }),
       questions: entry.ready ? pendingQuestions(state).map(q => ({ ...q, submitting: entry.consumed.has(JSON.stringify(['question', q.turnId, q.id])) })) : [],
       approvals: (() => {
         if (!liveTurn) return [];
@@ -750,25 +784,16 @@ export class DesktopBridge extends EventEmitter {
       })(),
     };
     entry._snapshotCache = {
-      revision,
+      state,
+      uploadRevision,
       history: entry.history,
       historyLength,
-      ready: entry.ready,
-      name: entry.name,
-      writable: !!entry.writable,
-      historyReady: !!entry.historyReady,
       queueEpoch: entry.queueEpoch || 0,
       nativeQueue: entry.nativeQueue,
       modelSettings: entry.modelSettings,
-      liveSyncStatus: entry.liveSyncStatus,
-      liveSyncStage: entry.liveSyncStage,
-      liveSyncAttempts: entry.liveSyncAttempts || 0,
       liveSyncWaitBucket,
       consumedEpoch,
       metricsEpoch: entry.metricsEpoch || 0,
-      queueSupported,
-      historyEditSupported,
-      queueResumeSupported,
       value,
     };
     return value;
@@ -989,9 +1014,9 @@ export class DesktopBridge extends EventEmitter {
   async modelOptions(threadId){
     const entry=this.entries.get(threadId);
     if(!entry?.ready)throw Error('桌面聊天尚未就绪');
-    await this.availableModels();
+    const models = await this.availableModels(true);
     entry.modelSettings=await this.client.readModelSettings(threadId,entry.owner);
-    return {models:this.modelCatalog,current:{model:entry.modelSettings?.model||'',effort:entry.modelSettings?.reasoningEffort||'',serviceTier:entry.store.state?.latestThreadSettings?.serviceTier??'default'}};
+    return {models,current:{model:entry.modelSettings?.model||'',effort:entry.modelSettings?.reasoningEffort||'',serviceTier:entry.store.state?.latestThreadSettings?.serviceTier??'default'}};
   }
   async listPrompts() {
     if (!this.promptStore) throw Error('当前版本不支持提示词管理');

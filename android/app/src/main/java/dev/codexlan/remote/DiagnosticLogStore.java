@@ -235,15 +235,7 @@ final class DiagnosticLogStore {
         int frameCount = 0;
         while (cause != null && causeDepth < 4 && frameCount < MAX_STACK_FRAMES) {
             entry.append("type=").append(cause.getClass().getName()).append('\n');
-            StackTraceElement[] frames = cause.getStackTrace();
-            for (StackTraceElement frame : frames) {
-                if (frameCount++ >= MAX_STACK_FRAMES) break;
-                entry.append("  at ").append(frame.getClassName()).append('#')
-                    .append(frame.getMethodName()).append('(')
-                    .append(frame.getFileName() == null ? "Unknown Source" : frame.getFileName());
-                if (frame.getLineNumber() >= 0) entry.append(':').append(frame.getLineNumber());
-                entry.append(")\n");
-            }
+            frameCount += appendFrames(entry, cause.getStackTrace(), MAX_STACK_FRAMES - frameCount);
             cause = cause.getCause();
             causeDepth++;
         }
@@ -262,7 +254,12 @@ final class DiagnosticLogStore {
         StringBuilder entry = new StringBuilder("MAIN_THREAD_STALL\n")
             .append("duration_ms=").append(Math.max(0, durationMillis)).append('\n')
             .append("note=watchdog_sample_not_android_anr_trace\n");
-        int count = Math.min(frames == null ? 0 : frames.length, MAX_STACK_FRAMES);
+        appendFrames(entry, frames, MAX_STACK_FRAMES);
+        appendWithRecent(entry.toString(), recent);
+    }
+
+    private static int appendFrames(StringBuilder entry, StackTraceElement[] frames, int limit) {
+        int count = Math.min(frames == null ? 0 : frames.length, limit);
         for (int i = 0; i < count; i++) {
             StackTraceElement frame = frames[i];
             entry.append("  at ").append(frame.getClassName()).append('#')
@@ -271,7 +268,7 @@ final class DiagnosticLogStore {
             if (frame.getLineNumber() >= 0) entry.append(':').append(frame.getLineNumber());
             entry.append(")\n");
         }
-        appendWithRecent(entry.toString(), recent);
+        return count;
     }
 
     void appendSystemAnrWithoutTrace(long timestampMillis) throws IOException {

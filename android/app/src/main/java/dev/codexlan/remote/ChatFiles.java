@@ -14,6 +14,7 @@ import java.util.concurrent.*;
 /** Lazy native previews; file traffic has its own pool and cancellation channel. */
 final class ChatFiles {
     private static final int HTML_PREVIEW_LIMIT=8*1024*1024;
+    private static final java.util.regex.Pattern UNSAFE_NAME = java.util.regex.Pattern.compile("[^\\p{L}\\p{N}._ -]");
     private final Activity activity;
     private final android.util.LruCache<String, Bitmap> sentThumbnails = new android.util.LruCache<>(48);
     void rememberThumbnail(String uploadId, Bitmap thumbnail) {
@@ -35,10 +36,11 @@ final class ChatFiles {
         final File temporary,local;
         final SharedPreferences queue=activity.getSharedPreferences("pending-downloads",Context.MODE_PRIVATE);
 
-        Transfer(RemoteApi api,String chat,JSONObject ref,String key,String filename){
-            original=api;this.chat=chat;this.ref=ref;this.key=key;job=hash(key);
+        Transfer(RemoteApi api,String chat,JSONObject ref,String key){
+            original=api;this.chat=chat;this.ref=ref;this.key=key;job=Digests.sha256(key);
+            String filename=job+"-"+previewSuffix(ref.optString("name","file"));
             local=new File(new File(activity.getCacheDir(),"previews"),filename);
-            temporary=new File(new File(activity.getFilesDir(),"download-parts"),hash(filename)+".part");
+            temporary=new File(new File(activity.getFilesDir(),"download-parts"),Digests.sha256(filename)+".part");
             notice=new TransferActions.Task(activity,job,"下载 · "+ref.optString("name"),this::toggle,this::cancel);
             if(ref.optBoolean("paused"))notice.pause(true);
             persist();
@@ -194,7 +196,7 @@ final class ChatFiles {
         try{
             JSONArray selection=new JSONArray(rows);
             openLink(api,chat,new JSONObject().put("selection",selection).put("name","电脑文件.zip")
-                .put("id","zip-"+hash(selection.toString())));
+                .put("id","zip-"+Digests.sha256(selection.toString())));
         }catch(JSONException invalid){error(invalid);}
     }
     void openLink(RemoteApi api, String chat, JSONObject ref) {
@@ -397,77 +399,202 @@ final class ChatFiles {
         String cacheKey=rowKey==null||rowKey.isEmpty()?"":rowKey+":"+file.optString("id");
         VisualWidgetView widget=cacheKey.isEmpty()||visualCache==null?null:visualCache.get(cacheKey);
         if(widget!=null&&widget.isDarkTheme()!=palette.dark){widget.dispose();visualCache.remove(cacheKey);widget=null;}
+        if (widget != null && widget.isShown()) widget = null;
         if(widget==null){widget=new VisualWidgetView(activity,true);if(!cacheKey.isEmpty()&&visualCache!=null)visualCache.put(cacheKey,widget);}
         TextView status=label("",12);status.setTextColor(palette.muted);status.setPadding(dp(4),dp(2),dp(4),dp(6));
         final VisualWidgetView targetWidget=widget;
-        final Runnable[] reloadRef={null};
-        Runnable reload=()->{
-            if(closed||activity.isDestroyed())return;
-            if(api==null){status.setText("连接电脑后可查看图表");status.setVisibility(View.VISIBLE);return;}
-            status.setText("正在加载图表…");status.setVisibility(View.VISIBLE);status.setOnClickListener(null);
-            load(api,chat,file).thenApplyAsync(local->{try{return DocumentContent.text(local);}catch(Exception e){throw new CompletionException(e);}},worker)
-                .thenAccept(html->ui(()->{status.setVisibility(View.GONE);targetWidget.setFragment(html);}))
-                .exceptionally(e->{ui(()->{status.setText("图表加载失败 · 点击重试");status.setVisibility(View.VISIBLE);status.setOnClickListener(v->{if(reloadRef[0]!=null)reloadRef[0].run();});});return null;});
+        Runnable reload = new Runnable() {
+            private boolean loading;
+            @Override public void run() {
+                if (loading || closed || activity.isDestroyed() || !targetWidget.isBoundTo(this)) return;
+                RemoteApi source = previewSource(api);
+                if (source == null) {
+                    status.setText("连接电脑后可查看图表");
+                    status.setVisibility(View.VISIBLE);
+                    return;
+                }
+                loading = true;
+                status.setText("正在加载图表…");
+                status.setVisibility(View.VISIBLE);
+                status.setOnClickListener(null);
+                load(source, chat, file).thenApplyAsync(local -> {
+                    try {
+                        String html = DocumentContent.text(local, HTML_PREVIEW_LIMIT);
+                        if (html.trim().isEmpty()) throw new IOException("图表文件为空");
+                        return html;
+                    } catch (Exception e) {
+                        throw new CompletionException(e);
+                    }
+                }, worker).whenComplete((html, error) -> ui(() -> {
+                    loading = false;
+                    if (!targetWidget.isBoundTo(this)) return;
+                    if (error != null) {
+                        status.setText("图表加载失败 · 点击重试");
+                        status.setVisibility(View.VISIBLE);
+                        status.setOnClickListener(v -> run());
+                        return;
+                    }
+                    targetWidget.setImageAssets(new HtmlAssets(source, chat, file));
+                    targetWidget.setFragment(html);
+                    status.setVisibility(View.GONE);
+                }));
+            }
         };
-        reloadRef[0]=reload;
-        if(widget.getFragment().isEmpty())reload.run();
-        else status.setVisibility(View.GONE);
         View card=VisualWidgetView.wrapInlineCard(activity,title,widget,status,reload);
+        if (widget.getFragment().isEmpty()) reload.run();
+        else status.setVisibility(View.GONE);
         LinearLayout.LayoutParams space=new LinearLayout.LayoutParams(-1,-2);space.topMargin=dp(8);space.bottomMargin=dp(4);
         parent.addView(card,space);
     }
     private CompletableFuture<File> load(RemoteApi api,String chat,JSONObject ref){
         return transfer(api, chat, ref).result;
     }
+
+    private RemoteApi previewSource(RemoteApi original) {
+        RemoteApi latest = currentApi;
+        if (latest == null) return original;
+        return original == null || latest.fingerprint.equals(original.fingerprint) ? latest : null;
+    }
+
+    // Each preview owns its outstanding requests, including when expanded fullscreen.
+    final class HtmlAssets {
+        private final RemoteApi source;
+        private final String chat, id, query;
+        private final java.util.Set<RemoteApi> reads = ConcurrentHashMap.newKeySet();
+        private volatile boolean ended;
+
+        HtmlAssets(RemoteApi source, String chat, JSONObject file) {
+            this(source, chat, file.optString("id"), file.optBoolean("computer") ? "&computer=1&asset=" : "&asset=");
+        }
+
+        private HtmlAssets(RemoteApi source, String chat, String id, String query) {
+            this.source = source;
+            this.chat = chat;
+            this.id = id;
+            this.query = query;
+        }
+
+        HtmlAssets fork() { return new HtmlAssets(source, chat, id, query); }
+
+        android.webkit.WebResourceResponse response(String path) {
+            File temp = null;
+            try {
+                if (ended || source == null || path == null || path.isEmpty()) throw new IOException();
+                temp = File.createTempFile("html-asset-", ".tmp", activity.getCacheDir());
+                downloadPreview(temp, source, chat, id, query + java.net.URLEncoder.encode(path, "UTF-8"),
+                    HTML_PREVIEW_LIMIT, this);
+                String ext = path.substring(path.lastIndexOf('.') + 1).toLowerCase(java.util.Locale.ROOT);
+                String type = switch (ext) {
+                    case "js", "mjs" -> "text/javascript";
+                    case "css" -> "text/css";
+                    case "svg" -> "image/svg+xml";
+                    default -> android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                };
+                java.util.Map<String, String> headers = new java.util.HashMap<>();
+                headers.put("Cache-Control", "no-store");
+                headers.put("X-Content-Type-Options", "nosniff");
+                return new android.webkit.WebResourceResponse(type, "UTF-8", 200, "OK", headers, new FileInputStream(temp));
+            } catch (Exception e) {
+                return new android.webkit.WebResourceResponse("text/plain", "UTF-8", 404, "Not Found",
+                    java.util.Collections.singletonMap("Cache-Control", "no-store"), null);
+            } finally {
+                if (temp != null) {
+                    temp.delete();
+                    new File(temp + ".etag").delete();
+                }
+            }
+        }
+
+        void close() {
+            ended = true;
+            for (RemoteApi channel : reads) CompletableFuture.runAsync(channel::cancel);
+        }
+    }
+
+    // Inline pictures and adjacent HTML assets can race the gateway's file read limit.
+    private void downloadPreview(File temp, RemoteApi original, String chat, String id, String suffix,
+                                 long limit, HtmlAssets owner) throws Exception {
+        for (int attempt = 0; ; attempt++) {
+            RemoteApi source = previewSource(original);
+            if (source == null || closed || owner != null && owner.ended) throw new InterruptedIOException();
+            RemoteApi channel = source.readChannel();
+            channels.add(channel);
+            if (owner != null) owner.reads.add(channel);
+            try {
+                if (closed || owner != null && owner.ended) throw new InterruptedIOException();
+                channel.downloadTo(temp, chat, id, false, (received, total) -> {
+                    if (received > limit || total > limit) throw new IllegalArgumentException("图片超过预览大小");
+                }, suffix);
+                return;
+            } catch (IOException e) {
+                if (attempt >= 2 || closed || owner != null && owner.ended || Thread.currentThread().isInterrupted()) throw e;
+            } finally {
+                channels.remove(channel);
+                if (owner != null) owner.reads.remove(channel);
+                channel.cancel();
+            }
+            Thread.sleep(attempt == 0 ? 180 : 500);
+        }
+    }
+
     void loadPicture(RemoteApi api, String chat, JSONObject ref, java.util.function.BiConsumer<String, String> ready) {
         String name = ref.optString("name").toLowerCase(java.util.Locale.ROOT);
-        if (!name.matches(".+\\.(svg|png|jpe?g|gif|webp|bmp)")) return;
+        if (!name.matches(".+\\.(svg|png|jpe?g|gif|webp|bmp)")) {
+            ready.accept(null, null);
+            return;
+        }
         boolean svg = name.endsWith(".svg");
         long limit = svg ? 1_000_000 : 8_388_608;
         worker.execute(() -> {
-            RemoteApi channel = api.readChannel();
-            channels.add(channel);
             File temp = null;
             try {
                 temp = File.createTempFile("picture-", ".tmp", activity.getCacheDir());
-                channel.downloadTo(temp, chat, ref.optString("id"), false, (received, total) -> {
-                    if (received > limit || total > limit) throw new IllegalArgumentException("图片超过预览大小");
-                });
+                downloadPreview(temp, api, chat, ref.optString("id"), "", limit, null);
                 byte[] bytes;
                 if (svg) {
                     bytes = java.nio.file.Files.readAllBytes(temp.toPath());
                 } else {
                     Bitmap bitmap = decode(temp, 960);
-                    if (bitmap == null) return;
+                    if (bitmap == null) throw new IOException("无法解码预览图片");
                     try (ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
-                        if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, buffer)) return;
+                        if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, buffer)) throw new IOException("无法生成缩略图");
                         bytes = buffer.toByteArray();
                     } finally { bitmap.recycle(); }
                 }
                 String data = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP);
                 ui(() -> ready.accept(svg ? "image/svg+xml" : "image/png", data));
             } catch (Exception ignored) {
-                // Keep the original clickable link when a thumbnail is unavailable.
+                ui(() -> ready.accept(null, null));
             } finally {
-                if (temp != null) temp.delete();
-                channels.remove(channel);
-                channel.cancel();
+                if (temp != null) {
+                    temp.delete();
+                    new File(temp + ".etag").delete();
+                }
             }
         });
     }
 
     static String previewName(String key,String name){
-        String safe=name.replaceAll("[^\\p{L}\\p{N}._ -]","_");
-        // Keep the extension and leave room for the cache key on byte-limited filesystems.
-        int start=safe.offsetByCodePoints(safe.length(),-Math.min(120,safe.codePointCount(0,safe.length())));
-        while(safe.substring(start).getBytes(StandardCharsets.UTF_8).length>190)start=safe.offsetByCodePoints(start,1);
-        return hash(key)+"-"+(safe.isEmpty()?"file":safe.substring(start));
+        return Digests.sha256(key)+"-"+previewSuffix(name);
+    }
+    private static String previewSuffix(String name){
+        if (name.isEmpty()) return "file";
+        String safe = UNSAFE_NAME.matcher(name).replaceAll("_");
+        // Keep the extension and leave 65 bytes for the digest and separator.
+        int start = safe.length(), bytes = 0;
+        for (int count = 0; start > 0 && count < 120; count++) {
+            int cp = safe.codePointBefore(start);
+            bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+            if (bytes > 190) break;
+            start -= Character.charCount(cp);
+        }
+        return safe.substring(start);
     }
     private Transfer transfer(RemoteApi api, String chat, JSONObject ref) {
         String key=api.fingerprint+":"+chat+":"+ref.optString("id");
         Transfer existing=loading.get(key);
         if(existing!=null)return existing;
-        Transfer task=new Transfer(api,chat,ref,key,previewName(key,ref.optString("name","file")));
+        Transfer task=new Transfer(api,chat,ref,key);
         loading.put(key,task);
         task.start();
         return task;
@@ -497,7 +624,6 @@ final class ChatFiles {
             }else preview(local,ref,null,"");
         }catch(JSONException e){error(e);}
     }
-    private static String hash(String key){try{byte[] bytes=java.security.MessageDigest.getInstance("SHA-256").digest(key.getBytes(StandardCharsets.UTF_8));StringBuilder out=new StringBuilder();for(byte b:bytes)out.append(String.format(java.util.Locale.ROOT,"%02x",b&255));return out.toString();}catch(Exception e){throw new IllegalStateException(e);}}
     static Bitmap decode(File file,int edge){BitmapFactory.Options options=new BitmapFactory.Options();options.inJustDecodeBounds=true;BitmapFactory.decodeFile(file.getPath(),options);if(options.outWidth<1||options.outHeight<1)return null;options.inSampleSize=1;while(Math.max(options.outWidth,options.outHeight)/options.inSampleSize>edge)options.inSampleSize*=2;options.inJustDecodeBounds=false;return BitmapFactory.decodeFile(file.getPath(),options);}
     File uploadPreview(File draft,String name){
         return new File(new File(activity.getCacheDir(),"previews"),previewName(draft.getName(),name));
@@ -635,7 +761,7 @@ final class ChatFiles {
         if(safe.length()>120)safe=safe.substring(safe.length()-120);
         File root=new File(activity.getCacheDir(),"previews");
         if(!root.isDirectory()&&!root.mkdirs())throw new IOException("无法建立导出缓存");
-        File target=new File(root,hash(java.util.UUID.randomUUID().toString())+"-"+safe);
+        File target=new File(root,Digests.sha256(java.util.UUID.randomUUID().toString())+"-"+safe);
         try(FileOutputStream output=new FileOutputStream(target)){output.write(content.getBytes(StandardCharsets.UTF_8));}
         return target;
     }
@@ -686,8 +812,6 @@ final class ChatFiles {
         });
     }
     private void html(File local,String source,RemoteApi api,String chat,JSONObject ref){
-        String id=ref.optString("id");
-        String assetQuery=ref.optBoolean("computer")?"&computer=1&asset=":"&asset=";
         UiPalette palette=UiPalette.of(activity);
         android.webkit.WebView web=new android.webkit.WebView(activity);
         android.webkit.WebSettings settings=web.getSettings();
@@ -703,29 +827,14 @@ final class ChatFiles {
         settings.setDisplayZoomControls(false);
         settings.setSupportZoom(true);
         web.setBackgroundColor(palette.dark?Color.rgb(35,35,35):Color.rgb(250,251,250));
-        String host="preview-"+hash(local.getName()).substring(0,24)+".invalid";
-        RemoteApi assets=api==null?null:api.readChannel();
-        if(assets!=null)channels.add(assets);
+        String host="preview-"+Digests.sha256(local.getName()).substring(0,24)+".invalid";
+        HtmlAssets assets = new HtmlAssets(api, chat, ref);
         web.setWebViewClient(new android.webkit.WebViewClient(){
             @Override public android.webkit.WebResourceResponse shouldInterceptRequest(android.webkit.WebView view,android.webkit.WebResourceRequest request){
                 Uri uri=request.getUrl();
                 if(!host.equals(uri.getHost()))return null;
-                File temp=null;
-                try{
-                    if(assets==null||uri.getPath()==null||uri.getPath().length()<2)throw new IOException();
-                    String path=uri.getPath().substring(1);
-                    temp=File.createTempFile("html-asset-",".tmp",activity.getCacheDir());
-                    assets.downloadTo(temp,chat,id,false,(n,total)->{},assetQuery+java.net.URLEncoder.encode(path,"UTF-8"));
-                    String ext=path.substring(path.lastIndexOf('.')+1).toLowerCase(java.util.Locale.ROOT);
-                    String type=switch(ext){
-                        case "js","mjs" -> "text/javascript";
-                        case "css" -> "text/css";
-                        case "svg" -> "image/svg+xml";
-                        default -> android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
-                    };
-                    return new android.webkit.WebResourceResponse(type,"UTF-8",new FileInputStream(temp));
-                }catch(Exception e){return new android.webkit.WebResourceResponse("text/plain","UTF-8",null);}
-                finally{if(temp!=null){temp.delete();new File(temp+".etag").delete();}}
+                String path = uri.getPath();
+                return assets.response(path == null || !path.startsWith("/") ? null : path.substring(1));
             }
             @Override public boolean shouldOverrideUrlLoading(android.webkit.WebView view,android.webkit.WebResourceRequest request){
                 if(request==null||!request.isForMainFrame())return false;
@@ -745,7 +854,7 @@ final class ChatFiles {
         String base="https://"+host+"/";
         web.loadDataWithBaseURL(base,source,"text/html","UTF-8",null);
         previewCard(local,web,previewWidth(),(int)(activity.getResources().getDisplayMetrics().heightPixels*.72f),()->{
-            if(assets!=null){channels.remove(assets);CompletableFuture.runAsync(assets::cancel);}
+            assets.close();
             web.stopLoading();
             if(web.getParent() instanceof ViewGroup parent)parent.removeView(web);
             web.destroy();

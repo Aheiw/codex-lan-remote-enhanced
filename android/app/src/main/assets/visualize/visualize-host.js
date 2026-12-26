@@ -9,34 +9,21 @@
   root.style.colorScheme = dark ? 'dark' : 'light';
 
   const originalMatchMedia = typeof window.matchMedia === 'function' ? window.matchMedia.bind(window) : null;
+  function mediaResult(media, matches) {
+    return {
+      matches, media, onchange: null,
+      addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {},
+      dispatchEvent() { return false; }
+    };
+  }
   window.matchMedia = function (query) {
     if (typeof query === 'string' && /\(\s*prefers-color-scheme\s*:\s*dark\s*\)/i.test(query)) {
-      return {
-        matches: dark,
-        media: query,
-        onchange: null,
-        addListener: function () {},
-        removeListener: function () {},
-        addEventListener: function () {},
-        removeEventListener: function () {},
-        dispatchEvent: function () { return false; }
-      };
+      return mediaResult(query, dark);
     }
     if (typeof query === 'string' && /\(\s*prefers-color-scheme\s*:\s*light\s*\)/i.test(query)) {
-      return {
-        matches: !dark,
-        media: query,
-        onchange: null,
-        addListener: function () {},
-        removeListener: function () {},
-        addEventListener: function () {},
-        removeEventListener: function () {},
-        dispatchEvent: function () { return false; }
-      };
+      return mediaResult(query, !dark);
     }
-    return originalMatchMedia
-      ? originalMatchMedia(query)
-      : { matches: false, media: String(query || ''), onchange: null, addListener: function () {}, removeListener: function () {}, addEventListener: function () {}, removeEventListener: function () {}, dispatchEvent: function () { return false; } };
+    return originalMatchMedia ? originalMatchMedia(query) : mediaResult(String(query || ''), false);
   };
 
   let lastHeight = 0;
@@ -59,6 +46,19 @@
     if (scheduled) return;
     scheduled = window.requestAnimationFrame(measure);
   }
+  function restore() {
+    const stage = document.getElementById('codex-visual-stage');
+    if (!stage || document.hidden) return;
+    for (const image of stage.querySelectorAll('img[src]')) {
+      if (image.complete && !image.naturalWidth && image.src.startsWith(location.origin + '/')) {
+        image.src = image.src;
+      }
+    }
+    lastHeight = 0;
+    schedule();
+  }
+  window.restoreCodexVisual = restore;
+  document.addEventListener('visibilitychange', restore);
   function attachObservers() {
     const stage = document.getElementById('codex-visual-stage');
     if (!stage) return;

@@ -6,7 +6,6 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.SystemClock;
 import android.text.TextUtils;
 import android.view.Gravity;
-import android.view.View;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
@@ -64,6 +63,7 @@ final class ModelPickerController {
     private RemoteApi popupClient;
     private int popupEpoch;
     private JSONObject popupSettings;
+    private JSONArray popupModels;
 
     ModelPickerController(Activity activity, UiKit ui, ExecutorService worker, Host host) {
         this.activity = activity;
@@ -86,6 +86,7 @@ final class ModelPickerController {
         popupClient = null;
         popupEpoch = 0;
         popupSettings = null;
+        popupModels = null;
     }
 
     void onStop() {
@@ -114,6 +115,7 @@ final class ModelPickerController {
     }
 
     void loadModels(boolean open) {
+        boolean requestedByUser = open;
         RemoteApi client = host.api();
         JSONObject thread = host.currentThread();
         JSONObject state = host.currentState();
@@ -157,7 +159,7 @@ final class ModelPickerController {
         ModelLoad prior = modelLoading.get(key);
         if (prior != null && prior.client == client && prior.epoch == epoch) return;
         long age = SystemClock.uptimeMillis() - modelCacheAt.getOrDefault(key, 0L);
-        if (!open && modelCacheAt.containsKey(key) && age < (cached == null ? 15000 : 60000)) return;
+        if (!requestedByUser && modelCacheAt.containsKey(key) && age < (cached == null ? 15000 : 60000)) return;
 
         ModelLoad request = new ModelLoad(client, epoch);
         modelLoading.put(key, request);
@@ -165,7 +167,7 @@ final class ModelPickerController {
             try {
                 JSONObject result = client.probe("/v1/models?threadId=" + URLEncoder.encode(threadId, "UTF-8"), 6500);
                 activity.runOnUiThread(() -> {
-                    if (modelLoading.get(key) == request) modelLoading.remove(key);
+                    if (!modelLoading.remove(key, request)) return;
                     if (activity.isDestroyed() || client != host.api() || epoch != host.generation()) return;
                     JSONArray models = result.optJSONArray("models");
                     if (models == null || models.length() == 0) {
@@ -193,11 +195,13 @@ final class ModelPickerController {
                         if (threadId.equals(host.selectedThreadId())) {
                             showModelMenu(models, result.optJSONObject("current"), threadId, client, epoch);
                         }
+                    } else if (threadId.equals(host.selectedThreadId())) {
+                        refreshOpenPopup(result, threadId, client, epoch);
                     }
                 });
             } catch (Exception e) {
                 activity.runOnUiThread(() -> {
-                    if (modelLoading.get(key) == request) modelLoading.remove(key);
+                    if (!modelLoading.remove(key, request)) return;
                     if (activity.isDestroyed() || client != host.api() || epoch != host.generation()) return;
                     modelCacheAt.put(key, SystemClock.uptimeMillis());
                     if (key.equals(modelOpenWanted)) {
@@ -227,7 +231,12 @@ final class ModelPickerController {
             return;
         }
         JSONObject current = cached.optJSONObject("current");
-        if (ModelPresentation.sameSettings(popupSettings, current)) return;
+        JSONArray models = cached.optJSONArray("models");
+        if (ModelPresentation.sameSettings(popupSettings, current)
+                && ModelPresentation.sameCatalog(popupModels, models)) {
+            popupModels = models;
+            return;
+        }
         switch (popupKind == null ? PopupKind.UNAVAILABLE : popupKind) {
             case EFFORT:
             case UNAVAILABLE:
@@ -464,7 +473,7 @@ final class ModelPickerController {
             showModelPicker(models, current, threadId, client, epoch);
         });
         modelPopup = AnchoredMenu.show(activity, anchor, panel, ui.dp(320), false);
-        rememberPopup(PopupKind.EFFORT, threadId, client, epoch, current);
+        rememberPopup(PopupKind.EFFORT, threadId, client, epoch, current, models);
     }
 
     private void showUnavailableModel(JSONArray models, JSONObject current, String threadId, RemoteApi client, int epoch) {
@@ -502,7 +511,7 @@ final class ModelPickerController {
             showModelPicker(models, current == null ? new JSONObject() : current, threadId, client, epoch);
         });
         modelPopup = AnchoredMenu.show(activity, anchor, panel, ui.dp(320), false);
-        rememberPopup(PopupKind.UNAVAILABLE, threadId, client, epoch, current);
+        rememberPopup(PopupKind.UNAVAILABLE, threadId, client, epoch, current, models);
     }
 
     private void showModelPicker(JSONArray models, JSONObject current, String threadId, RemoteApi client, int epoch) {
@@ -559,14 +568,15 @@ final class ModelPickerController {
         panel.addView(options, new LinearLayout.LayoutParams(-1, Math.min(ui.dp(models.length() * 40), maxListHeight)));
         menu[0] = AnchoredMenu.show(activity, anchor, panel, ui.dp(320), false);
         modelPopup = menu[0];
-        rememberPopup(PopupKind.PICKER, threadId, client, epoch, current);
+        rememberPopup(PopupKind.PICKER, threadId, client, epoch, current, models);
     }
 
-    private void rememberPopup(PopupKind kind, String threadId, RemoteApi client, int epoch, JSONObject settings) {
+    private void rememberPopup(PopupKind kind, String threadId, RemoteApi client, int epoch, JSONObject settings, JSONArray models) {
         popupKind = kind;
         popupThreadId = threadId;
         popupClient = client;
         popupEpoch = epoch;
+        popupModels = models;
         popupSettings = settings == null ? new JSONObject() : ModelPresentation.currentSettings(settings, null);
     }
 }

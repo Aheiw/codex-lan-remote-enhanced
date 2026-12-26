@@ -17,13 +17,10 @@ import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
@@ -59,14 +56,7 @@ final class ApprovalAndQuestionUi {
             + ":" + host.selectedThreadId()
             + ":" + request.optString("turnId")
             + ":" + request.optString("id");
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(key.getBytes(StandardCharsets.UTF_8));
-            StringBuilder hex = new StringBuilder();
-            for (byte value : digest) hex.append(String.format(Locale.ROOT, "%02x", value & 255));
-            return hex.toString();
-        } catch (Exception ignored) {
-            throw new IllegalStateException("SHA-256 unavailable");
-        }
+        return Digests.sha256(key);
     }
 
     View questionCard(ChatRows.Row row, String threadId) {

@@ -26,7 +26,7 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class RemoteApiUploadIntegrationTest {
-    @Test public void resumedStateStreamReadsTwoFramesOnOneConnection() throws Exception {
+    @Test public void invalidFirstFrameDoesNotPreventResumingAndReadingTwoFramesOnOneConnection() throws Exception {
         Path root=Files.createTempDirectory("remote-state-");
         ExecutorService worker=Executors.newSingleThreadExecutor();
         Path keyPath=root.resolve("test.p12");
@@ -44,13 +44,18 @@ public class RemoteApiUploadIntegrationTest {
                     .createServerSocket(0,4,java.net.InetAddress.getByName("127.0.0.1"))){
                 RemoteApi api=new RemoteApi("https://127.0.0.1:"+server.getLocalPort(),pin,"test");
                 Future<?> request=worker.submit(()->{
-                    try(SSLSocket socket=(SSLSocket)server.accept()){
+                    for (int attempt=0;attempt<2;attempt++) try(SSLSocket socket=(SSLSocket)server.accept()){
                         socket.setSoTimeout(5000);
                         InputStream input=socket.getInputStream();
-                        assertTrue(readHttpLine(input).startsWith("GET /v1/state?delta=1&stream=1&after=0 HTTP/"));
+                        assertTrue(readHttpLine(input).startsWith("GET /v1/state?delta=1&timelineReplies=1&stream=1&replyPrefixes=2&after=0 HTTP/"));
                         while(!readHttpLine(input).isEmpty()){}
                         var output=new java.io.DataOutputStream(socket.getOutputStream());
                         output.writeBytes("HTTP/1.1 200 OK\r\nContent-Type: application/x-codex-state-v1\r\nConnection: close\r\n\r\n");
+                        if (attempt == 0) {
+                            output.writeInt(0);
+                            output.flush();
+                            continue;
+                        }
                         for(int v=0;v<2;v++){
                             var bytes=new ByteArrayOutputStream();
                             try(var gzip=new java.util.zip.GZIPOutputStream(bytes)){
@@ -65,6 +70,8 @@ public class RemoteApiUploadIntegrationTest {
                     return null;
                 });
                 try {
+                    assertThrows(java.io.IOException.class, () -> api.readState("0",true));
+                    assertFalse(api.streaming());
                     assertEquals(1,api.readState("0",true).getInt("version"));
                     assertTrue(api.streaming());
                     assertEquals(2,api.readState("1",false).getInt("version"));

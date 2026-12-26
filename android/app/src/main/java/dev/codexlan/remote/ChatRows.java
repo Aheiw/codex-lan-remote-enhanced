@@ -3,6 +3,7 @@ package dev.codexlan.remote;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 
 /** Presentation data only; prepare off the UI thread, instantiate views on demand. */
@@ -42,9 +43,11 @@ final class ChatRows {
         return text.isEmpty()?"已同步页面上下文":displayText(text);
     }
     static String displayText(String value){
-        String clean=FILE_CITATION.matcher(value).replaceAll("");
-        clean=VISUAL_DIRECTIVE.matcher(clean).replaceAll("");
-        clean=TRAILING_VISUAL_DIRECTIVE.matcher(clean).replaceAll("");
+        String clean=value.contains(":codex-file-citation{") ? FILE_CITATION.matcher(value).replaceAll("") : value;
+        if(clean.contains("\uE200visualize")){
+            clean=VISUAL_DIRECTIVE.matcher(clean).replaceAll("");
+            clean=TRAILING_VISUAL_DIRECTIVE.matcher(clean).replaceAll("");
+        }
         if(!clean.equals(value))value=EXCESS_NEWLINES.matcher(clean).replaceAll("\n\n").trim();
         String trimmed=value.trim();
         if(!trimmed.startsWith("<send_user_message_question_reply>")||!trimmed.endsWith("</send_user_message_question_reply>"))return value;
@@ -71,6 +74,16 @@ final class ChatRows {
     static JSONArray linkFiles(JSONObject row) {
         JSONArray links = row.optJSONArray("linkFiles");
         return links != null ? links : row.optJSONArray("files");
+    }
+
+    static int visualCount(JSONObject row) {
+        JSONArray files = row.optJSONArray("files");
+        int count = 0;
+        for (int i = 0; files != null && i < files.length(); i++) {
+            JSONObject file = files.optJSONObject(i);
+            if (file != null && file.optJSONObject("visual") != null) count++;
+        }
+        return count;
     }
 
     static JSONObject linkedFile(JSONArray files, String path) {
@@ -126,11 +139,24 @@ final class ChatRows {
         }
     }
 
+    record Signature(String type, String fields, String body) {}
+
     static final class Row {
-        final String key, type, signature;
+        final String key, type;
+        final Signature signature;
         final JSONObject data;
+        // Render-worker memo only. Neither derived row references adjacent turns.
+        Row processHeader, preparedSummary;
         Row(String key, String type, JSONObject data) {
-            this.key=key; this.type=type; this.data=data; signature=type+":"+data.toString();
+            this.key=key; this.type=type; this.data=data; signature=new Signature(type,data.toString(),null);
+        }
+        // Keep the original immutable body, not another escaped copy of a long reply.
+        private Row(String key, JSONObject display, String body) throws Exception {
+            this.key=key;
+            type="message";
+            display.remove("text");
+            signature=new Signature(type,display.toString(),body);
+            data=display.put("text",body);
         }
     }
     static Row awaitingThread(JSONObject state, String selectedId) throws Exception {
@@ -189,7 +215,18 @@ final class ChatRows {
         }
         return false;
     }
+    // Render-worker only. MobileState replaces each updated turn, including
+    // same-ID edits and file updates. Never reuse rows by ID or position alone.
+    static final class History {
+        private String chat = "";
+        private IdentityHashMap<JSONObject, List<Row>> turns = new IdentityHashMap<>();
+    }
+
     static List<Row> build(JSONObject thread) throws Exception {
+        return build(thread, null);
+    }
+
+    static List<Row> build(JSONObject thread, History history) throws Exception {
         List<Row> rows=new ArrayList<>();
         String chat=thread.optString("id");
         boolean terminalStatusReady=MobileState.terminalStatusReady(thread);
@@ -203,16 +240,37 @@ final class ChatRows {
         boolean showActivity = !activeId.isEmpty();
         boolean hasTimelineSummary = false;
         JSONArray turns=thread.optJSONArray("turns");
-        if(turns==null || turns.length()==0) rows.add(new Row(chat+":welcome","welcome",new JSONObject()));
-        else for(int i=0;i<turns.length();i++) {
+        boolean empty = turns == null || turns.length() == 0;
+        if (history != null && (empty || turns.length() == 1)) {
+            history.turns.clear();
+            history = null;
+        }
+        IdentityHashMap<JSONObject, List<Row>> next = history == null ? null : new IdentityHashMap<>();
+        for(int i=0;!empty && i<turns.length();i++) {
             JSONObject turn=turns.getJSONObject(i);
+            String status=turn.optString("status"), failure=turn.optString("failureReason");
+            boolean active = !activeId.isEmpty() && activeId.equals(turn.optString("id"));
+            int distance = turns.length() - 1 - i;
+            boolean stable = history != null && distance > 0 && distance <= 50 && !active
+                && "completed".equals(status) && failure.isEmpty() && !turn.optString("id").isEmpty();
+            if (stable && chat.equals(history.chat)) {
+                List<Row> cached = history.turns.get(turn);
+                if (cached != null) {
+                    rows.addAll(cached);
+                    next.put(turn, cached);
+                    continue;
+                }
+            }
+            int start = rows.size();
             String prefix=chat+":"+turn.optString("id","turn-"+i)+":";
             boolean firstSummary = true;
             JSONArray timeline=MobileState.timeline(turn);
             int lastMessage=-1;
-            boolean active = !activeId.isEmpty() && activeId.equals(turn.optString("id"));
             int lastVisible = -1;
-            for(int j=0;j<timeline.length();j++){
+            boolean streaming = (active || !thread.has("ready") && !thread.has("activeTurnId"))
+                && "inProgress".equals(status);
+            // Attachments follow the last textual answer, even with trailing tools.
+            for(int j=timeline.length()-1;j>=0;j--){
                 JSONObject item=timeline.getJSONObject(j);
                 String type = item.optString("type");
                 if ("message".equals(type)) {
@@ -220,7 +278,8 @@ final class ChatRows {
                     else if (item.optJSONArray("files") == null || item.optJSONArray("files").length() == 0) continue;
                 }
                 if ("reasoningSummary".equals(type) && item.optString("text").trim().isEmpty()) continue;
-                lastVisible = j;
+                if (lastVisible < 0) lastVisible = j;
+                if (lastMessage >= 0) break;
             }
             for(int j=0;j<timeline.length();j++) {
                 JSONObject item=timeline.getJSONObject(j);String type=item.optString("type");
@@ -255,14 +314,12 @@ final class ChatRows {
                     rows.add(new Row(prefix+"tool:"+item.optString("id", String.valueOf(j)), "tool", tool));
                 } else if("plan".equals(type)&&!item.optString("text").trim().isEmpty()){
                     rows.add(new Row(prefix+"plan:"+item.optString("id",String.valueOf(j)),"plan",
-                        MobileState.copyFields(item).put("streaming","inProgress".equals(turn.optString("status")))));
+                        MobileState.copyFields(item).put("streaming","inProgress".equals(status))));
                 } else if(("user".equals(type)||"message".equals(type))&&(!item.optString("text").isEmpty()||item.optJSONArray("files")!=null&&item.optJSONArray("files").length()>0)) {
-                    JSONObject display=item;
-                    boolean finalFiles="completed".equals(turn.optString("status"))&&("final_answer".equals(item.optString("phase"))||j==lastMessage&&!"commentary".equals(item.optString("phase")));
+                    JSONObject display=MobileState.copyFields(item);
+                    boolean finalFiles="completed".equals(status)&&("final_answer".equals(item.optString("phase"))||j==lastMessage&&!"commentary".equals(item.optString("phase")));
                     if("message".equals(type)&&!finalFiles){
-                        display=new JSONObject();
-                        java.util.Iterator<String> keys=item.keys();
-                        while(keys.hasNext()){String key=keys.next();if(!"files".equals(key))display.put(key,item.get(key));}
+                        display.remove("files");
                         JSONArray allFiles=item.optJSONArray("files");
                         if(allFiles!=null&&allFiles.length()>0){
                             display.put("linkFiles",allFiles);
@@ -274,72 +331,72 @@ final class ChatRows {
                             if(visuals.length()>0)display.put("files",visuals);
                         }
                     }
+                    String key = prefix + item.optString("id","item-"+j);
                     if ("user".equals(type)) {
-                        display = MobileState.copyFields(item).put("threadId", chat).put("turnId", turn.optString("id"));
+                        display.put("threadId", chat).put("turnId", turn.optString("id"));
                         long timestamp = item.optLong("startedAtMs");
                         display.put("startedAtMs", timestamp > 0 ? timestamp : turn.optLong("startedAtMs"));
-                    } else if("message".equals(type)){
-                        display=MobileState.copyFields(display);
+                        rows.add(new Row(key,type,display));
+                    } else {
                         String visibleText=displayText(display.optString("text"));
-                        boolean liveReply = (active || !thread.has("ready") && !thread.has("activeTurnId"))
-                            && "inProgress".equals(turn.optString("status")) && j == lastVisible && j == lastMessage;
-                        display.put("text",visibleText).put("streaming",liveReply);
+                        boolean liveReply = streaming && j == lastVisible && j == lastMessage;
+                        display.put("streaming",liveReply);
                         JSONArray visibleFiles=display.optJSONArray("files");
                         if(visibleText.trim().isEmpty()&&(visibleFiles==null||visibleFiles.length()==0))continue;
                         if (active && j == lastVisible && (thinking || "正在回复…".equals(label))) showActivity = false;
+                        rows.add(new Row(key,display,visibleText));
                     }
-                    rows.add(new Row(prefix+item.optString("id","item-"+j),type,display));
                 }
             }
-            String status=turn.optString("status"), failure=turn.optString("failureReason");
             if("failed".equals(status)||!failure.isEmpty()||"interrupted".equals(status)||"cancelled".equals(status)){
                 if(!terminalStatusReady || active || (working && i==turns.length()-1))terminalStatusPending=true;
                 else{
                     lastHasNotice=i==turns.length()-1;
                     boolean isError="failed".equals(status)||!failure.isEmpty();
                     String reason=failure.isEmpty()?"failed":failure;
+                    String title=isError?MobileState.failureTitle(reason):"任务已停止";
                     String detail=isError?turn.optString("failureDetail"):"";
-                    if(isError&&detail.isEmpty())detail=MobileState.failureDetail(reason);
-                    rows.add(new Row(prefix+"notice","notice",new JSONObject().put("error",isError).put("title",isError?MobileState.failureTitle(reason):"任务已停止").put("detail",detail)));
-                }
-            }
-            if(i==turns.length()-1&&!"inProgress".equals(status)){
-                JSONObject usage=turn.optJSONObject("usage");
-                String summary=UsagePresentation.turnSummaryText(usage);
-                if(!summary.isEmpty()){
-                    rows.add(new Row(prefix+"turn_usage","turn_usage",new JSONObject().put("summary",summary).put("usage",usage)));
+                    rows.add(new Row(prefix+"notice","notice",new JSONObject().put("error",isError)
+                        .put("title",title).put("detail",isError&&detail.isEmpty()?title:detail)));
                 }
             }
             JSONObject metrics=turn.optJSONObject("usage");
+            if(distance==0&&!"inProgress".equals(status)){
+                String summary=UsagePresentation.turnSummaryText(metrics);
+                if(!summary.isEmpty()){
+                    rows.add(new Row(prefix+"turn_usage","turn_usage",new JSONObject().put("summary",summary).put("usage",metrics)));
+                }
+            }
             JSONArray changes=metrics==null?null:metrics.optJSONArray("modelChanges");
             if(changes!=null)for(int j=0;j<changes.length();j++){
                 JSONObject change=changes.optJSONObject(j);
                 if(change!=null&&!change.optString("from").equals(change.optString("to")))
                     rows.add(new Row(prefix+"model:"+j,"modelChange",change));
             }
+            // A subList alone would retain the whole transcript, including the live reply.
+            if (stable) next.put(turn, new ArrayList<>(rows.subList(start, rows.size())));
+        }
+        if (history != null) {
+            history.chat = chat;
+            history.turns = next;
         }
         if(!working&&!lastHasNotice&&"systemError".equals(thread.optString("runtimeStatus"))){
             if(!terminalStatusReady)terminalStatusPending=true;
             else{
-                rows.removeIf(row->row.type.equals("welcome"));
                 rows.add(new Row(chat+":runtime-error","notice",new JSONObject().put("error",true).put("title","任务已中断")));
             }
         }
         // A usable reply is already visible. History backfill must not cover it
         // with a yellow "status pending" card.
-        boolean hasVisibleReply = false;
-        for (Row row : rows) {
-            if ("message".equals(row.type) || "summaries".equals(row.type)) {
-                hasVisibleReply = true;
-                break;
-            }
-        }
-        if(terminalStatusPending && !working && !thread.optBoolean("ownerPending") && !hasVisibleReply){
-            rows.removeIf(row->row.type.equals("welcome"));
+        if(terminalStatusPending && !working && !thread.optBoolean("ownerPending")
+            && rows.stream().noneMatch(row -> "message".equals(row.type) || "summaries".equals(row.type))){
             rows.add(new Row(chat+":sync-status","notice",new JSONObject().put("error",false).put("title","任务状态待确认").put("detail","正在同步聊天状态…")));
         }
-        JSONArray confirmed=thread.optJSONArray("confirmedMessages");if(confirmed!=null)for(int i=0;i<confirmed.length();i++){JSONObject item=confirmed.getJSONObject(i);rows.removeIf(row->row.type.equals("welcome"));rows.add(new Row(chat+":sent:"+item.optString("id"),"user",item));}
-        JSONArray queued=thread.optJSONArray("queuedMessages");if(queued!=null)for(int i=0;i<queued.length();i++){JSONObject item=queued.getJSONObject(i);rows.removeIf(row->row.type.equals("welcome"));rows.add(new Row(chat+":queued:"+item.optString("id"),"user",new JSONObject().put("queuedId",item.optString("id")).put("text",item.optString("text")).put("files",item.optJSONArray("files")).put("delivery",item.optString("status").equals("outcome-unknown")?"发送状态待确认":"已排队 · 点击立即发送/编辑/撤回")));}
+        JSONArray confirmed=thread.optJSONArray("confirmedMessages");if(confirmed!=null)for(int i=0;i<confirmed.length();i++){JSONObject item=confirmed.getJSONObject(i);rows.add(new Row(chat+":sent:"+item.optString("id"),"user",item));}
+        JSONArray queued=thread.optJSONArray("queuedMessages");if(queued!=null)for(int i=0;i<queued.length();i++){JSONObject item=queued.getJSONObject(i);rows.add(new Row(chat+":queued:"+item.optString("id"),"user",new JSONObject().put("queuedId",item.optString("id")).put("text",item.optString("text")).put("files",item.optJSONArray("files")).put("delivery",item.optString("status").equals("outcome-unknown")?"发送状态待确认":"已排队 · 点击立即发送/编辑/撤回")));}
+        boolean fallbackSummary = showActivity && thinking && !hasTimelineSummary && activity != null
+            && !activity.optString("summary").trim().isEmpty();
+        if (empty && rows.isEmpty() && !fallbackSummary) rows.add(new Row(chat+":welcome","welcome",new JSONObject()));
         if (showActivity) {
             JSONObject status = new JSONObject().put("label", label);
             if (activity != null) {
@@ -347,9 +404,8 @@ final class ChatRows {
                 if (activity.optLong("startedAtMs") > 0) status.put("startedAtMs", activity.optLong("startedAtMs"));
             }
             // Older gateways sometimes send a live summary before the timeline arrives.
-            if (thinking && !hasTimelineSummary && activity != null && !activity.optString("summary").trim().isEmpty()) {
+            if (fallbackSummary) {
                 status.put("parts", new JSONArray().put(activity.optString("summary"))).put("live", true);
-                rows.removeIf(row -> row.type.equals("welcome"));
                 rows.add(new Row(chat + ":" + activeId + ":summary-initial", "summaries", status));
             } else {
                 rows.add(new Row(chat + ":activity", "activity", status));
@@ -357,7 +413,7 @@ final class ChatRows {
         }
         JSONArray approvals=thread.optJSONArray("approvals");
         JSONArray questions=thread.optJSONArray("questions");
-        if(thread.optBoolean("ready")&&!MobileState.activeTurnId(thread).isEmpty()&&questions!=null)for(int i=0;i<questions.length();i++)rows.add(new Row(chat+":question:"+questions.getJSONObject(i).optString("id"),"question",questions.getJSONObject(i)));
+        if(!activeId.isEmpty()&&questions!=null)for(int i=0;i<questions.length();i++)rows.add(new Row(chat+":question:"+questions.getJSONObject(i).optString("id"),"question",questions.getJSONObject(i)));
         if(approvals!=null)for(int i=0;i<approvals.length();i++)rows.add(new Row(chat+":approval:"+approvals.getJSONObject(i).optString("id",String.valueOf(i)),"approval",approvals.getJSONObject(i)));
         return rows;
     }

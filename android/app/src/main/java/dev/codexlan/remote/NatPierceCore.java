@@ -94,15 +94,14 @@ final class NatPierceCore {
                 }
                 out.getFD().sync();
             }
-            if(!SHA256.equals(hex(digest.digest())))throw new IOException("官方内核校验不符，未加载。请等待客户端更新适配。");
+            if(!SHA256.equals(Digests.hex(digest.digest())))throw new IOException("官方内核校验不符，未加载。请等待客户端更新适配。");
             if(!partial.renameTo(target))throw new IOException("无法保存官方内核");success=true;
         } finally {connection.disconnect();if(!success)partial.delete();}
     }
     private static String hash(File file)throws Exception{
-        MessageDigest digest=MessageDigest.getInstance("SHA-256");try(InputStream in=new FileInputStream(file)){byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1)digest.update(b,0,n);}return hex(digest.digest());
+        MessageDigest digest=MessageDigest.getInstance("SHA-256");try(InputStream in=new FileInputStream(file)){byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1)digest.update(b,0,n);}return Digests.hex(digest.digest());
     }
     private static void copy(InputStream input,OutputStream output)throws IOException{byte[] block=new byte[65536];int n;while((n=input.read(block))!=-1)output.write(block,0,n);}
-    private static String hex(byte[] bytes){StringBuilder s=new StringBuilder();for(byte b:bytes)s.append(String.format(java.util.Locale.ROOT,"%02x",b&255));return s.toString();}
     private Object invoke(String name,Class<?>[] types,Object... args)throws Exception{
         try{return app.getMethod(name,types).invoke(null,args);}catch(Throwable failure){throw new Exception("皎月连内核调用失败，请重新连接");}
     }
@@ -132,7 +131,7 @@ final class NatPierceCore {
     JSONObject login(Context context, JSONObject config, boolean force)throws Exception{
         String user=config.optString("username"),password=config.optString("password");
         if(user.trim().isEmpty()||password.isEmpty())throw new Exception("请先填写皎月连账号和密码");
-        String digest=hex(MessageDigest.getInstance("SHA-256").digest(password.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        String digest=Digests.sha256(password);
         if(force||!user.equals(account)||!digest.equals(passwordDigest)){
             if(!account.isEmpty())logout();
             long result=((Number)invoke("login",new Class<?>[]{String.class,String.class,String.class,String.class},user,password,config.optString("pcid"),"Codex LAN · "+android.os.Build.MODEL)).longValue();

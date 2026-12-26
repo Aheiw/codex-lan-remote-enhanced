@@ -81,9 +81,7 @@ final class ChatNotifications {
     void disconnected() {
         for (String tag : approvalTags) { manager.cancel(tag, 1); posted.remove(tag); } approvalTags.clear();
     }
-    void update(JSONObject previous, JSONObject current) throws Exception {
-        JSONArray alerts = MobileState.alerts(previous, current);
-        String selected = current == null ? "" : current.optString("selectedThreadId");
+    void update(JSONArray alerts, String selected) throws Exception {
         for (int i = 0; i < alerts.length(); i++) {
             JSONObject alert = alerts.getJSONObject(i);
             if ("result".equals(alert.optString("kind"))) {
@@ -106,9 +104,10 @@ final class ChatNotifications {
                 String title = completed ? "Codex 任务已完成" : "Codex 任务已停止";
                 String text = completed ? "点击查看对应聊天" : "任务已被中断，点击查看聊天";
                 if (!reason.isEmpty()) {
-                    title = "Codex · " + MobileState.failureTitle(reason);
+                    String failure = MobileState.failureTitle(reason);
+                    title = "Codex · " + failure;
                     text = alert.optString("failureDetail");
-                    if (text.isEmpty()) text = MobileState.failureDetail(reason);
+                    if (text.isEmpty()) text = failure;
                 }
                 manager.notify(tag, 1, new Notification.Builder(context, resultChannel(context)).setSmallIcon(android.R.drawable.stat_notify_chat)
                     .setContentTitle(title).setContentText(text).setStyle(new Notification.BigTextStyle().bigText(text))

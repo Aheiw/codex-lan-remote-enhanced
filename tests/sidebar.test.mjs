@@ -2,6 +2,31 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {groupThreads} from '../server/sidebar.mjs';
 import {HistoryReader,modelGroupLabels} from '../server/history-reader.mjs';
+test('manual order uses first occurrences, including zero, and remains scoped to each project', () => {
+  const state = {
+    'local-projects': {a:{id:'a'}, b:{id:'b'}},
+    'project-order':['b','a','b'], 'pinned-thread-ids':['y','x','y'],
+    'sidebar-project-thread-orders':{a:['2','1','2'],b:['4','3']},
+    'electron-persisted-atom-state':{'flat-project-sidebar-preferences-v1':{chatSortMode:'manual'}},
+  };
+  const threads = ['1','2','3','4','x','y'].map((id,i)=>({id,projectId:i<2?'a':'b'}));
+  assert.deepEqual(groupThreads(threads,state).map(t=>t.id), ['y','x','4','3','2','1']);
+  state['sidebar-project-thread-orders'].a = ['1','2'];
+  assert.deepEqual(groupThreads(threads,state).map(t=>t.id), ['y','x','4','3','1','2']);
+});
+test('native project and pin pagination retain shared legacy roots in first-match order', async () => {
+  const reader = new HistoryReader('unused', {sidebarReader:async()=>({
+    'local-projects':{a:{id:'a',rootPaths:['D:/Shared']},b:{id:'b',rootPaths:['d:/shared']}},
+    'pinned-thread-ids':['1'],
+  })});
+  reader.connect=async()=>{};
+  reader.request=async(method,params)=>{
+    if(method==='project/list')return {data:[{id:params.cursor?'p2':'p1',name:'project',roots:[{path:'D:/SHARED'}]}],nextCursor:params.cursor?null:'second'};
+    if(params.sectionId)return {data:[{id:params.cursor?'1':'2'}],nextCursor:params.cursor?null:'second'};
+    return {data:[{id:'1',projectId:'p1'},{id:'2',projectId:'p2'}]};
+  };
+  assert.deepEqual((await reader.list()).map(row=>[row.id,row.workspaceId]),[['2','b'],['1','a']]);
+});
 test('Codex++ group labels use exact slugs and reject ambiguous routes',()=>{
   const labels=modelGroupLabels({models:[{slug:'[ASP]example',codex_plus_group:'provider'},
     {slug:'auto',codex_plus_group:'自动组'},{slug:'url',codex_plus_group:'https://example.org'},

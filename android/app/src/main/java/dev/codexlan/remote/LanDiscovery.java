@@ -82,8 +82,7 @@ final class LanDiscovery {
             socket.setSoTimeout(Math.max(1, timeoutMs - elapsed));
             socket.startHandshake();
             byte[] hash=java.security.MessageDigest.getInstance("SHA-256").digest(socket.getSession().getPeerCertificates()[0].getEncoded());
-            StringBuilder fingerprint=new StringBuilder();for(byte b:hash)fingerprint.append(String.format(java.util.Locale.ROOT,"%02x",b&255));
-            return new RemoteApi(address,fingerprint.toString(),null);
+            return new RemoteApi(address,Digests.hex(hash),null);
         }
     }
 }

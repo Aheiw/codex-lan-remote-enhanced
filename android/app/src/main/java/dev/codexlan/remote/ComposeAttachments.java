@@ -152,7 +152,6 @@ final class ComposeAttachments {
     }
 
     JSONArray ids(){JSONArray result=new JSONArray();for(Item item:items)if(!item.removed&&current(item)&&!item.serverId.isEmpty())result.put(item.serverId);return result;}
-    void choose(){choose(null);}
     void choose(View anchor){
         RemoteApi api=connection.get();String chat=selectedChat.get();if(api==null||chat.isEmpty()){Toast.makeText(activity,"请先选择会话",Toast.LENGTH_LONG).show();return;}
         if(pickerPopup!=null){pickerPopup.dismiss();pickerPopup=null;}
@@ -421,7 +420,7 @@ final class ComposeAttachments {
             long size=0;
             java.security.MessageDigest digest=java.security.MessageDigest.getInstance("SHA-256");
             try(InputStream input=activity.getContentResolver().openInputStream(uri);OutputStream output=new java.security.DigestOutputStream(new FileOutputStream(file),digest)){if(input==null)throw new IOException("无法读取所选文件");byte[] block=new byte[65536];int n;while((n=input.read(block))!=-1){if(closed||item.removed||Thread.currentThread().isInterrupted())throw new InterruptedIOException();size+=n;output.write(block,0,n);}}
-            String checksum=RemoteApi.hexDigest(digest.digest());
+            String checksum=Digests.hex(digest.digest());
             String detectedExt=detectRasterExt(file);
             if(detectedExt!=null){
                 mime=mimeForExt(detectedExt);

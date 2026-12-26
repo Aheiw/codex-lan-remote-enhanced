@@ -1,6 +1,7 @@
-import {createHash} from 'node:crypto';
+import {hash} from 'node:crypto';
 
-const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0,24);
+const digest = value => hash('sha256', JSON.stringify(value), 'hex').slice(0,24);
+const emptyGoalVersion = digest(null);
 const text = (value,limit=8000) => typeof value==='string' ? value.slice(0,limit) : '';
 
 // Some desktop builds advertise plan events but provide no update_plan tool.
@@ -72,7 +73,7 @@ export function taskEvent(state,method,params) {
   }
 }
 
-export function projectTasks(state) {
+export function projectTasks(state, reports) {
   const agents=new Map();
   let plan={},compaction=state.compaction;
   for(const turn of state.turns){
@@ -83,7 +84,13 @@ export function projectTasks(state) {
         if(input)requested=input.text.slice(0,-progressRequest.length).trim().replace(/^请(?:按以下计划执行，并同步步骤进度。|根据以下修改调整当前任务，先更新实际执行计划，再继续。)\s*/,'');
       }
       if(requested&&item.type==='agentMessage'&&item.text?.includes('执行进度')){
-        const steps=readReport(item.text,item.status==='inProgress'&&turn.status==='inProgress');
+        const streaming=item.status==='inProgress'&&turn.status==='inProgress';
+        let cached=reports?.get(item);
+        if(!cached||cached.text!==item.text||cached.streaming!==streaming){
+          cached={text:item.text,streaming,steps:readReport(item.text,streaming)};
+          reports?.set(item,cached);
+        }
+        const steps=cached.steps;
         if(steps)reported={body:requested,steps};
       }
       if(item.type==='plan')plan={turnId:turn.turnId,body:item.text||'',streaming:turn.status==='inProgress',
@@ -116,7 +123,7 @@ export function projectTasks(state) {
     if(update.message)agent.result=update.message;
   }
   plan.version=digest(plan);
-  const data={goal:state.goal,goalReady:state.goal!==undefined,goalVersion:digest(state.goal??null),plan,compaction,contextPercent:state.contextPercent,
+  const data={goal:state.goal,goalReady:state.goal!==undefined,goalVersion:state.goal == null ? emptyGoalVersion : digest(state.goal),plan,compaction,contextPercent:state.contextPercent,
     agents:[...agents.values()].map(({records,...agent})=>agent)};
   return {tasks:{...data,version:digest(data)},agents};
 }

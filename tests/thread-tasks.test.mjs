@@ -12,6 +12,76 @@ import createBridge from '../integrations/codexpp-live-bridge/backend.mjs';
 
 const fresh=()=>({id:'main',requests:[],turns:[{turnId:'t',status:'inProgress',items:[]}]});
 const tasks=state=>projectTasks(state).tasks;
+test('reply compacting keeps distinct baselines and picks up in-place edits', () => {
+  const message = {type:'message',text:'first'};
+  const turn = {id:'t',timeline:[message],agentMessages:['first']};
+  const send = (value, previous, version, compact) =>
+    mobileStateWindow([{id:'main',turns:[value]}],previous,version,String(version-1),compact);
+  const frozen = Object.freeze(structuredClone(turn));
+  const first = send(frozen,null,1,true);
+  assert.equal(first.payload.threads[0].turns[0].repliesFromTimeline,1);
+  const full = send(frozen,first.baseline,2,false);
+  assert.deepEqual(full.payload.threads[0].turns[0].agentMessages,['first']);
+  const compact = send(frozen,full.baseline,3,true);
+  assert.equal(compact.payload.threads[0].turns[0].repliesFromTimeline,1);
+  const same = send(turn,compact.baseline,4,true);
+  assert.deepEqual(same.payload.threads[0].turns,[]);
+  turn.agentMessages[0] = message.text = 'changed';
+  const next = send(turn,same.baseline,5,true);
+  assert.equal(next.payload.threads[0].turns[0].timeline[0].text,'changed');
+});
+test('only a matching negotiated live reply can reuse a verified prefix', () => {
+  const prefix = '文'.repeat(8191), tail = '\u{20000}end';
+  const send = (text, previous, {chat='main', turn='t', id='a', after='1', prefixMin=8192, compact=true, status='inProgress', activeTurnId=turn, metadataOnly=false}={}) => {
+    const item = {id, type:'message', text, files:[{id:'file'}]};
+    const row = Object.freeze({id:turn, status, timeline:[item], agentMessages:[text]});
+    return mobileStateWindow([{id:chat, turns:[row],activeTurnId,metadataOnly}], previous, previous ? 2 : 1, after, compact, prefixMin);
+  };
+  const first = send(prefix + tail);
+  const row = result => result.payload.threads[0].turns[0];
+  assert.equal(row(first).timeline[0].text, prefix + tail);
+  assert.ok(!first.baseline.livePrefix.includes(prefix));
+  const same = send(prefix + tail, first.baseline);
+  assert.equal(row(same), undefined);
+  const next = row(send(prefix + tail + '!', same.baseline, {after:'2'}));
+  assert.equal(next.replyPrefix.length, prefix.length);
+  assert.equal(next.timeline[0].text, tail + '!');
+  assert.deepEqual(next.timeline[0].files, [{id:'file'}]);
+  for (const options of [{after:'0'}, {id:'other'}, {chat:'other'}, {turn:'other'}, {status:'completed'}, {prefixMin:0}, {compact:false}, {activeTurnId:''}, {metadataOnly:true}]) {
+    const full = row(send(prefix + tail + '!', first.baseline, options));
+    assert.equal(full.replyPrefix, undefined);
+    assert.equal(full.timeline[0].text, prefix + tail + '!');
+  }
+  for (const text of ['edit' + prefix + tail, 'shorter', 'a'.repeat(262145), 'x\ud800' + prefix, prefix + tail + '\ud800']) {
+    assert.equal(row(send(text, first.baseline)).timeline[0].text, text);
+  }
+  for (const length of [4095,4096,8191,8192,262143,262144]) {
+    const text = 'x'.repeat(length-1);
+    for (const prefixMin of [4096,8192]) {
+      const prior = send(text + '1', null, {prefixMin});
+      const next = row(send(text + '2', prior.baseline, {prefixMin}));
+      const expected = length >= prefixMin && length % 4096 ? length - length % 4096 : 0;
+      assert.equal(next.replyPrefix?.length ?? 0, expected);
+      assert.equal(next.timeline[0].text, (text + '2').slice(expected));
+    }
+  }
+});
+test('report cache respects edits, streaming completion and native progress', () => {
+  const state = fresh(), cache = new WeakMap();
+  const report = {type:'agentMessage',status:'inProgress',text:'执行进度\n执行中 A'};
+  state.turns[0].items.push({type:'userMessage',content:[{type:'text',text:planInstruction('test')}]},report);
+  const plan = () => projectTasks(state, cache).tasks.plan;
+  assert.equal(plan().steps,undefined);
+  state.turns[0].status = 'completed';
+  const initial = plan();
+  assert.equal(initial.steps[0].step,'A');
+  assert.equal(plan().steps,initial.steps);
+  report.text = '执行进度\n已完成 B';
+  assert.equal(plan().steps[0].step,'B');
+  assert.equal(initial.steps[0].step,'A');
+  state.progress = {turnId:'t', steps:[{step:'native',status:'completed'}]};
+  assert.deepEqual(plan(),tasks(state).plan);
+});
 test('concurrent confirmations start one turn and preserve historical proposal cards',async t=>{
   const bridge=new DesktopBridge([{id:'main'}]);
   t.after(()=>bridge.close());

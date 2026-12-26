@@ -5,10 +5,6 @@ const toolTypes = new Set(['commandExecution', 'fileChange', 'mcpToolCall', 'dyn
 export function userText(input) {
   return (Array.isArray(input) ? input : []).filter(part => ['text','input_text','inputText'].includes(part?.type) && typeof part.text === 'string').map(part => part.text).join('\n');
 }
-export function turnInput(turn) {
-  const messages = turnTimeline(turn.items || []).filter(item => item.type === 'user').map(item => item.text).filter(Boolean);
-  return messages.length ? messages.join('\n\n') : userText(turn.params?.input);
-}
 
 export function projectTurnItems(turn, { includeChangeCount = false } = {}) {
   const items = turn.items || [];
@@ -72,8 +68,8 @@ function describeChanges(row, changes, clip, limit) {
     const counts = lineCounts(change);
     row.added += counts.added;
     row.removed += counts.removed;
-    const ref = fileReference(change.path);
-    if (ref && row.files.length < 24) {
+    const ref = row.files.length < 24 && fileReference(change.path);
+    if (ref) {
       row.files.push({ ...ref, ...counts, diff: clip(change.diff, limit, row) });
     }
   }
@@ -95,8 +91,7 @@ export function turnTimeline(items = [], { detail = false } = {}) {
     if (string.length > count) row.truncated = true;
     return string.slice(0, count);
   };
-  const textContent = value => typeof value === 'string' ? value : Array.isArray(value)
-    ? value.filter(block => ['text','input_text','inputText'].includes(block?.type) && typeof block.text === 'string').map(block => block.text).join('\n') : '';
+  const textContent = value => typeof value === 'string' ? value : userText(value);
   return items.flatMap((item, index) => {
     if (!item || typeof item !== 'object') return [];
     if (item.type === 'userMessage' || item.type === 'steeringUserMessage') {

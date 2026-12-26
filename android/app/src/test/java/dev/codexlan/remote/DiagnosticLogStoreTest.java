@@ -12,6 +12,23 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class DiagnosticLogStoreTest {
+    @Test public void nestedExceptionsShareOneFrameLimitWithoutExposingMessages() throws Exception {
+        File log = File.createTempFile("codex-diagnostics", ".log");
+        try {
+            DiagnosticLogStore store = new DiagnosticLogStore(log);
+            Throwable inner = new Exception("sensitive cause");
+            Throwable outer = new Exception("sensitive failure", inner);
+            StackTraceElement[] frames = new StackTraceElement[60];
+            java.util.Arrays.fill(frames, new StackTraceElement("Example", "read", null, -1));
+            outer.setStackTrace(frames);
+            inner.setStackTrace(frames);
+            store.appendCrash(outer);
+            String text = new String(store.readAll(), StandardCharsets.UTF_8);
+            assertEquals(80, text.lines().filter(line -> line.contains("Example#read(Unknown Source)")).count());
+            assertFalse(text.contains("sensitive"));
+        } finally { log.delete(); }
+    }
+
     @Test public void obsidianLogsOnlyPredefinedFailureCodes() throws Exception {
         File log=File.createTempFile("obsidian-diagnostics",".log");
         try{

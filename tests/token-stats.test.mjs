@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { TokenStatsReader, localDateKey } from '../server/token-stats.mjs';
@@ -131,6 +131,46 @@ test('provider balances surface sanitized HTTP errors and percentage-only subscr
 function makeTempHome() {
   return mkdtempSync(path.join(tmpdir(), 'codex-token-stats-'));
 }
+
+test('partial UTF-8 rows survive incremental reads, malformed lines and missing final newline', async t => {
+  const home = makeTempHome();
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const file = path.join(home, 'events.jsonl');
+  const reader = new TokenStatsReader({codexHome:home, requestLogPath:file});
+  const row = Buffer.from(JSON.stringify({type:'session_meta', payload:{id:'测试'}, finalResponseId:'r', relayName:'测试'}));
+  const split = row.indexOf('测') + 1;
+  writeFileSync(file, 'bad\r\n');
+  appendFileSync(file, row.subarray(0, split));
+  const read = async () => {
+    await reader.syncRequestLogFile();
+    return reader.readFileIncremental(file, statSync(file));
+  };
+  assert.equal((await read()).threadId, '');
+  assert.equal(reader.responseProviders.size, 0);
+  appendFileSync(file, row.subarray(split));
+  assert.equal((await read()).threadId, '测试');
+  assert.equal(reader.responseProviders.get('r').provider, '测试');
+  appendFileSync(file, '\r\n{"type":"session_meta","payload":{"id":"next"}}\n');
+  assert.equal((await read()).threadId, 'next');
+  writeFileSync(file, '{}\n');
+  assert.equal((await read()).threadId, '');
+});
+
+test('single-thread usage reads only the matching standard rollout; daily totals still visit all', async t => {
+  const home = makeTempHome();
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const day = localDateKey(), dir = path.join(home, 'sessions', ...day.split('-'));
+  mkdirSync(dir,{recursive:true});
+  const ids = ['11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222'];
+  for (const id of ids) writeFileSync(path.join(dir,`rollout-${id}.jsonl`), JSON.stringify({
+    type:'token_usage_record',payload:{thread_id:id,turn_id:'t',response_id:id,usage:{input_tokens:10}},
+  }));
+  const reader = new TokenStatsReader({codexHome:home,requestLogPath:''});
+  assert.equal((await reader.threadSummary(ids[0],day)).total.totalTokens, 10);
+  assert.equal(reader.fileCache.size, 1);
+  assert.equal((await reader.dailySummary(day)).totalTokens, 20);
+  assert.equal(reader.fileCache.size, 2);
+});
 
 test('model switches distinguish provider changes even after failed calls with no usage', async t=>{
   const home=makeTempHome();

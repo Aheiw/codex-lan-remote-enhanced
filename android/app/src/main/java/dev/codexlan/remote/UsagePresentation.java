@@ -92,10 +92,6 @@ final class UsagePresentation {
         return prefix + compactCount(stats.optLong("totalTokens"));
     }
 
-    static String todayBadgeText(JSONObject usageResponse) {
-        return badgeText(usageResponse, SCOPE_ALL_TODAY);
-    }
-
     static String currentProvider(JSONObject usageResponse) {
         String provider = usageResponse == null ? "" : usageResponse.optString("currentProvider").trim();
         return ModelPresentation.isRouteId(provider) ? "" : provider;

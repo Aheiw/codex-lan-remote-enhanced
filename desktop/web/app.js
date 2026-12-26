@@ -41,14 +41,12 @@ function populate(config, state) {
   $('peers').value = (et.peers || []).join('\n'); $('listenPort').value = et.listenPort || 11011; $('rpcPort').value = et.rpcPort || 15899;
   $('networkSecret').placeholder = value.hasSecret ? '已加密保存；留空保留原密钥' : '填写组网密钥'; showMode();
 }
-function renderStatus(status) {
-  latest = status; const running = latest.gateway.running;
-  $('version').textContent = latest.version || '';
+let networkKey;
+function renderNetwork(config, listeners, port) {
+  const key = JSON.stringify([latest.addresses, listeners, port, config.natHost, config.lanHost, config.host]);
+  if (networkKey === key) return;
   const nat = latest.addresses.filter(row => /natpierce|皎月/i.test(row.name));
   $('natAddresses').replaceChildren(...nat.map(row => new Option(row.name,row.address)));
-  const config = latest.config || {};
-  const listeners = latest.gateway.listeners || [];
-  const port = running ? new URL(latest.gateway.address).port || 443 : config.port;
   const routes = new Map(latest.addresses.map(row => [row.address,row.name]));
   for (const ip of [...listeners,config.natHost,config.lanHost,config.host]) {
     if (ip && !routes.has(ip)) routes.set(ip,'等待网卡');
@@ -64,6 +62,17 @@ function renderStatus(status) {
     row.append(value);
     return row;
   }));
+  $('lanAddresses').replaceChildren(...latest.addresses.map(row => Object.assign(document.createElement('option'), {value:row.address, label:row.name})));
+  $('lanAdapter').replaceChildren(new Option('手动填写地址',''), ...latest.addresses.map(row => new Option(row.name+' · '+row.address, row.address)));
+  networkKey = key;
+}
+function renderStatus(status) {
+  const previous = latest?.events;
+  latest = status; const running = latest.gateway.running;
+  $('version').textContent = latest.version || '';
+  const config = latest.config || {};
+  const listeners = latest.gateway.listeners || [];
+  renderNetwork(config, listeners, running ? new URL(latest.gateway.address).port || 443 : config.port);
   $('badge').textContent = running ? `已监听 ${listeners.length} 条线路` : '尚未启动'; $('activeMode').textContent = running ? '当前启用 · ' + modeName(latest.gateway.mode || latest.config?.mode) : '当前连接'; $('address').textContent = latest.gateway.address || '尚未启动';
   $('desktopStatus').textContent = running ? window.codexLanChatStatus(latest.gateway.chats) : '选择连接方式，保存并启用';
   if (!running && ['starting','waiting'].includes(latest.recovery?.state)) {
@@ -84,12 +93,17 @@ function renderStatus(status) {
     $('desktopStatus').textContent=et.lastError+(retryAt?' · 下次重试 '+new Date(retryAt).toLocaleTimeString():'');
   }
   if (!initialized) { populate(latest.config, latest); initialized = true; }
-  $('lanAddresses').replaceChildren(...latest.addresses.map(row => { const option = document.createElement('option'); option.value = row.address; option.label = row.name; return option; }));
-  const adapterOptions = [Object.assign(document.createElement('option'), {value:'',textContent:'手动填写地址'}), ...latest.addresses.map(row => Object.assign(document.createElement('option'), {value:row.address,textContent:row.name+' · '+row.address}))];
-  $('lanAdapter').replaceChildren(...adapterOptions); $('lanAdapter').value = latest.addresses.some(row=>row.address === $('lanIp').value) ? $('lanIp').value : '';
+  $('lanAdapter').value = latest.addresses.some(row=>row.address === $('lanIp').value) ? $('lanIp').value : '';
   renderDevices(latest.gateway.devices);
   updatePairButton();
-  $('events').replaceChildren(...latest.events.slice().reverse().map(event => { const row = document.createElement('div'); row.className = 'event'; row.textContent = new Date(event.at).toLocaleTimeString() + ' · ' + event.message; return row; }));
+  if (previous?.length !== latest.events.length || latest.events.some(({at,message}, i) => at !== previous[i].at || message !== previous[i].message)) {
+    $('events').replaceChildren(...latest.events.slice().reverse().map(event => {
+      const row = document.createElement('div');
+      row.className = 'event';
+      row.textContent = new Date(event.at).toLocaleTimeString() + ' · ' + event.message;
+      return row;
+    }));
+  }
 }
 function renderDevices(devices) {
   const container = $('devices');

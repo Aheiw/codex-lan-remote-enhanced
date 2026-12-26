@@ -9,6 +9,17 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 public class ModelPresentationTest {
+    @Test public void popupRefreshesOnProviderChangesEvenWhenCurrentSettingsStayTheSame() throws Exception {
+        JSONArray current = new JSONArray().put(new JSONObject().put("model", "one").put("displayName", "First"));
+        JSONArray updated = new JSONArray(current.toString());
+        assertEquals(true, ModelPresentation.sameCatalog(current, updated));
+        updated.getJSONObject(0).put("displayName", "Renamed");
+        assertEquals(false, ModelPresentation.sameCatalog(current, updated));
+        updated = new JSONArray(current.toString()).put(new JSONObject().put("model", "two"));
+        assertEquals(false, ModelPresentation.sameCatalog(current, updated));
+        assertEquals(false, ModelPresentation.sameCatalog(updated, current));
+    }
+
     @Test public void currentModelMatchesByIdInsteadOfFallingBackToTheFirstRow() throws Exception {
         JSONObject first = new JSONObject().put("model", "gemini-auto");
         JSONObject current = new JSONObject().put("model", "astra-apifuili");

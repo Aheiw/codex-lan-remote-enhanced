@@ -48,6 +48,11 @@ final class ModelPresentation {
             && value(left, "serviceTier").equals(value(right, "serviceTier"));
     }
 
+    static boolean sameCatalog(org.json.JSONArray left, org.json.JSONArray right) {
+        return left == right || (left != null && right != null && left.length() == right.length()
+            && left.toString().equals(right.toString()));
+    }
+
     private static String value(org.json.JSONObject object, String key) {
         return object == null ? "" : object.optString(key).trim();
     }

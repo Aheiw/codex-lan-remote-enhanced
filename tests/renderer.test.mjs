@@ -245,6 +245,41 @@ test('SVG picture preview uses a decodable data URL and signals the loaded image
   assert.equal(frame.childNodes[1], link);
   assert.equal(ready.length, 1);
   assert.deepEqual(ready[0], [path, 0]);
+  sandbox.CodexRich.showPicture(path, 0, 'image/svg+xml', Buffer.from(svg).toString('base64'));
+  assert.equal(images.length, 1);
+  assert.equal(parent.childNodes[0], frame);
+});
+
+test('HTML preview recovery retries only failed adjacent images on return to the foreground', () => {
+  const origin = 'https://appassets.androidplatform.net';
+  const retried = [];
+  const image = (src, complete, naturalWidth) => ({
+    complete, naturalWidth, get src() { return src; }, set src(value) { retried.push(value); },
+  });
+  const images = [
+    image(origin+'/chart.svg', true, 0), image(origin+'/visible.png', true, 12),
+    image(origin+'/loading.png', false, 0), image('https://example.org/image.png', true, 0),
+  ];
+  let visibilityChanged;
+  const document = {
+    readyState:'loading', hidden:true, documentElement:{dataset:{},style:{}},
+    querySelector:()=>null,
+    getElementById:()=>({querySelectorAll:()=>images}),
+    addEventListener(type, callback) { if (type === 'visibilitychange') visibilityChanged = callback; },
+  };
+  const sandbox = vm.createContext({document, location:{origin}, window:{addEventListener(){},requestAnimationFrame:()=>1}});
+  vm.runInContext(fs.readFileSync(new URL('../android/app/src/main/assets/visualize/visualize-host.js',import.meta.url),'utf8'),sandbox);
+  assert.equal(sandbox.window.matchMedia('(prefers-color-scheme: light)').matches,true);
+  assert.equal(sandbox.window.matchMedia('(prefers-color-scheme: dark)').matches,false);
+  assert.equal(sandbox.window.matchMedia('print').dispatchEvent({}),false);
+  visibilityChanged();
+  assert.deepEqual(retried, []);
+  document.hidden = false;
+  visibilityChanged();
+  assert.deepEqual(retried, [origin+'/chart.svg']);
+  images[0].naturalWidth = 10;
+  sandbox.window.restoreCodexVisual();
+  assert.deepEqual(retried, [origin+'/chart.svg']);
 });
 
 test('display math only enables horizontal scrolling when overflowing and unwraps standalone paragraphs', () => {

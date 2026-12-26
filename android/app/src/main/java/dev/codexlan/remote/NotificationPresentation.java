@@ -52,10 +52,6 @@ final class NotificationPresentation {
         };
     }
 
-    static String appStatus(boolean enabled) {
-        return enabled ? "已开启" : "已关闭";
-    }
-
     static String channelStatus(boolean appEnabled, boolean exists, int importance) {
         if (!appEnabled) return "应用通知已关闭";
         if (!exists) return "尚未创建";

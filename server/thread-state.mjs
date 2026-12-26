@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+
 // Applies the desktop's observed Immer-style JSON patches with array paths.
 // A gap requires a fresh snapshot; callers must not silently apply later patches.
 export class ThreadState {
@@ -7,7 +9,18 @@ export class ThreadState {
     if (!Number.isSafeInteger(change.revision) || change.revision < 0) throw new Error('Invalid state revision');
     if (change.type === 'snapshot') {
       if (!change.conversationState || typeof change.conversationState !== 'object') throw new Error('Invalid snapshot');
-      this.state = structuredClone(change.conversationState);
+      const source = change.conversationState;
+      const prior = this.state;
+      // Native events mutate one window in place and publish it in full. Compare
+      // against our independent copy: neither an ID nor a completed status proves
+      // a turn is unchanged after a desktop edit or late tool result.
+      if (source.canonicalWindow && prior?.canonicalWindow && source.id === prior.id &&
+          Array.isArray(source.turns) && source.turns.length > 1 && Array.isArray(prior.turns)) {
+        const next = structuredClone({ ...source, turns: [] });
+        next.turns = source.turns.map((turn, i) =>
+          isDeepStrictEqual(turn, prior.turns[i]) ? prior.turns[i] : structuredClone(turn));
+        this.state = next;
+      } else this.state = structuredClone(source);
       this.revision = change.revision;
       return this.state;
     }

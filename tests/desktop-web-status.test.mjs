@@ -63,9 +63,11 @@ test('desktop status refresh ignores an older failure after a newer success', as
   assert.deepEqual(applied, ['new status']);
 });
 
-test('desktop device polling reuses rows and keeps keyboard focus on the revoke action', async () => {
+test('desktop device polling reuses rows and keeps keyboard focus on the revoke action', async t => {
+  let created = 0;
   class Element {
     constructor(tagName, ownerDocument) {
+      created++;
       this.tagName = tagName;
       this.ownerDocument = ownerDocument;
       this.children = [];
@@ -143,11 +145,11 @@ test('desktop device polling reuses rows and keeps keyboard focus on the revoke 
 
   const status = devices => ({
     version: 'test',
-    addresses: [],
+    addresses: [{name:'LAN',address:'127.0.0.1'}, {name:'NatPierce',address:'192.0.2.2'}],
     config: { mode: 'existing', host: '127.0.0.1', port: 9443, profiles: {}, threads: [], easytier: {} },
     gateway: { running: false, devices, listeners: [], chats: [], events: [] },
     easytier: { state: 'stopped', version: 'test' },
-    events: [],
+    events: Array.from({length: 30}, (_, i) => ({ at: 1000 * i, message: 'event ' + i })),
   });
   const responses = [
     status([{ id: 'phone-1', name: '测试手机', recentlyOnline: true }]),
@@ -187,6 +189,7 @@ test('desktop device polling reuses rows and keeps keyboard focus on the revoke 
   const revokeButton = row.children[1];
   revokeButton.focus();
 
+  const before = created;
   poll();
   while (requests < 2) await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
@@ -196,6 +199,19 @@ test('desktop device polling reuses rows and keeps keyboard focus on the revoke 
   assert.equal(row.children[1], revokeButton);
   assert.equal(document.activeElement, revokeButton);
   assert.equal(row.children[0].children[1].textContent, '已授权');
+  t.diagnostic(`new nodes on unchanged routes/events: ${created - before}`);
+  assert.equal(created - before, 0);
+
+  const changed = status([]);
+  changed.addresses[0].name = 'Updated LAN';
+  changed.gateway.listeners = ['127.0.0.1'];
+  changed.events[29].message = 'updated event';
+  responses.push(changed);
+  poll();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(document.getElementById('events').firstChild.textContent, /updated event/);
+  assert.equal(document.getElementById('routes').firstChild.className, 'listening');
+  assert.match(document.getElementById('lanAdapter').children[1].textContent, /Updated LAN/);
 });
 
 test('gateway runtime keeps live sync diagnostics in its public chat projection', () => {

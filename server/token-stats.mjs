@@ -1,5 +1,6 @@
 import { mkdir, open, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
+import { StringDecoder } from 'node:string_decoder';
 import path from 'node:path';
 
 const MAX_CACHE_FILES = 128;
@@ -71,6 +72,13 @@ function normalizeUsageNumbers(raw = {}) {
   return { input, cached, cacheWrite, output, reasoning, total };
 }
 
+function emptyBucket() {
+  return {
+    totalTokens: 0, inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0,
+    outputTokens: 0, reasoningOutputTokens: 0, calls: 0,
+  };
+}
+
 function addBucket(target, delta) {
   target.inputTokens += delta.input;
   target.cachedInputTokens += Math.min(delta.cached, delta.input);
@@ -88,10 +96,39 @@ function finalizeBucket(bucket) {
   return { ...bucket, cacheHitPercent };
 }
 
+// Both streams can end inside a JSON row or even inside one UTF-8 character.
+// Keep the decoder with the byte cursor; never retain a full log in memory.
+async function readJsonRows(filePath, cursor, info, accept) {
+  const parse = line => {
+    let row;
+    try { row = JSON.parse(line); } catch { return false; }
+    if (row && typeof row === 'object') accept(row);
+    return true;
+  };
+  const handle = await open(filePath, 'r');
+  try {
+    const decoder = cursor.decoder ??= new StringDecoder('utf8');
+    const buffer = Buffer.allocUnsafe(Math.min(MAX_READ_BYTES, info.size - cursor.size));
+    while (cursor.size < info.size) {
+      const limit = Math.min(buffer.length, info.size - cursor.size);
+      const { bytesRead } = await handle.read(buffer, 0, limit, cursor.size);
+      if (!bytesRead) break;
+      const text = (cursor.remainder || '') + decoder.write(buffer.subarray(0, bytesRead));
+      let start = 0;
+      for (let end; (end = text.indexOf('\n', start)) !== -1; start = end + 1) {
+        if (end !== start) parse(text.slice(start, end));
+      }
+      cursor.remainder = text.slice(start);
+      cursor.size += bytesRead;
+    }
+    const tail = cursor.remainder?.trim();
+    if (tail?.endsWith('}') && parse(tail)) cursor.remainder = '';
+    cursor.mtimeMs = info.mtimeMs;
+  } finally { await handle.close(); }
+}
+
 function createEmptyFileState() {
   return {
-    offset: 0,
-    remainder: '',
     threadId: '',
     sessionProvider: '',
     activeProviderPrefix: '',
@@ -128,6 +165,7 @@ function getOrCreateTurn(state, turnId) {
       completedAtMs: null,
     };
     state.turns.set(turnId, turn);
+    state.lastTurn = turn;
   }
   return turn;
 }
@@ -159,10 +197,7 @@ function selectModel(state, model, anchor) {
   state.selection = model;
 }
 
-function processRolloutLine(state, line) {
-  let row;
-  try { row = JSON.parse(line); } catch { return; }
-  if (!row || typeof row !== 'object') return;
+function processRolloutRow(state, row) {
   const tsMs = Date.parse(row.timestamp) || Date.now();
   const payload = row.payload || {};
 
@@ -219,7 +254,7 @@ function processRolloutLine(state, line) {
       const info = payload.info || {};
       const limit = Number(info.model_context_window);
       if (Number.isFinite(limit) && limit > 0) state.contextLimit = limit;
-      const lastTurn = [...state.turns.values()].at(-1);
+      const lastTurn = state.lastTurn;
       if (lastTurn) {
         if (Number.isFinite(limit) && limit > 0) lastTurn.contextLimit = limit;
         const lastUsage = info.last_token_usage;
@@ -369,12 +404,11 @@ export class TokenStatsReader {
     this.providerCachePath = providerCachePath || '';
     this.fileCache = new Map();
     this.threadFileMap = new Map();
-    this.indexScannedAt = 0;
     this.dailyCache = new Map();
     this.responseProviders = new Map();
     this.lastRoutes = new Map();
     this.reads = new Map();
-    this.requestLogState = { size: 0, mtimeMs: 0, remainder: '' };
+    this.requestLogState = { size: 0, mtimeMs: 0 };
     this.providerCacheLoaded = false;
     this.providerCacheDirty = false;
     this.providerCacheSaving = Promise.resolve();
@@ -466,46 +500,8 @@ export class TokenStatsReader {
     if (info.size === this.requestLogState.size && info.mtimeMs === this.requestLogState.mtimeMs) {
       return;
     }
-    if (info.size < this.requestLogState.size) {
-      this.requestLogState = { size: 0, mtimeMs: 0, remainder: '' };
-    }
-    const handle = await open(this.requestLogPath, 'r');
-    const parsedEntries = [];
-    try {
-      let offset = this.requestLogState.size;
-      while (offset < info.size) {
-        const chunkSize = Math.min(MAX_READ_BYTES, info.size - offset);
-        const buffer = Buffer.allocUnsafe(chunkSize);
-        const { bytesRead } = await handle.read(buffer, 0, chunkSize, offset);
-        if (bytesRead <= 0) break;
-        offset += bytesRead;
-        const text = this.requestLogState.remainder + buffer.subarray(0, bytesRead).toString('utf8');
-        const lines = text.split(/\r?\n/);
-        this.requestLogState.remainder = lines.pop() ?? '';
-        for (const line of lines) {
-          if (!line) continue;
-          try {
-            const row = JSON.parse(line);
-            if (row && typeof row === 'object') parsedEntries.push(row);
-          } catch { /* Ignore partial or malformed line. */ }
-        }
-      }
-      if (this.requestLogState.remainder) {
-        const trimmed = this.requestLogState.remainder.trim();
-        if (trimmed.endsWith('}')) {
-          try {
-            const row = JSON.parse(trimmed);
-            if (row && typeof row === 'object') parsedEntries.push(row);
-            this.requestLogState.remainder = '';
-          } catch { /* Wait for complete line. */ }
-        }
-      }
-    } finally {
-      await handle.close();
-    }
-    this.requestLogState.size = info.size;
-    this.requestLogState.mtimeMs = info.mtimeMs;
-    this.ingestRequestLogEntries(parsedEntries);
+    if (info.size <= this.requestLogState.size) this.requestLogState = { size: 0 };
+    await readJsonRows(this.requestLogPath, this.requestLogState, info, row => this.ingestRequestLogEntries([row]));
   }
 
   async syncRequestLogSources() {
@@ -547,41 +543,11 @@ export class TokenStatsReader {
     if (cached && cached.size === info.size && cached.mtimeMs === info.mtimeMs) {
       return cached.state;
     }
-    if (!cached || info.size < cached.size) {
+    if (!cached || info.size <= cached.size) {
       cached = { size: 0, mtimeMs: 0, state: createEmptyFileState() };
     }
     const state = cached.state;
-    const handle = await open(filePath, 'r');
-    try {
-      let offset = cached.size;
-      while (offset < info.size) {
-        const chunkSize = Math.min(MAX_READ_BYTES, info.size - offset);
-        const buffer = Buffer.allocUnsafe(chunkSize);
-        const { bytesRead } = await handle.read(buffer, 0, chunkSize, offset);
-        if (bytesRead <= 0) break;
-        offset += bytesRead;
-        const text = state.remainder + buffer.subarray(0, bytesRead).toString('utf8');
-        const lines = text.split(/\r?\n/);
-        state.remainder = lines.pop() ?? '';
-        for (const line of lines) {
-          if (line) processRolloutLine(state, line);
-        }
-      }
-      if (state.remainder) {
-        const trimmed = state.remainder.trim();
-        if (trimmed.endsWith('}')) {
-          try {
-            JSON.parse(trimmed);
-            processRolloutLine(state, trimmed);
-            state.remainder = '';
-          } catch { /* Wait for full line on next write. */ }
-        }
-      }
-    } finally {
-      await handle.close();
-    }
-    cached.size = info.size;
-    cached.mtimeMs = info.mtimeMs;
+    await readJsonRows(filePath, cached, info, row => processRolloutRow(state, row));
     this.fileCache.delete(filePath);
     this.fileCache.set(filePath, cached);
     if (state.threadId) this.threadFileMap.set(state.threadId, filePath);
@@ -592,9 +558,9 @@ export class TokenStatsReader {
     return state;
   }
 
-  async scanRecentSessionFiles(targetDate = localDateKey(), force = false) {
+  async scanRecentSessionFiles(targetDate = localDateKey(), wantedThread) {
     const sessionsRoot = path.join(this.home(), 'sessions');
-    const [year, month, day] = targetDate.split('-');
+    const targetDir = path.join(sessionsRoot, ...targetDate.split('-'));
     const targetDayMs = new Date(`${targetDate}T00:00:00`).getTime();
     const candidates = new Set();
 
@@ -603,9 +569,6 @@ export class TokenStatsReader {
     const checkDates = new Set([targetDate]);
     for (let offset = -1; offset >= -7; offset--) {
       checkDates.add(localDateKey(targetDayMs + offset * 86400000));
-    }
-    if (force || Date.now() - this.indexScannedAt > 15000) {
-      this.indexScannedAt = Date.now();
     }
     for (const dateKey of checkDates) {
       const [y, m, d] = dateKey.split('-');
@@ -621,17 +584,21 @@ export class TokenStatsReader {
           this.threadFileMap.set(idMatch[1], full);
         }
       }
+      // A standard rollout filename already identifies its thread. Only daily
+      // totals and legacy filenames require parsing unrelated session bodies.
+      if (wantedThread && this.threadFileMap.has(wantedThread)) return [];
     }
     const states = [];
     for (const full of candidates) {
       let info;
       try { info = await stat(full); } catch { continue; }
       // Skip older-day files not modified since targetDate midnight unless already cached.
-      if (!full.includes(path.join(year, month, day)) && info.mtimeMs < targetDayMs && !this.fileCache.has(full)) {
+      if (path.dirname(full) !== targetDir && info.mtimeMs < targetDayMs && !this.fileCache.has(full)) {
         continue;
       }
       try {
         states.push(await this.readFileIncremental(full, info));
+        if (wantedThread && this.threadFileMap.has(wantedThread)) break;
       } catch { /* Ignore unreadable concurrent file. */ }
     }
     return states;
@@ -641,7 +608,7 @@ export class TokenStatsReader {
     if (!threadId) return null;
     const known = this.threadFileMap.get(threadId);
     if (known) return known;
-    await this.scanRecentSessionFiles(localDateKey(), true);
+    await this.scanRecentSessionFiles(localDateKey(), threadId);
     if (this.threadFileMap.has(threadId)) return this.threadFileMap.get(threadId);
     const sessionsRoot = path.join(this.home(), 'sessions');
     let years;
@@ -678,9 +645,7 @@ export class TokenStatsReader {
     const state = await this.readFileIncremental(filePath, info);
     const recentLogs = recentLogsAll.filter(entry => String(entry?.threadId || '') === threadId);
     const result = new Map();
-    const turns = [...state.turns.values()];
-    const lastTurnId = turns.at(-1)?.turnId;
-    for (const turn of turns) {
+    for (const turn of state.turns.values()) {
       let resolvedTurn = turn;
       if (turn.autoRouted && turn.lastResponseId) {
         const hit = this.responseProviders.get(turn.lastResponseId);
@@ -688,7 +653,7 @@ export class TokenStatsReader {
           resolvedTurn = { ...turn, provider: hit.provider, model: hit.model || turn.model };
         }
       }
-      const samples = turn.turnId === lastTurnId
+      const samples = turn === state.lastTurn
         ? recentLogs.filter(entry => {
             if (!turn.startedAtMs) return true;
             const entryMs = Date.parse(entry.timestamp || '') || Number(entry.startedAtMs) || 0;
@@ -703,38 +668,19 @@ export class TokenStatsReader {
   }
 
   summarizeStates(states, targetDate = null) {
-    const summary = {
-      ...(targetDate ? { date: targetDate } : {}),
-      totalTokens: 0,
-      inputTokens: 0,
-      cachedInputTokens: 0,
-      cacheWriteInputTokens: 0,
-      outputTokens: 0,
-      reasoningOutputTokens: 0,
-      calls: 0,
-    };
+    const summary = emptyBucket();
+    if (targetDate) summary.date = targetDate;
     const providerMap = new Map();
 
     for (const state of states) {
       if (!state?.records) continue;
       for (const rawRec of state.records) {
+        if (targetDate && rawRec.dateKey !== targetDate) continue;
         const rec = this.resolveRecord(rawRec);
-        if (targetDate && rec.dateKey !== targetDate) continue;
         addBucket(summary, rec);
         let pGroup = providerMap.get(rec.provider);
         if (!pGroup) {
-          pGroup = {
-            provider: rec.provider,
-            autoRouted: rec.autoRouted,
-            totalTokens: 0,
-            inputTokens: 0,
-            cachedInputTokens: 0,
-            cacheWriteInputTokens: 0,
-            outputTokens: 0,
-            reasoningOutputTokens: 0,
-            calls: 0,
-            models: new Map(),
-          };
+          pGroup = { provider: rec.provider, autoRouted: rec.autoRouted, ...emptyBucket(), models: new Map() };
           providerMap.set(rec.provider, pGroup);
         } else if (!rec.autoRouted) {
           pGroup.autoRouted = false;
@@ -742,16 +688,7 @@ export class TokenStatsReader {
         addBucket(pGroup, rec);
         let mGroup = pGroup.models.get(rec.model);
         if (!mGroup) {
-          mGroup = {
-            model: rec.model,
-            totalTokens: 0,
-            inputTokens: 0,
-            cachedInputTokens: 0,
-            cacheWriteInputTokens: 0,
-            outputTokens: 0,
-            reasoningOutputTokens: 0,
-            calls: 0,
-          };
+          mGroup = { model: rec.model, ...emptyBucket() };
           pGroup.models.set(rec.model, mGroup);
         }
         addBucket(mGroup, rec);
@@ -759,19 +696,9 @@ export class TokenStatsReader {
     }
 
     const providers = [...providerMap.values()]
-      .map(p => ({
-        ...finalizeBucket({
-          provider: p.provider,
-          autoRouted: p.autoRouted,
-          totalTokens: p.totalTokens,
-          inputTokens: p.inputTokens,
-          cachedInputTokens: p.cachedInputTokens,
-          cacheWriteInputTokens: p.cacheWriteInputTokens,
-          outputTokens: p.outputTokens,
-          reasoningOutputTokens: p.reasoningOutputTokens,
-          calls: p.calls,
-        }),
-        models: [...p.models.values()]
+      .map(({ models, ...provider }) => ({
+        ...finalizeBucket(provider),
+        models: [...models.values()]
           .map(finalizeBucket)
           .sort((a, b) => b.totalTokens - a.totalTokens),
       }))
@@ -783,27 +710,11 @@ export class TokenStatsReader {
   async threadSummary(threadId, dateStr = localDateKey()) {
     await this.syncRequestLogSources();
     const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || '')) ? dateStr : localDateKey();
-    if (!threadId) {
+    const filePath = threadId && await this.findThreadFile(threadId);
+    const info = filePath && await stat(filePath).catch(() => null);
+    if (!info) {
       return {
-        threadId: '',
-        date: targetDate,
-        today: this.summarizeStates([], targetDate),
-        total: this.summarizeStates([], null),
-      };
-    }
-    const filePath = await this.findThreadFile(threadId);
-    if (!filePath) {
-      return {
-        threadId,
-        date: targetDate,
-        today: this.summarizeStates([], targetDate),
-        total: this.summarizeStates([], null),
-      };
-    }
-    let info;
-    try { info = await stat(filePath); } catch {
-      return {
-        threadId,
+        threadId: threadId || '',
         date: targetDate,
         today: this.summarizeStates([], targetDate),
         total: this.summarizeStates([], null),

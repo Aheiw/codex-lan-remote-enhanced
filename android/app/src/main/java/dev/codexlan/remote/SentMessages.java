@@ -33,6 +33,8 @@ final class SentMessages {
         while(iterator.hasNext()){Pending row=iterator.next();String found=null;for(Map.Entry<String,String> entry:canonical.entrySet())if(!row.before.contains(entry.getKey())&&!consumed.contains(entry.getKey())&&row.text.trim().equals(entry.getValue())){found=entry.getKey();break;}
             if(found!=null){consumed.add(found);iterator.remove();}else visible.put(new JSONObject().put("id",row.id).put("text",row.text).put("files",row.files));
         }
-        consumed.retainAll(canonical.keySet());if(rows.isEmpty())pending.remove(chat);JSONObject copy=new JSONObject();Iterator<String> keys=thread.keys();while(keys.hasNext()){String key=keys.next();copy.put(key,thread.get(key));}copy.put("confirmedMessages",visible);return copy;
+        consumed.retainAll(canonical.keySet());
+        if(rows.isEmpty())pending.remove(chat);
+        return MobileState.copyFields(thread).put("confirmedMessages",visible);
     }
 }

@@ -97,22 +97,43 @@
     try{path=decodeURIComponent(target);}catch{return;}
     if(/^[\\/]{2}|[\x00-\x1f]/.test(path))return;
     if(/^[a-z][\w+.-]*:/i.test(path)&&! /^(?:[a-z]:[\\/]|file:\/\/\/)/i.test(path))return;
-    const revision=version;
     link.setAttribute('href','#');
     if (image && /\.(svg|png|jpe?g|gif|webp|bmp)$/i.test(path)) link.dataset.picture = path;
     else link.className = 'chat-file';
     link.addEventListener('click',event=>{
       event.preventDefault();
       event.stopPropagation();
-      root.CodexNative.openChatFile(path,revision);
+      if (link.isConnected) root.CodexNative.openChatFile(path,version);
     });
   }
   function loadPictures(content) {
     const paths = new Set();
     for (const link of content.querySelectorAll('a[data-picture]')) {
-      paths.add(link.dataset.picture);
+      if (link.classList.contains('chat-picture')) {
+        root.CodexNative?.pictureReady?.(link.dataset.picture,version);
+      } else {
+        paths.add(link.dataset.picture);
+      }
     }
     for (const path of paths) root.CodexNative?.loadPicture?.(path, version);
+  }
+  function restorePictures(content, fragment) {
+    const frames = new Map();
+    for (const link of content.querySelectorAll('a.chat-picture[data-picture]')) {
+      const frame = link.closest('.picture-frame');
+      if (!frame) continue;
+      const path = link.dataset.picture;
+      if (!frames.has(path)) frames.set(path, []);
+      frames.get(path).push(frame);
+    }
+    if (!frames.size) return;
+    for (const link of fragment.querySelectorAll('a[data-picture]')) {
+      const frame = frames.get(link.dataset.picture)?.shift();
+      if (frame) {
+        frame.hidden = false;
+        link.replaceWith(frame);
+      }
+    }
   }
   function pictureControls(link, svg) {
     const frame = document.createElement('span');
@@ -158,13 +179,12 @@
         url = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
       } catch { return; }
     }
-    if (svg) url = 'data:' + 'image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
     for (const link of document.querySelectorAll('#content a[data-picture]')) {
-      if (link.dataset.picture !== path) continue;
+      if (link.dataset.picture !== path || link.className === 'chat-picture') continue;
       const img = document.createElement('img');
       img.alt = link.textContent.replace(/^查看图片：/, '');
       img.onload = () => {
-        if (revision !== version || !link.isConnected) return;
+        if (revision !== version || !link.isConnected || link.className === 'chat-picture') return;
         link.replaceChildren(img);
         link.className = 'chat-picture';
         pictureControls(link, svg);
@@ -241,6 +261,14 @@
     }
   }
   let version=0,lastHeight=-1,lastVersion=-1;
+  let fileScope = null, canLoadPictures = false;
+  function restore() {
+    const content = document.getElementById('content');
+    if (!content || document.hidden) return;
+    if (canLoadPictures) loadPictures(content);
+    lastHeight = -1;
+    notifyHeight();
+  }
   function copyBody() {
     flushPendingRender();
     root.CodexStream?.finish?.();
@@ -252,7 +280,7 @@
     root.CodexNative?.messageTapped?.(version);
   });
   function notifyHeight(){const el=document.getElementById('content');if(!el)return;syncMathScroll(el);const height=Math.max(1,Math.ceil(el.getBoundingClientRect().height));if(height===lastHeight&&version===lastVersion)return;lastHeight=height;lastVersion=version;root.CodexNative?.heightChanged(height,version);}
-  function renderUpdate(source,dark,revision,preview,streaming,fullscreen=false,restored=false) {
+  function renderUpdate(source,dark,revision,preview,streaming,fullscreen=false,restored=false,scope=0) {
     document.documentElement.dataset.fullscreen = String(fullscreen);
     version=revision||0;document.documentElement.dataset.theme=dark?'dark':'light';
     document.documentElement.dataset.preview=preview?'true':'false';
@@ -286,10 +314,30 @@
       }
       unwrapDisplayMath(fragment);
       for(const table of [...fragment.querySelectorAll('table')]){const wrap=document.createElement('div');wrap.className='wide';table.replaceWith(wrap);wrap.append(table);}
+      const diagrams = new Map();
+      for (const block of content.querySelectorAll('.visual-block')) {
+        if (!diagrams.has(block.diagramKey)) diagrams.set(block.diagramKey, []);
+        diagrams.get(block.diagramKey).push(block);
+      }
       for(const pre of [...fragment.querySelectorAll('pre')]){
         const code=pre.querySelector('code');if(!code)continue;
         const raw=code.textContent,language=(/language-([^\s]+)/.exec(code.className)||[])[1]||'';
-        if(['rawsvg','svg','mermaid'].includes(language)&&root.CodexVisual){const slot=document.createComment('diagram');pre.replaceWith(slot);slot.replaceWith(root.CodexVisual.create(raw,language==='rawsvg'?'svg':language,pre,button('复制源码',raw),notifyHeight,language==='rawsvg'));continue;}
+        if (['rawsvg','svg','mermaid'].includes(language) && root.CodexVisual) {
+          const key = language + ':' + raw;
+          const existing = diagrams.get(key)?.shift();
+          if (existing) {
+            existing.hidden = false;
+            pre.replaceWith(existing);
+          } else {
+            const slot = document.createComment('diagram');
+            pre.replaceWith(slot);
+            const block = root.CodexVisual.create(raw, language === 'rawsvg' ? 'svg' : language,
+              pre, button('复制源码',raw), notifyHeight, language === 'rawsvg');
+            block.diagramKey = key;
+            slot.replaceWith(block);
+          }
+          continue;
+        }
         if(raw.length<=30000&&language&&root.hljs?.getLanguage(language)){
           const hKey=language+'\0'+raw;let highlighted=cacheGet(hljsCache,hKey);
           if(highlighted===undefined)try{highlighted=root.hljs.highlight(raw,{language,ignoreIllegals:true}).value;cacheSet(hljsCache,hKey,highlighted,64);}catch{}
@@ -297,8 +345,11 @@
         }
         const wrap=document.createElement('section');wrap.className='code-block';const bar=document.createElement('div');bar.className='code-bar';const label=document.createElement('span');label.textContent=language||'代码';bar.append(label,button('复制',raw));pre.replaceWith(wrap);wrap.append(bar,pre);
       }
+      if (fileScope === scope) restorePictures(content, fragment);
+      fileScope = scope;
+      canLoadPictures = !streaming && !preview;
       content.replaceChildren(fragment);
-      if (!streaming && !preview) loadPictures(content);
+      if (canLoadPictures) loadPictures(content);
       if (preview && !fullscreen) {
         const tools=document.createElement('div');tools.className='message-copy';
         tools.append(button('复制正文',()=>{flushPendingRender();root.CodexStream?.finish?.();return extractPlain(content);}),button('复制 Markdown',String(source)));
@@ -317,8 +368,8 @@
     renderUpdate(...args);
     return true;
   }
-  function update(source,dark,revision,preview,streaming,fullscreen=false,restored=false) {
-    const args=[source,dark,revision,preview,streaming,fullscreen,restored];
+  function update(source,dark,revision,preview,streaming,fullscreen=false,restored=false,scope=0) {
+    const args=[source,dark,revision,preview,streaming,fullscreen,restored,scope];
     if(!streaming) {
       if(renderTimer!==null)clearTimeout(renderTimer);
       renderTimer=null;pendingRender=null;
@@ -333,6 +384,7 @@
       renderTimer=setTimeout(flushPendingRender,delay);
     }
   }
-  root.CodexRich={showPicture,update,sanitize,safeUrl,extractPlain,copyBody};
+  root.CodexRich={showPicture,update,sanitize,safeUrl,extractPlain,copyBody,restore};
+  document.addEventListener?.('visibilitychange', restore);
   new ResizeObserver(notifyHeight).observe(document.body);
 })(globalThis);
