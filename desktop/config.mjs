@@ -4,6 +4,8 @@ import { networkInterfaces } from 'node:os';
 import { isIP } from 'node:net';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { readWiredLan, wiredCandidates } from './wired-lan.mjs';
+import { privateV4 } from '../server/lan-access.mjs';
 export const run = promisify(execFile);
 export async function atomicJson(path, value) {
   const temporary = path + '.tmp';
@@ -24,21 +26,25 @@ export function validateConfig(value, { allowOfflineLan = false } = {}) {
   const port = Number(value.port);
   const lanHost=String(value.lanHost || '').trim();
   const natHost = String(value.natHost || '').trim();
-  if (natHost && (isIP(natHost) !== 4 || !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(natHost))) throw Error('请填写皎月连虚拟网卡的私有 IPv4');
-  if (lanHost && (isIP(lanHost) !== 4 || !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(lanHost) ||
-      (!allowOfflineLan && !addresses().some(row => row.address === lanHost)))) throw Error('局域网直连地址必须是本机的私有 IPv4 网卡地址');
+  if (natHost && !privateV4(natHost)) throw Error('请填写皎月连虚拟网卡的私有 IPv4');
+  if (lanHost && (!privateV4(lanHost) || (!allowOfflineLan && !addresses().some(row => row.address === lanHost)))) throw Error('局域网直连地址必须是本机的私有 IPv4 网卡地址');
+  const followWiredLan = value.followWiredLan === true;
+  if (followWiredLan && (value.mode !== 'bundled' || !lanHost || [host,natHost].includes(lanHost))) {
+    throw Error('自动跟随需要在内置 EasyTier 模式选择独立的有线局域网 IPv4');
+  }
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw Error('远控端口应在 1024–65535 之间');
   const threads = Array.isArray(value.threads) ? value.threads : [];
   if (threads.length > 24 || threads.some(row => !/^[a-zA-Z0-9_-]{1,128}$/.test(row.id))) throw Error('聊天范围无效');
   if (!threads.length && !value.allowSelectedChats) throw Error('请选择至少一个允许控制的聊天，或允许手机主动选择本机聊天');
   const et = value.easytier || {};
   const safe = { mode: value.mode, host, port, lanHost, natHost, name: String(value.name || 'Codex 电脑').slice(0, 60),
-    autoStart: value.autoStart === true, lanNoPair: value.lanNoPair === true, overlayNoPair: value.overlayNoPair === true,
+    autoStart: value.autoStart === true, lanNoPair: value.lanNoPair === true, overlayNoPair: value.overlayNoPair === true, followWiredLan,
     codexBinary: String(value.codexBinary || ''), allowSelectedChats: value.allowSelectedChats === true,
     threads: threads.map(row => ({ id: row.id, name: String(row.name || '桌面聊天').slice(0, 80) })),
     easytier: { name: String(et.name || '').trim(), cidr: String(et.cidr || '').trim(), peers: Array.isArray(et.peers) ? et.peers : [],
       listenPort: Number(et.listenPort || 11011), rpcPort: Number(et.rpcPort || 15899), devName: 'codex-lan-et' } };
   if (safe.mode === 'bundled') validateEasyTier(safe);
+  if (followWiredLan && /^[a-f0-9]{64}$/.test(value.wiredLanTrust)) safe.wiredLanTrust = value.wiredLanTrust;
   return safe;
 }
 export function validateEasyTier(config) {
@@ -89,16 +95,35 @@ export function dpapi(value, decrypt = false) {
   });
 }
 export class ConfigStore {
-  constructor(root) { this.root = root; this.path = join(root, 'config.local.json'); }
+  constructor(root, { readWired = readWiredLan, list = addresses } = {}) {
+    this.root = root; this.path = join(root, 'config.local.json'); this.readWired = readWired; this.list = list;
+  }
   async load() { return readJson(this.path, null); }
-  async public() { const value = await this.load(); if (!value) return null; const { secretCipher, ...config } = value; return { ...config, profiles: networkProfiles(value), hasSecret: !!secretCipher }; }
+  async public() { const value = await this.load(); if (!value) return null; const { secretCipher, wiredLanTrust, ...config } = value; return { ...config, profiles: networkProfiles(value), hasSecret: !!secretCipher }; }
   async save(input) {
     const prior = await this.load();
+    if (input.followWiredLan !== undefined && typeof input.followWiredLan !== 'boolean') throw Error('自动跟随设置无效');
+    const bundled = input.mode === 'bundled';
+    const followWiredLan = bundled && (input.followWiredLan ?? prior?.followWiredLan);
+    let lanHost = input.lanHost ?? prior?.lanHost ?? '';
+    if (!bundled && prior?.followWiredLan && lanHost === prior.lanHost) lanHost = '';
     // LAN/external edits cannot overwrite the separately owned bundled ET profile.
     const next = validateConfig(
-      { ...input, easytier: input.mode === 'bundled' ? input.easytier : prior?.easytier, lanHost: input.lanHost ?? prior?.lanHost ?? '' },
-      { allowOfflineLan: input.mode === 'bundled' },
+      { ...input, easytier: bundled ? input.easytier : prior?.easytier, lanHost, followWiredLan, wiredLanTrust: undefined },
+      { allowOfflineLan: bundled },
     );
+    if (next.followWiredLan) {
+      // An ordinary settings save must not enroll a different network reusing the old IP.
+      if (prior?.followWiredLan && next.lanHost === prior.lanHost) {
+        if (!/^[a-f0-9]{64}$/.test(prior.wiredLanTrust)) throw Error('有线网络记录缺失，请重新选择并启用');
+        next.wiredLanTrust = prior.wiredLanTrust;
+      } else {
+        if (input.followWiredLan !== true) throw Error('请确认要自动跟随的有线网络');
+        const matches = wiredCandidates(await this.readWired(), this.list()).filter(row => row.address === next.lanHost);
+        if (matches.length !== 1) throw Error('请选择唯一、已连接且标记为专用网络的物理以太网 IPv4');
+        next.wiredLanTrust = matches[0].trust;
+      }
+    }
     next.profiles = { ...networkProfiles(prior), [next.mode]: { host: next.host, port: next.port } };
     const supplied = next.mode === 'bundled' ? input.networkSecret : undefined;
     if (supplied !== undefined && (typeof supplied !== 'string' || supplied.length > 512)) throw Error('组网密钥最多 512 字符');

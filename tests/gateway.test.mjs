@@ -502,9 +502,9 @@ async function fixture(t, options = {}) {
   const testHost=options.testHost || '127.0.0.1';
   gateway.server.listen(0, testHost); await once(gateway.server, 'listening');
   t.after(async () => { gateway.server.closeAllConnections(); await new Promise(resolve => gateway.server.close(resolve)); });
-  const request = (method, path, value, headers = {}, trust = true) => new Promise((resolve, reject) => {
+  const request = (method, path, value, headers = {}, trust = true, listener = gateway.server) => new Promise((resolve, reject) => {
     const payload = value === undefined ? null : Buffer.isBuffer(value)?value:Buffer.from(JSON.stringify(value));
-    const req = https.request({ hostname: testHost, port: gateway.server.address().port, path, method,
+    const req = https.request({ hostname: testHost, port: listener.address().port, path, method,
       checkServerIdentity:()=>undefined,
       ca: trust ? certificate.toString() : undefined,
       headers: { ...(payload ? { 'content-type': 'application/json', 'content-length': payload.length } : {}), ...headers } }, response => {
@@ -858,6 +858,26 @@ test('LAN direct admission is opt-in, subnet restricted, TLS encrypted and revoc
   const optedIn=await fixture(t,{testHost:host,lanHost:'192.168.199.1',directHosts:[host],lanNoPair:true});
   assert.equal((await optedIn.request('GET','/v1/info')).data.lanNoPair,true);
   assert.equal((await optedIn.request('POST','/v1/lan-connect',{name:'overlay-phone'})).status,200);
+});
+
+test('automatic LAN listener confirms network trust before issuing a direct credential', async t => {
+  const host = Object.values(networkInterfaces()).flat().find(row => privateV4(row.address))?.address;
+  if (!host) return t.skip('No private LAN interface');
+  const directHosts = [host];
+  const f = await fixture(t, { testHost: host, directHosts, lanNoPair: true });
+  let trusted = false, checks = 0;
+  const lan = f.gateway.createListener({ confirmDirect: async () => { checks++; return trusted; } });
+  lan.listen(0, host); await once(lan, 'listening');
+  t.after(() => { lan.closeAllConnections(); lan.close(); });
+  const connect = () => f.request('POST', '/v1/lan-connect', { name: 'fixture' }, {}, true, lan);
+  assert.equal((await connect()).status, 403);
+  assert.equal(f.saved.length, 0);
+  trusted = true;
+  assert.equal((await connect()).status, 200);
+  directHosts.length = 0;
+  assert.equal((await connect()).status, 403);
+  assert.equal(checks, 2);
+  assert.equal(f.saved.length, 1);
 });
 
 test('direct admission works with all 16 legacy slots occupied and remains separate after restart', async t => {

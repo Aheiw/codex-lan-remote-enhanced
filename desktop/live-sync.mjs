@@ -90,38 +90,47 @@ export function forwardSync(client, response, state, port=5984) {
   client.pipe(database);
 }
 
-function listen(host, tls, listeners,state) {
-  const server = createServer({ ...tls, minVersion: 'TLSv1.2', handshakeTimeout: 8000 }, (client,response) => {
+function listen(host, tls, listeners, state, create) {
+  const server = create({ ...tls, minVersion: 'TLSv1.2', handshakeTimeout: 8000 }, (client,response) => {
     if (!lanPeer(client.socket.remoteAddress, client.socket.localAddress, host)) return client.destroy();
     forwardSync(client,response,state);
   });
   server.maxConnections = 48;
-  server.on('error', error => {state.error=error.code;listeners.get(host)?.();});
-  listeners.set(host, () => {
+  function close() {
+    if (listeners.get(host)?.server !== server) return;
     listeners.delete(host);
     server.close();
     server.closeAllConnections();
+  }
+  server.on('error', error => {
+    if (listeners.get(host)?.server !== server) return;
+    state.error = error.code;
+    close();
   });
-  server.listen(15984, host);
+  listeners.set(host, { server, close });
+  server.listen(15984, host, () => {
+    if (listeners.get(host)?.server !== server) server.close();
+  });
 }
 
-export function startLiveSync(active, tls) {
+export function startLiveSync(active, tls, create = createServer) {
   const listeners = new Map();
   const state={lastConnection:null,lastProbe:null,lastResponse:null,lastCheckpoint:null,error:null};
   function refresh() {
     const servers = [...active.servers, active.lanHost, active.natHost];
     const hosts = new Set(servers.filter(server => server?.listening).map(server => server.address().address));
-    for (const [host, close] of listeners) if (!hosts.has(host)) close();
-    for (const host of hosts) if (!listeners.has(host)) listen(host, tls, listeners,state);
+    for (const [host, { close }] of listeners) if (!hosts.has(host)) close();
+    for (const host of hosts) if (!listeners.has(host)) listen(host, tls, listeners, state, create);
   }
   refresh();
   const timer = setInterval(refresh, 3000);
   timer.unref();
   return {
-    status:()=>({...state,port:15984,listeners:[...listeners.keys()]}),
+    refresh,
+    status:()=>({...state,port:15984,listeners:[...listeners.keys()].filter(host => listeners.get(host).server.listening)}),
     close() {
       clearInterval(timer);
-      for (const close of listeners.values()) close();
+      for (const { close } of listeners.values()) close();
     }
   };
 }

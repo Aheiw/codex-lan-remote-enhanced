@@ -15,10 +15,23 @@ function feedback(text, error = false) { $('feedback').textContent = text; $('fe
 function mode() { return document.querySelector('input[name=network]:checked').value === 'lan' ? 'existing' : 'bundled'; }
 function modeName(value) { return value === 'bundled' ? '内置 EasyTier' : '局域网 / 已有网络'; }
 function clearPairing() { $('pairing').hidden = true; $('pairingJson').value = ''; $('qr').replaceChildren(); }
+let parkedLanHost = '';
 function showMode() {
   const selected = mode(), lan = selected === 'existing'; clearPairing();
   $('addPeer').hidden = $('etHelp').hidden = lan;
   for (const [id, visible] of [['lanSettings',lan],['etSettings',!lan],['bundled',selected === 'bundled']]) { $(id).hidden = !visible; $(id).disabled = !visible; }
+  $('followWiredLanOption').hidden = $('followWiredLan').disabled = lan;
+  // A saved adapter anchor must not become a static listener on a different network.
+  const direct = $('directLanIp');
+  const anchor = latest?.config?.followWiredLan ? latest.config.lanHost : '';
+  if (lan && anchor && direct.value.trim() === anchor) {
+    parkedLanHost = direct.value;
+    direct.value = '';
+  } else if (!lan && parkedLanHost) {
+    if (anchor !== parkedLanHost.trim()) $('followWiredLan').checked = false;
+    else if (!direct.value) direct.value = parkedLanHost;
+    parkedLanHost = '';
+  }
   $('phoneCidrRow').hidden = selected !== 'bundled'; updatePairButton();
   $('saveStart').textContent = '保存并启用' + modeName(selected);
   $('modeHint').textContent = '当前编辑' + modeName(selected) + '，其他连接方式的设置保持独立。';
@@ -34,6 +47,7 @@ function populate(config, state) {
   for (const id of ['name','codexBinary']) $(id).value = value[id] || '';
   for (const id of ['allowSelectedChats','autoStart','lanNoPair','overlayNoPair']) $(id).checked = !!value[id];
   $('directLanIp').value = value.lanHost || '';
+  $('followWiredLan').checked = value.mode === 'bundled' && value.followWiredLan === true;
   $('natHost').value = value.natHost || '';
   $('threadIds').value = (value.threads || []).map(row => row.id).join('\n');
   document.querySelector(`input[name=network][value=${value.mode === 'bundled' ? 'easytier' : 'lan'}]`).checked = true;
@@ -43,12 +57,18 @@ function populate(config, state) {
 }
 let networkKey;
 function renderNetwork(config, listeners, port) {
-  const key = JSON.stringify([latest.addresses, listeners, port, config.natHost, config.lanHost, config.host]);
+  const following = latest.gateway.followWiredLan === true;
+  const address = following ? latest.gateway.lanAddress : null;
+  const staticLanHost = following || config.followWiredLan ? '' : config.lanHost;
+  const key = JSON.stringify([latest.addresses, listeners, port, config.natHost, staticLanHost, config.host, following, address]);
   if (networkKey === key) return;
+  $('wiredLanStatus').hidden = !following;
+  $('wiredLanStatus').textContent = !following ? '' : address
+    ? '有线直连 · 已跟随 ' + new URL(address).host : '有线直连 · 等待可信有线网络';
   const nat = latest.addresses.filter(row => /natpierce|皎月/i.test(row.name));
   $('natAddresses').replaceChildren(...nat.map(row => new Option(row.name,row.address)));
   const routes = new Map(latest.addresses.map(row => [row.address,row.name]));
-  for (const ip of [...listeners,config.natHost,config.lanHost,config.host]) {
+  for (const ip of [...listeners,config.natHost,staticLanHost,config.host]) {
     if (ip && !routes.has(ip)) routes.set(ip,'等待网卡');
   }
   $('routes').replaceChildren(...Array.from(routes, ([ip,name]) => {
@@ -173,6 +193,7 @@ function config() {
   return { mode:selected, name:$('name').value, host, port, codexBinary:$('codexBinary').value,
     allowSelectedChats:$('allowSelectedChats').checked, autoStart:$('autoStart').checked,
     lanNoPair:$('lanNoPair').checked, lanHost:$('directLanIp').value.trim(),
+    followWiredLan:selected === 'bundled' && $('followWiredLan').checked,
     overlayNoPair:$('overlayNoPair').checked, natHost:$('natHost').value.trim(),
     threads:$('threadIds').value.split(/\r?\n/).map(id=>id.trim()).filter(Boolean).map(id=>({id,name:prior?.threads.find(row=>row.id === id)?.name || '桌面聊天'})),
     ...(selected === 'bundled' ? { networkSecret:$('networkSecret').value, clearSecret:$('clearSecret').checked,

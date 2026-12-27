@@ -179,7 +179,8 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
     }
   };
   bridge.on('changed', changed);
-  const server = https.createServer(listenerOptions, async (request, response) => {
+  const server = https.createServer(listenerOptions, handleRequest);
+  async function handleRequest(request, response, confirmDirect) {
     try {
       request.socket.setTimeout(90000);
       // Native client only. Prevent browser-origin requests and CSRF pairing.
@@ -202,6 +203,8 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         }
         if (++rate.count > 5) throw fail(429, '配对尝试过多，请一分钟后重试');
         const input = await body(request);
+        // DHCP can reuse an address on another network between two adapter checks.
+        if (direct && confirmDirect && (!await confirmDirect() || !allowsDirect(request))) throw fail(403, '有线网络已变化，请重新连接');
         if (!direct && (typeof input.code !== 'string' || !timingSafeEqual(Buffer.from(hash(input.code)), Buffer.from(hash(pairingCode))))) throw fail(403, '配对码不正确');
         const token = randomBytes(32).toString('hex');
         const device = { tokenHash: hash(token), name: String(input.name || 'Android').slice(0, 60), createdAt: now(), direct };
@@ -638,11 +641,13 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       reply(response, error.status || 500, { error: error.status ? error.message : '服务请求失败',
         ...(error.reason==='UPLOAD_OFFSET_CHANGED' ? {reason:error.reason} : {}) });
     }
-  });
+  }
   manageStreams(server);
   server.on('close', () => { clearTimeout(publishTimer); clearTimeout(replyTimer); bridge.off('changed', changed); for (const wake of [...waiters]) wake(); });
   return {
-    createListener() { return manageStreams(https.createServer(listenerOptions, server.listeners('request')[0])); },
+    createListener({ confirmDirect } = {}) {
+      return manageStreams(https.createServer(listenerOptions, (req, res) => handleRequest(req, res, confirmDirect)));
+    },
     server,
     publishNetworkPath() { changed(true); },
     get pairingCode() { return pairingCode; },

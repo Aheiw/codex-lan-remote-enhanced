@@ -63,7 +63,16 @@ test('desktop status refresh ignores an older failure after a newer success', as
   assert.deepEqual(applied, ['new status']);
 });
 
-test('desktop device polling reuses rows and keeps keyboard focus on the revoke action', async t => {
+const status = (devices = []) => ({
+  version: 'test',
+  addresses: [{name:'LAN',address:'127.0.0.1'}, {name:'NatPierce',address:'192.0.2.2'}],
+  config: { mode: 'existing', host: '127.0.0.1', port: 9443, profiles: {}, threads: [], easytier: {} },
+  gateway: { running: false, devices, listeners: [], chats: [], events: [] },
+  easytier: { state: 'stopped', version: 'test' },
+  events: Array.from({length: 30}, (_, i) => ({ at: 1000 * i, message: 'event ' + i })),
+});
+
+async function settingsPage(responses) {
   let created = 0;
   class Element {
     constructor(tagName, ownerDocument) {
@@ -83,7 +92,7 @@ test('desktop device polling reuses rows and keeps keyboard focus on the revoke 
     }
     get childNodes() { return this.children; }
     get firstChild() { return this.children[0] || null; }
-    get textContent() { return this._text || this.children.map(child => child.textContent).join(''); }
+    get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
     set textContent(value) {
       this._text = String(value);
       for (const child of this.children) child.parentNode = null;
@@ -129,12 +138,12 @@ test('desktop device polling reuses rows and keeps keyboard focus on the revoke 
       return elements.get(id);
     },
     querySelector(selector) {
-      if (selector === 'input[name=network]:checked') return lanMode;
+      if (selector === 'input[name=network]:checked') return easyTierMode.checked ? easyTierMode : lanMode;
       const match = selector.match(/^input\[name=network\]\[value=(.+)\]$/);
       if (match) return match[1] === 'lan' ? lanMode : easyTierMode;
       return null;
     },
-    querySelectorAll() { return []; },
+    querySelectorAll(selector) { return selector === 'input[name=network]' ? [lanMode, easyTierMode] : []; },
     addEventListener() {},
   };
   const lanMode = new Element('input', document);
@@ -143,20 +152,6 @@ test('desktop device polling reuses rows and keeps keyboard focus on the revoke 
   const easyTierMode = new Element('input', document);
   easyTierMode.value = 'easytier';
 
-  const status = devices => ({
-    version: 'test',
-    addresses: [{name:'LAN',address:'127.0.0.1'}, {name:'NatPierce',address:'192.0.2.2'}],
-    config: { mode: 'existing', host: '127.0.0.1', port: 9443, profiles: {}, threads: [], easytier: {} },
-    gateway: { running: false, devices, listeners: [], chats: [], events: [] },
-    easytier: { state: 'stopped', version: 'test' },
-    events: Array.from({length: 30}, (_, i) => ({ at: 1000 * i, message: 'event ' + i })),
-  });
-  const responses = [
-    status([{ id: 'phone-1', name: '测试手机', recentlyOnline: true }]),
-    status([{ id: 'phone-1', name: '测试手机', recentlyOnline: false }]),
-  ];
-  responses[0].noteGuards=[{active:true,watching:true,localRoute:true,lastTransfer:new Date().toISOString()}];
-  responses[0].gateway.obsidian={listeners:['127.0.0.1'],lastCheckpoint:null};
   let requests = 0;
   let poll;
   const window = {
@@ -179,8 +174,26 @@ test('desktop device polling reuses rows and keeps keyboard focus on the revoke 
   };
 
   runInNewContext(await readFile(new URL('../desktop/web/app.js', import.meta.url), 'utf8'), appContext);
-  while (requests < 1) await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
+  return {
+    document, created: () => created, config: appContext.config,
+    async poll() { poll(); await new Promise(resolve => setImmediate(resolve)); },
+    selectBundled(enabled) {
+      easyTierMode.checked = enabled;
+      lanMode.checked = !enabled;
+      (enabled ? easyTierMode : lanMode).onchange();
+    },
+  };
+}
+
+test('desktop device polling reuses rows and keeps keyboard focus on the revoke action', async t => {
+  const responses = [
+    status([{ id: 'phone-1', name: '测试手机', recentlyOnline: true }]),
+    status([{ id: 'phone-1', name: '测试手机', recentlyOnline: false }]),
+  ];
+  responses[0].noteGuards=[{active:true,watching:true,localRoute:true,lastTransfer:new Date().toISOString()}];
+  responses[0].gateway.obsidian={listeners:['127.0.0.1'],lastCheckpoint:null};
+  const { document, created, poll } = await settingsPage(responses);
   const container = document.getElementById('devices');
   const sync=document.getElementById('syncStatus');
   assert.match(sync.textContent,/电脑笔记库 · 使用本机数据库 · 最近传输/);
@@ -189,29 +202,102 @@ test('desktop device polling reuses rows and keeps keyboard focus on the revoke 
   const revokeButton = row.children[1];
   revokeButton.focus();
 
-  const before = created;
-  poll();
-  while (requests < 2) await new Promise(resolve => setImmediate(resolve));
-  await new Promise(resolve => setImmediate(resolve));
+  const before = created();
+  await poll();
 
   assert.equal(container.children[0], row);
   assert.equal(sync.hidden,true);
   assert.equal(row.children[1], revokeButton);
   assert.equal(document.activeElement, revokeButton);
   assert.equal(row.children[0].children[1].textContent, '已授权');
-  t.diagnostic(`new nodes on unchanged routes/events: ${created - before}`);
-  assert.equal(created - before, 0);
+  t.diagnostic(`new nodes on unchanged routes/events: ${created() - before}`);
+  assert.equal(created() - before, 0);
 
   const changed = status([]);
   changed.addresses[0].name = 'Updated LAN';
   changed.gateway.listeners = ['127.0.0.1'];
   changed.events[29].message = 'updated event';
   responses.push(changed);
-  poll();
-  await new Promise(resolve => setImmediate(resolve));
+  await poll();
   assert.match(document.getElementById('events').firstChild.textContent, /updated event/);
   assert.equal(document.getElementById('routes').firstChild.className, 'listening');
   assert.match(document.getElementById('lanAdapter').children[1].textContent, /Updated LAN/);
+});
+
+test('wired LAN polling reports the applied listener without overwriting the saved anchor or edits', async () => {
+  const anchor = '192.168.1.5', moved = '192.168.1.9';
+  const waiting = status();
+  Object.assign(waiting.config, { mode: 'bundled', lanHost: anchor, followWiredLan: true, lanNoPair: true });
+  Object.assign(waiting.gateway, { running: true, mode: 'bundled', address: 'https://127.0.0.1:9443',
+    listeners: ['127.0.0.1'], followWiredLan: true, lanAddress: null });
+  const listening = structuredClone(waiting);
+  listening.addresses.push({name:'Ethernet',address:moved});
+  listening.gateway.listeners.push(moved);
+  listening.gateway.lanAddress = `https://${moved}:9443`;
+  const { document, poll, config, selectBundled } = await settingsPage([waiting, listening, waiting]);
+  const field = document.getElementById('directLanIp');
+  const follow = document.getElementById('followWiredLan');
+  const hint = document.getElementById('wiredLanStatus');
+  const routes = document.getElementById('routes');
+  assert.equal(follow.checked, true);
+  assert.equal(follow.disabled, false);
+  assert.equal(hint.hidden, false);
+  assert.match(hint.textContent, /等待/);
+  assert.ok(!routes.textContent.includes(anchor));
+  assert.equal(config().lanHost, anchor);
+  await poll();
+  assert.ok(hint.textContent.includes(moved));
+  assert.ok(routes.textContent.includes(moved));
+  assert.ok(!routes.textContent.includes(anchor));
+  assert.equal(field.value, anchor);
+  assert.equal(config().followWiredLan, true);
+  assert.equal(config().lanHost, anchor);
+  selectBundled(false);
+  assert.equal(follow.disabled, true);
+  assert.equal(config().followWiredLan, false);
+  assert.equal(config().lanHost, '');
+  selectBundled(true);
+  assert.equal(config().lanHost, anchor);
+  assert.equal(config().lanNoPair, true);
+  field.value = '192.168.1.11';
+  follow.checked = false;
+  await poll();
+  assert.match(hint.textContent, /等待/);
+  assert.equal(config().lanHost, '192.168.1.11');
+  assert.equal(config().followWiredLan, false);
+});
+
+test('wired LAN follow is opt-in for bundled mode and does not change static or pairing settings', async () => {
+  const old = status();
+  old.config.lanHost = '192.168.1.5';
+  const { document, config, selectBundled } = await settingsPage([old]);
+  const option = document.getElementById('followWiredLanOption');
+  assert.equal(option.hidden, true);
+  assert.equal(config().followWiredLan, false);
+  assert.ok(document.getElementById('routes').textContent.includes(old.config.lanHost));
+  selectBundled(true);
+  assert.equal(option.hidden, false);
+  assert.equal(config().followWiredLan, false);
+  document.getElementById('followWiredLan').checked = true;
+  assert.equal(config().followWiredLan, true);
+  assert.equal(config().lanNoPair, false);
+  assert.equal(config().overlayNoPair, false);
+  assert.equal(document.getElementById('wiredLanStatus').hidden, true);
+  selectBundled(false);
+  assert.equal(config().followWiredLan, false);
+  assert.equal(config().lanHost, old.config.lanHost);
+});
+
+test('saving a switch to existing networks retires the parked wired LAN anchor', async () => {
+  const bundled = status();
+  Object.assign(bundled.config, { mode: 'bundled', lanHost: '192.168.1.5', followWiredLan: true });
+  const { config, selectBundled, poll } = await settingsPage([bundled, status()]);
+  selectBundled(false);
+  assert.equal(config().lanHost, '');
+  await poll();
+  selectBundled(true);
+  assert.equal(config().lanHost, '');
+  assert.equal(config().followWiredLan, false);
 });
 
 test('gateway runtime keeps live sync diagnostics in its public chat projection', () => {
