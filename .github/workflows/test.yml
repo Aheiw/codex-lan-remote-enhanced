@@ -4,9 +4,13 @@ permissions:
   contents: read
 jobs:
   android-apk:
+    needs: windows-checks
     runs-on: ubuntu-24.04
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -19,12 +23,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.5.0'
-      - name: Prepare verified native libraries and debug signing key
+          cache-read-only: true
+      - name: Prepare verified native libraries and an isolated CI-only debug identity
         shell: bash
         run: |
           set -euo pipefail
           native_dir="$GITHUB_WORKSPACE/.local/native/easytier/arm64-v8a"
-          mkdir -p "$native_dir" "$GITHUB_WORKSPACE/.local/secrets"
+          mkdir -p "$native_dir"
           curl --fail --location --retry 3 --silent --show-error \
             "https://raw.githubusercontent.com/qiin2333/moonlight-vplus/799f50d6e7bd288cd69fe6df2081c9d9502c45b4/app/src/main/jniLibs/arm64-v8a/libeasytier_android_jni.so" \
             --output "$native_dir/libeasytier_android_jni.so"
@@ -33,67 +38,103 @@ jobs:
             --output "$native_dir/libeasytier_ffi.so"
           echo "ce6c9e8e7643c30fb2bb28c24e9118cacca31df90c2e6a1aa18fb5d15986de4c  $native_dir/libeasytier_android_jni.so" | sha256sum --check
           echo "9be5f96d99e530e1817d86f9ae29645ee4dc7c0c6a156e1bc0c90900ea96d70e  $native_dir/libeasytier_ffi.so" | sha256sum --check
-          key="$GITHUB_WORKSPACE/.local/secrets/android-debug.keystore"
+          key="$(mktemp -d "$RUNNER_TEMP/lan-ci.XXXXXXXX")/ci-debug.keystore"
           keytool -genkeypair -alias androiddebugkey -keyalg RSA -keysize 2048 \
             -validity 10000 -dname "CN=Codex LAN Enhanced CI Build" \
             -keystore "$key" -storepass android -keypass android -noprompt
+          echo "CI_DEBUG_KEY=$key" >> "$GITHUB_ENV"
       - name: Run Android tests and assemble APK
+        shell: bash
         run: |
-          gradle -p android --no-daemon --max-workers=2 --console=plain \
+          set -euo pipefail
+          test -s "$CI_DEBUG_KEY"
+          gradle -p android --no-daemon --max-workers=1 --console=plain \
             -PcodexRootBuildDir="$GITHUB_WORKSPACE/.local/android-build/root" \
             -PcodexBuildDir="$GITHUB_WORKSPACE/.local/android-build/app" \
-            -PcodexSigningKey="$GITHUB_WORKSPACE/.local/secrets/android-debug.keystore" \
+            -PcodexSigningKey="$CI_DEBUG_KEY" \
             -PcodexTestAbi=arm64-v8a \
             testDebugUnitTest assembleDebug
+          grep -Eq '<testsuite .*tests="[1-9][0-9]*"' .local/android-build/app/test-results/testDebugUnitTest/TEST-*.xml
       - name: Verify APK identity and record source
         shell: bash
         run: |
           set -euo pipefail
           apk="$GITHUB_WORKSPACE/.local/android-build/app/outputs/apk/debug/app-debug.apk"
           test -s "$apk"
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          git diff --exit-code HEAD -- android
           metadata="$(dirname "$apk")/output-metadata.json"
           version_code="$(jq -er '.elements[] | select(.outputFile == "app-debug.apk") | .versionCode' "$metadata")"
           version_name="$(jq -er '.elements[] | select(.outputFile == "app-debug.apk") | .versionName' "$metadata")"
           [[ "$version_code" =~ ^[1-9][0-9]*$ && "$version_name" =~ ^[0-9]+\.[0-9]+\.[0-9]+-render\.[0-9]+$ ]]
-          badging="$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk")"
+          [[ "$version_code" == "$(awk '$1 == "versionCode" {print $2}' android/app/build.gradle)" ]]
+          [[ "'$version_name'" == "$(awk '$1 == "versionName" {print $2}' android/app/build.gradle)" ]]
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          badging="$("$tools/aapt2" dump badging "$apk")"
           printf '%s\n' "$badging" | grep -F "package: name='dev.codexlan.remote.render' versionCode='$version_code' versionName='$version_name'"
+          expected="$(keytool -exportcert -alias androiddebugkey -keystore "$CI_DEBUG_KEY" -storepass android | sha256sum | cut -d ' ' -f 1)"
+          actual="$("$tools/apksigner" verify --print-certs "$apk" | grep -E '^Signer #[0-9]+ certificate SHA-256 digest:')"
+          [[ "$actual" == "Signer #1 certificate SHA-256 digest: $expected" ]]
+          entries="$(unzip -Z1 "$apk")"
+          grep -Fx 'lib/arm64-v8a/libeasytier_ffi.so' <<< "$entries"
+          grep -Fx 'lib/arm64-v8a/libeasytier_android_jni.so' <<< "$entries"
+          if grep -Eiq '\.apk$|^assets/natpierce/' <<< "$entries" || grep -E '^lib/' <<< "$entries" | grep -Ev '^lib/arm64-v8a/[^/]+\.so$'; then
+            echo 'Unexpected private APK content or non-ARM64 library' >&2
+            exit 1
+          fi
           apk_sha="$(sha256sum "$apk" | cut -d ' ' -f 1)"
           info="$GITHUB_WORKSPACE/.local/android-build/build-info.txt"
-          printf 'source_sha=%s\npackage=dev.codexlan.remote.render\nversion_code=%s\nversion_name=%s\napk_sha256=%s\n' \
+          printf 'channel=ci-debug-only\nsource_sha=%s\npackage=dev.codexlan.remote.render\nversion_code=%s\nversion_name=%s\napk_sha256=%s\n' \
             "$GITHUB_SHA" "$version_code" "$version_name" "$apk_sha" > "$info"
           cat "$info"
       - uses: actions/upload-artifact@v4
         with:
-          name: codex-lan-remote-enhanced-android-${{ github.sha }}
+          name: codex-lan-remote-enhanced-ci-debug-${{ github.sha }}
           path: |
             .local/android-build/app/outputs/apk/debug/app-debug.apk
             .local/android-build/build-info.txt
           if-no-files-found: error
+          include-hidden-files: true
           retention-days: 1
-  node-tests:
+  windows-checks:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+          architecture: x64
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - name: Install Node dependencies
-        run: npm ci
-      - name: Test source and validate PowerShell
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-36 build-tools;36.0.0'
+      - name: Prepare locked QR dependency
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Version, documentation and PowerShell 5.1 / 7 checks
+        shell: pwsh
+        run: ./scripts/verify-project.ps1 -Mode Quick
+      - name: Check offline failure paths, isolation and exit codes
+        shell: pwsh
+        run: ./tests/verify-project.ps1 -WorkRoot $env:RUNNER_TEMP
+      - name: Full desktop and gateway regression
         shell: pwsh
         run: |
           $env:CODEX_LAN_TEST_KEYTOOL = Join-Path $env:JAVA_HOME 'bin/keytool.exe'
-          npm test
+          $env:CODEX_HOME = Join-Path $env:RUNNER_TEMP 'test-codex'
+          $env:CODEX_LAN_DATA_DIR = Join-Path $env:RUNNER_TEMP 'test-lan'
+          $env:CODEX_PLUS_STATE_DIR = Join-Path $env:RUNNER_TEMP 'test-plus'
+          $env:CODEXX_DB_PATH = Join-Path $env:RUNNER_TEMP 'test-codexx.db'
+          node --test --test-concurrency=1 tests/*.test.mjs
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $failures = @()
-          Get-ChildItem scripts -Filter '*.ps1' | ForEach-Object {
-            $tokens = $null
-            $errors = $null
-            [Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors) | Out-Null
-            $failures += $errors
-          }
-          if ($failures.Count) { throw 'PowerShell source parsing failed' }
+      - name: Reject mixed, unsigned and mismatched release fixtures
+        shell: pwsh
+        run: ./tests/verify-public-release.ps1 -WorkRoot $env:RUNNER_TEMP
+      - name: Build an isolated desktop ZIP and reject mutated packages
+        shell: pwsh
+        run: ./scripts/verify-project.ps1 -Mode Package -AllowDownloads
