@@ -11,6 +11,14 @@ import org.json.JSONArray;
 import org.junit.Test;
 
 public class SidebarStatusTest {
+    private final PendingArchives archives = new PendingArchives();
+
+    private static List<JSONObject> catalog(int count) throws Exception {
+        List<JSONObject> rows = new ArrayList<>();
+        for (int i = 0; i < count; i++) rows.add(new JSONObject().put("id", "chat" + i));
+        return rows;
+    }
+
     @Test public void pinnedBackgroundChatIsWorkingOnFirstFrameAndReopen() throws Exception {
         SidebarStatus status = new SidebarStatus();
         status.bind("desktop");
@@ -23,7 +31,7 @@ public class SidebarStatusTest {
             status.applySnapshot(List.of(pinned,selected));
             assertTrue(ConversationStatus.working(pinned,"current",status.working));
             assertTrue(ConversationStatus.working(selected,"current",status.working));
-            assertTrue(status.next(List.of("pinned","current"), List.of("pinned")).isEmpty());
+            assertTrue(status.next(List.of("pinned"), archives).isEmpty());
         }
         pinned.put("ownerPending",true).put("activeTurnId","").put("runtimeStatus","idle");
         status.applySnapshot(List.of(pinned,selected));
@@ -45,34 +53,35 @@ public class SidebarStatusTest {
             .put("activeTurnId","").put("runtimeStatus","unavailable");
         status.applySnapshot(List.of(row));
         assertTrue(status.working.containsKey("pinned"));
-        assertEquals(List.of("pinned"),status.next(List.of("pinned"), List.of("pinned")));
+        assertEquals(List.of("pinned"), status.next(List.of("pinned"), archives));
         row.put("ownerWorking",true);
         status.applySnapshot(List.of(row));
         assertFalse(status.merge(Map.of("pinned",false), 22000));
         assertTrue(status.working.containsKey("pinned"));
     }
 
-    @Test public void scrollingAndCollapsedGroupsCannotStarveOffscreenChats() {
-        List<String> catalog = new ArrayList<>();
-        for (int i = 0; i < 73; i++) catalog.add("chat" + i);
+    @Test public void scrollingAndCollapsedGroupsCannotStarveOffscreenChats() throws Exception {
+        List<JSONObject> rows = catalog(73);
         SidebarStatus status = new SidebarStatus();
+        status.applySnapshot(rows);
         Set<String> seen = new HashSet<>();
-        List<String> batch = status.next(catalog, List.of("chat61"));
+        List<String> batch = status.next(List.of("chat61"), archives);
         assertEquals("chat61", batch.get(0));
         while (true) {
-            assertTrue(batch.size() > 0 && batch.size() <= 32);
+            assertTrue(batch.size() > 0 && batch.size() <= 12);
             for (String id : batch) assertTrue(seen.add(id));
             if (!status.more()) break;
-            batch = status.next(catalog, seen.size() < 30 ? List.of("chat72") : List.of());
+            batch = status.next(seen.size() < 30 ? List.of("chat72") : List.of(), archives);
         }
-        assertEquals(new HashSet<>(catalog), seen);
-        assertTrue(status.next(catalog, List.of("chat72")).isEmpty());
+        assertEquals(rows.size(), seen.size());
+        for (JSONObject row : rows) assertTrue(seen.contains(row.getString("id")));
+        assertTrue(status.next(List.of("chat72"), archives).isEmpty());
     }
 
-    @Test public void onlyExplicitSecondIdleClearsUnsubscribedChat() {
+    @Test public void onlyExplicitSecondIdleClearsUnsubscribedChat() throws Exception {
         SidebarStatus status = new SidebarStatus();
-        List<String> catalog=List.of("a","b");
-        status.next(catalog,catalog);
+        status.applySnapshot(List.of(new JSONObject().put("id","a"), new JSONObject().put("id","b")));
+        status.next(List.of("a", "b"), archives);
         assertTrue(status.merge(Map.of("a", true), 0));
         assertTrue(status.merge(Map.of("b", true), 1000));
         assertFalse(status.merge(Map.of(), 3000));
@@ -80,7 +89,7 @@ public class SidebarStatusTest {
         assertFalse(status.merge(Map.of("a", false), 4000));
         assertEquals(Set.of("a","b"), status.working.keySet());
         assertEquals(4000,status.queueIdleCheck(4000));
-        assertEquals(List.of("a"),status.next(catalog,catalog));
+        assertEquals(List.of("a"), status.next(List.of("a", "b"), archives));
         assertFalse(status.merge(Map.of(), 16000));
         assertTrue(status.merge(Map.of("a",false), 16001));
         assertEquals(-1,status.queueIdleCheck(16002));
@@ -106,10 +115,128 @@ public class SidebarStatusTest {
         assertTrue(status.working.isEmpty());
     }
 
-    @Test public void completedRoundDoesNotStartAnotherPollingRoundOnScroll() {
+    @Test public void emptyCatalogClearsOldWorkingEntries() throws Exception {
         SidebarStatus status = new SidebarStatus();
-        assertEquals(1, status.next(List.of("chat"), List.of("chat")).size());
+        status.applySnapshot(List.of(new JSONObject().put("id", "gone").put("ready", true).put("activeTurnId", "turn")));
+        assertEquals(Set.of("gone"), status.working.keySet());
+        assertTrue(status.applySnapshot(List.of()));
+        assertFalse(status.merge(Map.of("gone", true), 10));
+        status.observeThreads(new JSONArray().put(new JSONObject().put("id", "gone")
+            .put("ready", true).put("activeTurnId", "stale")));
+        assertFalse(status.applySnapshot(List.of()));
+        assertTrue(status.working.isEmpty());
         assertFalse(status.needsRefresh());
-        assertTrue(status.next(List.of("chat"), List.of("chat")).isEmpty());
+        assertTrue(status.applySnapshot(List.of(new JSONObject().put("id", "new"))));
+        assertTrue(status.needsRefresh());
+        assertEquals(List.of("new"), status.next(List.of(), archives));
+        assertFalse(status.applySnapshot(List.of(new JSONObject().put("id", "new").put("name", "Renamed"))));
+        assertFalse(status.needsRefresh());
+    }
+
+    @Test public void stableSnapshotStillObservesLiveChangesAndPrunesStaleEntries() throws Exception {
+        SidebarStatus status = new SidebarStatus();
+        List<JSONObject> rows = catalog(2);
+        status.applySnapshot(rows);
+
+        status.observeThreads(new JSONArray().put(new JSONObject().put("id", "outside")
+            .put("ready", true).put("activeTurnId", "late-turn")));
+        assertTrue(status.working.containsKey("outside"));
+        assertFalse(status.applySnapshot(rows));
+        assertFalse(status.working.containsKey("outside"));
+
+        rows.get(0).put("ready", true).put("activeTurnId", "live-turn");
+        assertFalse(status.applySnapshot(rows));
+        assertTrue(status.working.containsKey("chat0"));
+    }
+
+    @Test public void partialIdleRecheckCannotLoopAcrossBatchesOrEraseMissingStatus() throws Exception {
+        SidebarStatus status = new SidebarStatus();
+        List<JSONObject> rows = catalog(14);
+        status.applySnapshot(rows);
+        do {
+            for (String id : status.next(List.of(), archives)) {
+                status.merge(Map.of(id, true), 0);
+                status.merge(Map.of(id, false), 100);
+            }
+        } while (status.more());
+        assertEquals(4000, status.queueIdleCheck(100));
+        do {
+            for (String id : status.next(List.of(), archives)) {
+                if (!id.equals("chat0")) status.merge(Map.of(id, false), 4100);
+            }
+            assertFalse(status.applySnapshot(rows));
+        } while (status.more());
+        assertEquals(Set.of("chat0"), status.working.keySet());
+        assertEquals(-1, status.queueIdleCheck(4100));
+        assertFalse(status.needsRefresh());
+
+        status.beginRound();
+        status.next(List.of("chat0"), archives);
+        assertTrue(status.merge(Map.of("chat0", false), 5100));
+        assertTrue(status.working.isEmpty());
+    }
+
+    @Test public void completedRoundDoesNotStartAnotherPollingRoundOnScroll() throws Exception {
+        SidebarStatus status = new SidebarStatus();
+        status.applySnapshot(catalog(1));
+        assertEquals(1, status.next(List.of("chat0"), archives).size());
+        assertFalse(status.needsRefresh());
+        assertTrue(status.next(List.of("chat0"), archives).isEmpty());
+    }
+
+    @Test public void batchesUseLatestArchiveExclusionsAndRestoreFailedArchives() throws Exception {
+        SidebarStatus status = new SidebarStatus();
+        status.bind("pc");
+        status.applySnapshot(catalog(16));
+        status.merge(Map.of("chat14", true), 0);
+        assertEquals("chat14", status.next(List.of(), archives).get(0));
+        archives.begin("pc", "chat14");
+        archives.begin("pc", "chat15");
+        List<String> batch = status.next(List.of("chat15", "chat13"), archives);
+        assertEquals("chat13", batch.get(0));
+        assertFalse(batch.contains("chat14"));
+        assertFalse(batch.contains("chat15"));
+        assertTrue(status.working.containsKey("chat14"));
+        assertEquals(List.of("chat11", "chat12"), status.next(List.of(), archives));
+        assertFalse(status.needsRefresh());
+
+        archives.finish("chat15");
+        assertEquals("chat15", status.next(List.of("chat15"), archives).get(0));
+        archives.finish("chat14");
+        assertEquals("chat14", status.next(List.of(), archives).get(0));
+    }
+
+    @Test public void reorderAndUnrelatedArchivesDoNotRestartBatchesButNewLiveIdsAreSkipped() throws Exception {
+        SidebarStatus status = new SidebarStatus();
+        status.bind("pc");
+        List<JSONObject> rows = catalog(16);
+        status.applySnapshot(rows);
+        assertEquals(12, status.next(List.of(), archives).size());
+        java.util.Collections.reverse(rows);
+        assertFalse(status.applySnapshot(rows));
+        archives.begin("pc", "not-in-catalog");
+        status.observeThreads(new JSONArray().put(new JSONObject().put("id", "chat12")
+            .put("ready", true).put("activeTurnId", "live")));
+        assertEquals(List.of("chat15", "chat13", "chat14"),
+            status.next(List.of("outside", "chat12", "chat15"), archives));
+        assertFalse(status.needsRefresh());
+        status.beginRound();
+        assertEquals("chat15", status.next(List.of(), archives).get(0));
+    }
+
+    @Test public void changedMembershipAndComputerInvalidateOutstandingBatches() throws Exception {
+        SidebarStatus status = new SidebarStatus();
+        status.bind("pc");
+        status.applySnapshot(catalog(18));
+        assertEquals(12, status.next(List.of(), archives).size());
+        assertTrue(status.applySnapshot(catalog(2)));
+        assertEquals(List.of("chat0", "chat1"), status.next(List.of("chat17"), archives));
+        status.applySnapshot(catalog(18));
+        status.next(List.of(), archives);
+        archives.begin("pc", "chat0");
+        status.bind("another");
+        assertTrue(status.next(List.of("chat16"), archives).isEmpty());
+        status.applySnapshot(catalog(1));
+        assertEquals(List.of("chat0"), status.next(List.of(), archives));
     }
 }

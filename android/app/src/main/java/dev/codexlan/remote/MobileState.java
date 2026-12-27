@@ -67,6 +67,14 @@ final class MobileState {
         }
         return result;
     }
+    static JSONObject applyCatalog(JSONObject state, JSONObject response) throws Exception {
+        JSONObject result = pruneCatalog(state, response.getJSONArray("threads"));
+        result.put("workspaces", response.optJSONArray("workspaces"));
+        if (response.has("canCreateThreads")) result.put("canCreateThreads", response.optBoolean("canCreateThreads"));
+        else result.remove("canCreateThreads");
+        result.put("canManageThreads", response.optBoolean("canManageThreads", result.optBoolean("canManageThreads")));
+        return result;
+    }
     static JSONObject removeThread(JSONObject state,String threadId) throws Exception {
         if(state==null||threadId==null||threadId.isEmpty())return state;
         JSONArray catalog=state.optJSONArray("catalog");
@@ -105,19 +113,25 @@ final class MobileState {
         JSONObject result=copyFields(state);
         JSONArray catalog=state.optJSONArray("catalog"),nextCatalog=new JSONArray();
         JSONObject base=null;
+        int projectOrder = Integer.MAX_VALUE;
         boolean exists=false;
         if(catalog!=null)for(int i=0;i<catalog.length();i++){
             JSONObject row=catalog.optJSONObject(i);if(row==null)continue;
             if(threadId.equals(row.optString("id")))exists=true;
             if(baseThreadId!=null&&baseThreadId.equals(row.optString("id")))base=row;
+            if (baseThreadId != null && baseThreadId.equals(row.optString("groupId")))
+                projectOrder = row.optInt("groupOrder", Integer.MAX_VALUE);
             nextCatalog.put(row);
         }
         String cleanName=(name==null||name.trim().isEmpty())?"新聊天":name.trim();
         JSONArray spaces=state.optJSONArray("workspaces");
         if(spaces!=null)for(int i=0;i<spaces.length();i++){
-            JSONObject space=spaces.getJSONObject(i);
-            if(("project:"+space.optString("id")).equals(baseThreadId))
-                base=new JSONObject().put("groupId",baseThreadId).put("groupName",space.optString("name")).put("workspaceId",space.optString("id"));
+            JSONObject space=spaces.optJSONObject(i);
+            if(space != null && ("project:"+space.optString("id")).equals(baseThreadId)) {
+                base=new JSONObject().put("groupId",baseThreadId).put("groupName",space.optString("name"))
+                    .put("workspaceId",space.optString("id")).put("groupOrder", projectOrder);
+                break;
+            }
         }
         String baseGroup=base==null?"chats":base.optString("groupId","chats");
         String groupId="pinned".equals(baseGroup)?"chats":baseGroup;
@@ -606,6 +620,7 @@ final class MobileState {
         JSONObject result = new JSONObject().put("threads", new JSONArray(threads.values()));
         if (previous != null) result.put("selectedThreadId", previous.optString("selectedThreadId"));
         if (previous != null) result.put("workspaces", previous.optJSONArray("workspaces"));
+        if (previous != null && previous.has("canCreateThreads")) result.put("canCreateThreads", previous.optBoolean("canCreateThreads"));
         if (incoming != null) result.put("version", incoming.optLong("version")).put("savedAt", System.currentTimeMillis());
         if(incoming!=null&&incoming.has("desktopVersion"))result.put("desktopVersion",incoming.optString("desktopVersion"));else if(previous!=null)result.put("desktopVersion",previous.optString("desktopVersion"));
         JSONObject connections=incoming==null?null:incoming.optJSONObject("connectionAddresses");if(connections==null&&previous!=null)connections=previous.optJSONObject("connectionAddresses");if(connections!=null)result.put("connectionAddresses",connections);

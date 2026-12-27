@@ -9,6 +9,12 @@ test('only the latest canonical turn determines live activity',()=>{
   const state={turnHistory:{kind:'canonical',history:{islands:[{entries:[{value:'old'},{value:'latest'}]}],entitiesByKey:{old,latest:last}}}};
   assert.equal(activeTurn(state),null);assert.equal(summarizeThread(state).activity,undefined);last.status='inProgress';assert.equal(activeTurn(state).turnId,'latest');assert.ok(summarizeThread(state).activity);
 });
+test('summarizeThread reuses a caller-provided canonical turn list',()=>{
+  const first={turnId:'first',status:'completed',items:[]},last={turnId:'last',status:'inProgress',items:[]};
+  const state={turnHistory:{kind:'canonical',history:{islands:[{entries:[{value:'a'},{value:'b'}]}],entitiesByKey:{a:first,b:last}}}};
+  const turns=getTurns(state);
+  assert.deepEqual(summarizeThread(state),summarizeThread(state,null,turns));
+});
 test('streaming patches preserve old snapshots and share untouched large branches',()=>{
   const store=new ThreadState();store.apply({type:'snapshot',revision:1,conversationState:{large:{payload:'x'.repeat(1000000)},turns:[{text:'before'}]}});
   const before=store.state;store.apply({type:'patches',baseRevision:1,revision:2,patches:[{op:'replace',path:['turns',0,'text'],value:'after'}]});

@@ -5,10 +5,33 @@ import { mkdtemp, writeFile, readFile, rm, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import http from 'node:http';
-import { createManager } from '../desktop/manager.mjs';
+import { buildNetworkPathSnapshot, createManager, networkPathSnapshot } from '../desktop/manager.mjs';
 import { ConfigStore, validateConfig, assertNoSubnetConflict, dpapi, addresses } from '../desktop/config.mjs';
 import { EasyTierManager, availablePort } from '../desktop/easytier.mjs';
 const assets = new URL('../desktop/web/', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+
+test('network path snapshot reads EasyTier status once and preserves direct path fields', () => {
+  const runtime = { active: { config: { mode: 'bundled' } } };
+  const status = { paths: [
+    { route: '直连', transport: 'tcp', latencyMs: 4, lossRate: 0 },
+    { route: '中继', transport: 'udp', latencyMs: 9, lossRate: 1.5 },
+  ] };
+  let calls = 0;
+  const easytier = { status: () => { calls++; return status; } };
+  const value = networkPathSnapshot(runtime, easytier);
+  assert.equal(calls, 1);
+  assert.equal(value.mode, 'easytier');
+  assert.equal(value.route, 'mixed');
+  assert.equal(value.label, '直连/中转候选');
+  assert.deepEqual(value.paths, status.paths);
+  const empty = buildNetworkPathSnapshot('lan', { paths: [] });
+  assert.equal(empty.mode, 'lan');
+  assert.equal(empty.route, 'unknown');
+  assert.equal(empty.label, '路径确认中');
+  assert.deepEqual(empty.paths, []);
+  assert.equal(buildNetworkPathSnapshot('bundled', { paths: [{ route: '直连' }] }).route, 'direct');
+  assert.equal(buildNetworkPathSnapshot('bundled', { paths: [{ route: '中继' }] }).route, 'relay');
+});
 
 test('native connector fallback keeps the surviving node, hides foreign URLs and distinguishes relay paths',async()=>{
   const peers=['tcp://one.invalid:11010','tcp://two.invalid:11010'];

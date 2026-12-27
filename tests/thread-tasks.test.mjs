@@ -128,6 +128,43 @@ test('desktop approval uses the native trigger and verified permission profiles'
   }
 });
 
+test('task-state request snapshots cache the previous signature without changing detection',async t=>{
+  const client=new ModernDesktopClient({descriptorPath:'unused'});
+  t.after(()=>client.close());
+  const state={id:'main',requests:[],turns:[]};
+  client.states.set('main',state);
+  let snapshot;
+  client.rpc=async()=>snapshot;
+  let publishes=0;
+  client.publish=()=>{publishes++;};
+  const first=[{method:'item/tool/requestUserInput',id:7,params:{
+    turnId:'t1',questions:[{id:'q1',header:'Pick',question:'Choose',options:[{label:'A',description:'a'}]}],
+  }}];
+  snapshot={requests:first};
+  await client.readTaskState('main',state);
+  assert.deepEqual(state.requests,first);
+  assert.equal(Object.keys(state).includes('requestStateSignature'),false);
+  assert.equal(publishes,1);
+
+  snapshot={requests:structuredClone(first)};
+  await client.readTaskState('main',state);
+  assert.equal(publishes,1);
+
+  snapshot={requests:structuredClone(first)};
+  snapshot.requests[0].params.questions[0].options[0].description='changed';
+  await client.readTaskState('main',state);
+  assert.equal(publishes,2);
+
+  snapshot={requests:[{params:state.requests[0].params,id:7,method:'item/tool/requestUserInput'}]};
+  await client.readTaskState('main',state);
+  assert.equal(publishes,3);
+
+  assert.equal(applyNativeEvent(state,'serverRequest/resolved',{threadId:'main',requestId:7}),true);
+  snapshot={requests:[]};
+  await client.readTaskState('main',state);
+  assert.equal(publishes,3);
+});
+
 test('foreground history uses native opaque cursors without waiting for catalog or metrics',async t=>{
   const reader=new HistoryReader();
   reader.connect=async()=>{};

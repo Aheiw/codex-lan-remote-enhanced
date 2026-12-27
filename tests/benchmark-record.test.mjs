@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,6 +20,45 @@ function fixture() {
       waitsMs: [1, ...Array(29).fill(p50), p95, p95] };
   }));
 }
+
+test('fixed frame replay uses both live inputs and reconciles every encoding stage', () => {
+  const output = execFileSync(process.execPath, ['scripts/benchmark-live.mjs', '.', '--frames'], {
+    cwd: join(import.meta.dirname, '..'), encoding: 'utf8', windowsHide: true, timeout: 30000,
+  });
+  const rows = output.trim().split(/\r?\n/).map(line => JSON.parse(line));
+  assert.deepEqual(rows.map(r => r.name), livePlan.names);
+  assert.deepEqual(rows.map(r => [r.windowBits, r.chunkSize]), [[11, 2048], [15, 16384]]);
+  for (const row of rows) {
+    assert.equal(row.warmups, 100);
+    assert.equal(row.samples.length, 400);
+    assert.match(row.rawSha256, /^[a-f0-9]{64}$/);
+    assert.match(row.frameSha256, /^[a-f0-9]{64}$/);
+    assert.ok(row.bytes > 4 && row.rawBytes > 0 && row.cpuMs >= 0 && row.maxRssKiB > 0 && row.heapUsedBytes > 0);
+    for (const { prepareMs, gzipMs, packMs, totalMs } of row.samples) {
+      assert.ok([prepareMs, gzipMs, packMs, totalMs].every(v => Number.isFinite(v) && v >= 0));
+      assert.ok(Math.abs(prepareMs + gzipMs + packMs - totalMs) < 1e-6);
+    }
+  }
+  assert.ok(rows[1].rawBytes > rows[0].rawBytes);
+});
+
+test('metadata cost benchmark separates provider, construction and semantic comparison', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gateway-metadata-bench-'));
+  try {
+    const output = execFileSync(process.execPath, ['scripts/benchmark-gateway-metadata.mjs', dir], {
+      cwd: join(import.meta.dirname, '..'), encoding: 'utf8', windowsHide: true, timeout: 30000,
+      env: { ...process.env, METADATA_BENCH_ITERATIONS: '20000', METADATA_BENCH_ROUNDS: '3' },
+    });
+    const result = JSON.parse(output.trim());
+    assert.equal(result.statusCalls.legacy, 160000);
+    assert.equal(result.statusCalls.optimized, 80000);
+    assert.equal(result.statusCalls.construction, 0);
+    assert.deepEqual(Object.keys(result.mediansMs).sort(), ['addressCompare', 'construction', 'legacy', 'networkCompare', 'optimized']);
+    assert.ok(Object.values(result.mediansMs).every(value => Number.isFinite(value) && value > 0));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('live report groups process medians by scenario and exposes both noisy and slower results', () => {
   const { summary, alerts, losses } = summarize(fixture());
@@ -154,17 +194,76 @@ function timedRow() {
 function tracedRow() {
   const row = timedRow();
   row.publishes = row.injectedMs.map(t => ({
-    kind: 'fast', scheduledMs: t, delayMs: 5, callbackMs: t + 9, writeMs: t + 10,
+    kind: 'fast', scheduledMs: t, delayMs: 5, idleMs: 8, activeMs: 1, callbackMs: t + 9, writeMs: t + 10,
   }));
+  row.frameTrace = [
+    { snapshotMs: .5, encodeMs: 1, writeMs: 2, returnedMs: 2.1, bytes: 800, rawBytes: 1200, kind: 'full' },
+    ...row.injectedMs.map(t => ({ snapshotMs: t + 9, encodeMs: t + 9.5, writeMs: t + 10,
+      returnedMs: t + 10.1, bytes: 200, rawBytes: 310, kind: 'append' })),
+  ];
   return row;
 }
 
+test('initial request and frame boundaries reconcile with writes without changing older reports', () => {
+  const rows = fixture().map(({ group, name, round }) => ({ ...tracedRow(), group, name, round }));
+  Object.assign(rows[0].publishes[0], { delayMs: 0, immediate: true });
+  const { short } = summarize(rows, gatewayPlan).summary;
+  assert.equal(short.requestMs.A, .5);
+  assert.equal(short.snapshotMs.B, .5);
+  assert.equal(short.encodeMs.B, 1);
+  assert.equal(short.updateEncodeMs.A, .5);
+  assert.equal(short.updateRawBytes.B, 32 * 310);
+  assert.equal(short.bytesPerFrame.A, 200);
+  const previous = { ...gatewayPlan, publishTrace: 'gateway-timer-v1' };
+  assert.throws(() => summarize(rows, previous), /loop trace/);
+  for (const row of rows) row.publishes = row.publishes.map(({ idleMs, activeMs, ...event }) => event);
+  assert.equal(summarize(rows, previous).summary.short.bytesPerFrame.A, 200);
+  assert.throws(() => summarize(rows, gatewayPlan), /loop trace/);
+  const { frameTrace, ...old } = previous;
+  assert.throws(() => summarize(rows, old), /Unexpected frame trace/);
+  for (const row of rows) delete row.frameTrace;
+  assert.ok(!('requestMs' in summarize(rows, old).summary.long));
+  assert.throws(() => summarize(rows, previous), /Incomplete frame trace/);
+});
+
+test('a timer can yield to the same batch without losing its original deadline or cancellation', () => {
+  const row = tracedRow();
+  Object.assign(row.publishes[0], { readyMs: 8, idleMs: 7 });
+  row.publishes.unshift({ kind: 'fast', scheduledMs: 0, delayMs: 1, readyMs: 2,
+    idleMs: 1.5, activeMs: .5, cancelledMs: 2.5 });
+  assert.equal(publishWrites(row, gatewayPlan).length, 32);
+  const tail = tailEvidence(row, gatewayPlan);
+  assert.equal(tail.waitMs, 10);
+  for (const patch of [{ idleMs: -1 }, { activeMs: null }, { activeMs: 2 }, { readyMs: -1 },
+    { readyMs: 10 }, { kind: 'regular', delayMs: 250 }, { delayMs: 0, immediate: true }]) {
+    const invalid = structuredClone(row);
+    Object.assign(invalid.publishes[1], patch);
+    assert.throws(() => tailEvidence(invalid, gatewayPlan), /publish/);
+  }
+  row.publishes[0].cancelledMs = 1;
+  assert.throws(() => tailEvidence(row, gatewayPlan), /publish handoff/);
+});
+
+test('invalid frame timing, payload type and byte evidence reject the entire sample', () => {
+  for (const [i, patch] of [[0,{ snapshotMs:-1 }], [0,{ writeMs:1.9 }], [0,{ kind:'append' }],
+    [1,{ snapshotMs:8 }], [1,{ encodeMs:11 }], [1,{ writeMs:9.9 }], [1,{ returnedMs:70 }],
+    [1,{ bytes:201 }], [1,{ rawBytes:null }], [1,{ kind:'full' }]]) {
+    const row = tracedRow();
+    Object.assign(row.frameTrace[i], patch);
+    assert.throws(() => tailEvidence(row, gatewayPlan), /frame/);
+  }
+  const row = tracedRow();
+  row.publishes[0].immediate = true;
+  assert.throws(() => tailEvidence(row, gatewayPlan), /immediate/);
+});
+
 test('a regular batch can preempt a pending fast reply or expire without a write', () => {
   const row = tracedRow();
-  const regular = { kind: 'regular', scheduledMs: 1555, delayMs: 250, callbackMs: 1809, writeMs: 1810 };
+  const regular = { kind: 'regular', scheduledMs: 1555, delayMs: 250, idleMs: 250, activeMs: 4,
+    callbackMs: 1809, writeMs: 1810 };
   row.publishes[30] = { kind: 'fast', scheduledMs: 1800, delayMs: 30, cancelledMs: 1809 };
   row.publishes.splice(26, 0, regular);
-  row.publishes.unshift({ kind: 'regular', scheduledMs: 0, delayMs: 250, callbackMs: 253 });
+  row.publishes.unshift({ kind: 'regular', scheduledMs: 0, delayMs: 250, idleMs: 250, activeMs: 3, callbackMs: 253 });
   assert.equal(publishWrites(row)[30], regular);
   assert.deepEqual(tailEvidence(row, gatewayPlan).publish,
     { ...regular, dueMs: 1805, callbackDriftMs: 4, callbackToWriteMs: 1 });
@@ -178,8 +277,10 @@ test('one fast callback can deliver multiple segments without inventing interven
   row.p95 = 42;
   row.frames--;
   row.wire -= row.frameBytes.pop();
-  const fast = { kind: 'fast', scheduledMs: 1801, delayMs: 90, callbackMs: 1900, writeMs: 1902 };
+  const fast = { kind: 'fast', scheduledMs: 1801, delayMs: 90, idleMs: 97, activeMs: 1, readyMs: 1899,
+    callbackMs: 1900, writeMs: 1902 };
   row.publishes.splice(30, 2, fast);
+  row.frameTrace.splice(31, 2, { ...row.frameTrace[31], snapshotMs:1900, encodeMs:1901, writeMs:1902, returnedMs:1903 });
   const tail = tailEvidence(row, gatewayPlan);
   assert.equal(tail.segment, 32);
   assert.equal(tail.previousWriteMs, 1750);

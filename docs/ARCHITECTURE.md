@@ -19,6 +19,8 @@
 3. [DesktopBridge](../server/desktop-bridge.mjs)负责会话状态与代际校验。`hydrate()` 并行拉取[历史](../server/history-reader.mjs)和实时状态；实时侧经 `bridge → owner → follow → snapshot` 连接、定位、订阅和取得快照。分别记录 `historyReady`、`ready` 和 `writable`；能看历史不等于实时订阅成功，订阅成功也不自动获得写权限。
 4. [状态窗口](../server/state-sync.mjs)优先保留选中聊天，按双方已知版本生成全量或增量；[状态流](../server/state-stream.mjs)在网络背压时合并变化，不无限排队。[SessionService](../android/app/src/main/java/dev/codexlan/remote/SessionService.java)管理单个状态读取循环、网络唤醒、缓存和通知；切换连接或聊天后丢弃过期响应。[MobileState](../android/app/src/main/java/dev/codexlan/remote/MobileState.java)校验并合并，不能对齐时要求新快照。
 5. [MainActivity](../android/app/src/main/java/dev/codexlan/remote/MainActivity.java)在工作线程准备可见行；`ProcessRows` 处理操作分组与展开，`RenderGate` 校验选择代际，避免快速切换或退出页面后显示旧结果。Service 生命周期和 Activity 可见性分开管理。
+6. [WorkspaceCatalog](../android/app/src/main/java/dev/codexlan/remote/WorkspaceCatalog.java)只在当前电脑、在线且获准时维护工作区 ID/名称；[WorkspacePicker](../android/app/src/main/java/dev/codexlan/remote/WorkspacePicker.java)只提交目录中的 opaque ID，不把名称、位置或任意电脑路径当作创建目标。目录刷新和电脑代际变化会清除失效选择。
+7. [SidebarStatus](../android/app/src/main/java/dev/codexlan/remote/SidebarStatus.java)优先采纳实时状态。对未订阅但已标记工作的会话，需间隔至少 4 秒的两次明确空闲结果才清除标记；每轮最多追加一轮分批复查。清理失效 ID 依据完整目录，不依据搜索或工作区筛选结果。
 
 ## 线路与所有权
 
@@ -28,7 +30,9 @@
 
 ## 写操作与旁路
 
-- [RemoteApi](../android/app/src/main/java/dev/codexlan/remote/RemoteApi.java)把状态读取和命令分开。命令结果不确定时只读查询同一回执；网关用幂等键防重，断流恢复不重发命令。实时控制由 [桌面适配器](../server/modern-desktop.mjs)选择旧 IPC 或[兼容桥](../integrations/codexpp-live-bridge/README.md)。
+- [SentMessages](../android/app/src/main/java/dev/codexlan/remote/SentMessages.java)仅在当前配对的 Activity 内存中保存 `start` / `steer` 回显。按会话和操作 ID 更新回执；确认后保留回显，直到实时记录中出现发送前不存在的同文用户消息。先匹配再拼接历史页，避免旧记录吞掉新消息。切换电脑或清除配对时隔离旧回显。
+- [RemoteApi](../android/app/src/main/java/dev/codexlan/remote/RemoteApi.java)把状态读取和命令分开。命令结果不确定时只读查询同一回执；网关用幂等键防重，断流恢复不重发命令。工作区新建会话必须使用新鲜授权目录，并在桌面桥和网关两侧复核设备授权、根目录和原生项目 ID。实时控制由 [桌面适配器](../server/modern-desktop.mjs)选择旧 IPC 或[兼容桥](../integrations/codexpp-live-bridge/README.md)。
+- 网关保留快速回复的 95 ms 限频。窗口未到时仅挂一个不保持引用的定时器，到期或无剩余时间时由 `queueReply()` 排一次保持引用的 `setImmediate`，同轮就绪的分段可共用一帧。普通批次、紧急状态和关闭路径由 `cancelReply()` 取消任一阶段；写出时仍复核订阅、背压和授权。合成测试计至网关写出，不代表手机绘制。
 - [UploadStore](../server/upload-store.mjs)按设备和聊天管理原始字节、断点及完成回执。上传完成只是形成草稿；命令解析附件后才提交给桌面。[电脑文件](../server/computer-files.mjs)与[聊天文件](../server/chat-files.mjs)各自限定可读范围。
 - [笔记同步](../desktop/live-sync.mjs)与聊天桥独立。能探测到端口、收到数据库响应、推进复制检查点及两端内容一致是四种不同证据，详见[配置指南](CONFIGURATION.md)。
 

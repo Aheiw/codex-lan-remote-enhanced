@@ -12,7 +12,50 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const MAX_PAIRED_DEVICES = 16;
 const MAX_DIRECT_DEVICES = 128;
 const MAX_HISTORY_FILES_PER_DEVICE = 1024;
+const hasOwn = Object.prototype.hasOwnProperty;
 function fail(status, message) { return Object.assign(new Error(message), { status }); }
+export function sameShallowFields(left, right, ignored) {
+  const leftValue = left || {};
+  const rightValue = right || {};
+  const leftKeys = Object.keys(leftValue);
+  const rightKeys = Object.keys(rightValue);
+  if (ignored === undefined && leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (key === ignored) continue;
+    if (!hasOwn.call(rightValue, key) || leftValue[key] !== rightValue[key]) return false;
+  }
+  if (ignored !== undefined) {
+    for (const key of rightKeys) {
+      if (key !== ignored && !hasOwn.call(leftValue, key)) return false;
+    }
+  }
+  return true;
+}
+export function sameConnectionAddresses(left, right) { return sameShallowFields(left, right); }
+export function sameNetworkPath(left, right) {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+  const leftKeys = Object.keys(left), rightKeys = Object.keys(right);
+  let leftCount = 0, rightCount = 0;
+  for (const key of leftKeys) if (key !== 'updatedAt') leftCount++;
+  for (const key of rightKeys) if (key !== 'updatedAt') rightCount++;
+  if (leftCount !== rightCount) return false;
+  for (const key of leftKeys) {
+    if (key === 'updatedAt') continue;
+    if (!hasOwn.call(right, key)) return false;
+    if (key !== 'paths') {
+      if (left[key] !== right[key]) return false;
+      continue;
+    }
+    const leftPaths = Array.isArray(left[key]) ? left[key] : [];
+    const rightPaths = Array.isArray(right[key]) ? right[key] : [];
+    if (leftPaths.length !== rightPaths.length) return false;
+    for (let j = 0; j < leftPaths.length; j++) {
+      if (!sameShallowFields(leftPaths[j] || {}, rightPaths[j] || {}, 'updatedAt')) return false;
+    }
+  }
+  return true;
+}
 async function body(request,maxBytes=65536) {
   if (!request.headers['content-type']?.startsWith('application/json')) throw fail(415, '需要 JSON 请求');
   let size = 0; const chunks = [];
@@ -137,13 +180,34 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
   };
   let version = 0, fileReads = 0, historyReads = 0;
   const waiters = new Set();
-  let publishTimer, replyTimer, lastReplyAt = -Infinity, dirty = false, pendingUrgent = false;
+  let fastMetadata, fastMetadataRevision = 0;
+  function getFastMetadata() {
+    const addresses = { ...connectionAddresses };
+    const networkPath = networkPathProvider() || {};
+    if (!fastMetadata || !sameConnectionAddresses(fastMetadata.connectionAddresses, addresses)
+        || !sameNetworkPath(fastMetadata.networkPath, networkPath)) {
+      fastMetadata = { desktopVersion, deviceId, connectionAddresses: addresses, networkPath };
+      fastMetadataRevision++;
+    }
+    return { value: fastMetadata, revision: fastMetadataRevision };
+  }
+  let publishTimer, replyTimer, replyImmediate, lastReplyAt = -Infinity, dirty = false, pendingUrgent = false;
   const replying = new Set();
+  function cancelReply() {
+    if (replyTimer) clearTimeout(replyTimer);
+    if (replyImmediate) clearImmediate(replyImmediate);
+    replyTimer = replyImmediate = null;
+  }
+  function queueReply() {
+    replyTimer = null;
+    // Let already-ready deltas join this frame instead of waiting another 95 ms.
+    // Keep this one turn referenced so an idle poll need not wait for other I/O.
+    replyImmediate = setImmediate(publish, true);
+  }
   // Fast readers can advance before the next regular batch. Other streams and long
   // polls catch up from their own baseline, without repeating the same version.
   function publish(fast = false) {
-    clearTimeout(replyTimer);
-    replyTimer = null;
+    cancelReply();
     if (dirty) version++;
     dirty = false;
     if (!fast) {
@@ -165,7 +229,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
     if (urgent === true) {
       pendingUrgent = true;
       clearTimeout(publishTimer);
-      clearTimeout(replyTimer);
+      cancelReply();
       publishTimer = setTimeout(publish, 0).unref();
       return;
     }
@@ -174,7 +238,11 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
     for (const stream of streams.values()) {
       if (!stream.fastReplies || stream.threadId !== replyThread || stream.backlogged) continue;
       replying.add(replyThread);
-      replyTimer ??= setTimeout(publish, Math.max(0, lastReplyAt + 95 - performance.now()), true).unref();
+      if (!replyTimer && !replyImmediate) {
+        const remaining = lastReplyAt + 95 - performance.now();
+        if (remaining <= 0) queueReply();
+        else replyTimer = setTimeout(queueReply, remaining).unref();
+      }
       break;
     }
   };
@@ -354,6 +422,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       }
       if (request.method === 'GET' && url.pathname === '/v1/threads') {
         const threads=await bridge.catalog(), canCreateThreads=!!bridge.allowSelectedChats&&!!bridge.chatCreator;
+        if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
         const workspaces=canCreateThreads ? Array.from(bridge.historyReader?.workspaces?.values()||[],({id,name})=>({id,name})) : [];
         reply(response, 200, { threads,workspaces,canCreateThreads,canManageThreads:canCreateThreads }); return;
       }
@@ -381,14 +450,19 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       }
       if(request.method==='POST'&&url.pathname==='/v1/threads/new'){
         const input=await body(request),id=request.headers['idempotency-key'];
-        if((typeof input.baseThreadId==='string')===(typeof input.workspaceId==='string')||input.name!==undefined&&(typeof input.name!=='string'||input.name.length>80))throw fail(400,'请选择项目，会话名称最多 80 字符');
+        const target = input.workspaceId ?? input.baseThreadId;
+        if (('baseThreadId' in input) === ('workspaceId' in input) || typeof target !== 'string' || !target.trim()
+          || Object.keys(input).some(key => !['baseThreadId','workspaceId','name'].includes(key))
+          || input.name !== undefined && (typeof input.name !== 'string' || input.name.length > 80))
+          throw fail(400,'请选择项目，会话名称最多 80 字符');
         if(typeof id!=='string'||!/^[a-zA-Z0-9-]{16,80}$/.test(id))throw fail(400,'缺少有效操作编号');
         const key=`${sessionHash}:${id}`,payloadHash=hash(JSON.stringify({operation:'new-thread',...input}));
         try{
           const created=await runIdempotent(key,payloadHash,async()=>{
             if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');
-            return bridge.createThread(input);
+            return bridge.createThread(input, () => sessions.has(sessionHash));
           });
+          if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
           selections.set(sessionHash,created.id);reply(response,200,created);
         }catch(error){throw fail(error.status||409,error.message);}return;
       }
@@ -517,7 +591,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
           const replyPrefixes = url.searchParams.get('replyPrefixes');
           const prefixMin = replyPrefixes === '2' ? 4096 : replyPrefixes === '1' ? 8192 : 0;
           const fastReplies = timelineReplies && replyPrefixes === '2' && url.searchParams.get('replyAppend') === '1';
-          let appendBase, metadataDigest;
+          let appendBase, metadataRevision;
           streams.get(sessionHash)?.stop();
           const requestedAfter = url.searchParams.get('after') || '';
           const stream = streamState(response, previous => {
@@ -537,10 +611,12 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
             if (fastReplies) appendBase = compactLiveReply(threads[0], result.payload, appendBase);
             const prior = sameWindow && previous === cached.latest ? previous : undefined;
             syncWindows.set(sessionHash, {latest:result.baseline, prior, threadId, timelineReplies, prefixMin});
-            const metadata = {desktopVersion, deviceId, connectionAddresses, networkPath: networkPathProvider() || {}};
-            const digest = fastReplies ? hash(JSON.stringify(metadata)) : undefined;
-            const unchanged = result.payload.threads[0]?.replyAppend && metadataDigest === digest;
-            metadataDigest = digest;
+            const state = fastReplies
+              ? getFastMetadata()
+              : {value: {desktopVersion, deviceId, connectionAddresses, networkPath: networkPathProvider() || {}}, revision: undefined};
+            const unchanged = fastReplies && result.payload.threads[0]?.replyAppend && metadataRevision === state.revision;
+            metadataRevision = state.revision;
+            const metadata = state.value;
             return { baseline: result.baseline, payload: { version, ...(!unchanged && metadata), ...result.payload } };
           }, () => {
             const device = sessions.get(sessionHash);
@@ -643,7 +719,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
     }
   }
   manageStreams(server);
-  server.on('close', () => { clearTimeout(publishTimer); clearTimeout(replyTimer); bridge.off('changed', changed); for (const wake of [...waiters]) wake(); });
+  server.on('close', () => { clearTimeout(publishTimer); cancelReply(); bridge.off('changed', changed); for (const wake of [...waiters]) wake(); });
   return {
     createListener({ confirmDirect } = {}) {
       return manageStreams(https.createServer(listenerOptions, (req, res) => handleRequest(req, res, confirmDirect)));

@@ -384,6 +384,26 @@ test('proxy request projection prefers the most recent attempt code over its mes
   client.close();
 });
 
+test('proxy request projection indexes watched chats while preserving first match and count', () => {
+  const client=new ModernDesktopClient();
+  client.watching=new Set(['chat','other']);
+  const events=[];
+  client.on('proxyStatus',e=>events.push(e));
+  client.publishRequests([
+    {threadId:'local:chat',phase:'first',model:'one',attemptDetails:[]},
+    {threadId:'chat',phase:'second',model:'two',attemptDetails:[]},
+    {threadId:'unwatched',phase:'ignored',model:'nope',attemptDetails:[]},
+    {threadId:'local:other',phase:'other',model:'three',attemptDetails:[]},
+  ]);
+  assert.deepEqual(events.map(event=>event.conversationId),['chat','other']);
+  assert.equal(events[0].status.phase,'first');
+  assert.equal(events[0].status.model,'one');
+  assert.equal(events[0].status.additional,1);
+  assert.equal(events[1].status.phase,'other');
+  assert.equal(events[1].status.additional,0);
+  client.close();
+});
+
 test('editing history guards the target and drops superseded turns even after a late history read', async t => {
   const client = new ModernDesktopClient({controlThreadIds:['chat']});
   const bridge = new DesktopBridge([{id:'chat'}]);

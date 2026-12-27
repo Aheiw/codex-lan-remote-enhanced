@@ -23,6 +23,7 @@
 | 验证配对 | `GET /v1/session` 验证 `authenticated`；`.60` 前桌面仅支持该路径的 DELETE | [仅 404 回退到 GET /v1/threads](../android/app/src/main/java/dev/codexlan/remote/DirectConnection.java)，不能把 401、403 或证书错误当作旧版。 |
 | 状态同步 | `.46` 起支持 `delta=1&stream=1`；`application/x-codex-state-v1` 为 4 字节大端长度和独立 gzip JSON，零长为心跳，默认间隔 10 秒，解压后最多 8 MiB | 旧端返回 JSON 时继续轮询，5 分钟后再尝试协商；新端可用上次合并版本续流，窗口缺失则全量。符合条件的流故障回退轮询，30 秒后再试。 |
 | 回复增量 | `timelineReplies`、`replyPrefixes`、`replyAppend` 分别协商，旧端可发送完整回复 | 增量必须匹配基线；不能合并时请求快照，不猜测或拼接缺失正文。 |
+| 工作区目录与新建会话 | `.78` 网关在获准且已配对时返回工作区 ID/名称及 `canCreateThreads`；手机只回传目录中的 `workspaceId`，旧端仍可使用已有会话目录 | 创建请求只能包含一个 `workspaceId` 或旧式 `baseThreadId`，不能传电脑路径、显示名称或任意线程 ID；目录刷新、项目移除和撤权必须失败，不把缓存目录当作新授权。 |
 | 上传 | `GET /v1/upload/chunk` 返回 `batchBytes` 后才按能力发送 `Upload-Batch: 1`，单批最多 32 MiB | 旧端或乱序缺口使用 1 MiB 分片；仅首次断点查询 404 回退整文件。409 仅 `UPLOAD_OFFSET_CHANGED` 可按偏移变化处理。 |
 | 命令回执 | `GET /v1/command/receipt` 按原请求标识查结果 | 旧端 404 停止查询；结果未知不代表执行失败，不盲目重发。 |
 

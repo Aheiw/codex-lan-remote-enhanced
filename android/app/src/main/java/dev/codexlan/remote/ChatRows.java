@@ -282,7 +282,6 @@ final class ChatRows {
     }
 
     static List<Row> build(JSONObject thread, History history) throws Exception {
-        ArrayList<Row> rows=new ArrayList<>();
         String chat=thread.optString("id");
         boolean terminalStatusReady=MobileState.terminalStatusReady(thread);
         boolean working=ConversationStatus.working(thread);
@@ -296,6 +295,9 @@ final class ChatRows {
         boolean hasTimelineSummary = false;
         JSONArray turns=thread.optJSONArray("turns");
         boolean empty = turns == null || turns.length() == 0;
+        // Most turns produce four rows; bound the hint so unusually long histories do not over-reserve.
+        int initialRows = turns == null ? 0 : Math.min(turns.length(), 8192 / 4) * 4;
+        ArrayList<Row> rows=new ArrayList<>(initialRows);
         if (history != null && (empty || turns.length() == 1)) {
             history.turns.clear();
             history = null;

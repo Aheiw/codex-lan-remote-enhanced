@@ -118,6 +118,32 @@ test('new chat in an empty project resolves the desktop root and native project 
   assert.equal((await bridge.catalog()).find(row=>row.id==='new-chat').workspaceId,'empty');
 });
 
+test('project creation target must survive a fresh catalog read and device recheck', async t => {
+  let writes = 0, reads = 0;
+  const {bridge} = fixture([], {allowSelectedChats:true,chatCreator:{create:async()=>{ writes++; }}});
+  t.after(()=>bridge.close());
+  const project = {id:'p',nativeId:'native',name:'Project',rootPaths:['D:/approved']};
+  let next = project, authorized = true;
+  bridge.historyReader.list = async () => {
+    reads++;
+    if (next === 'error') throw Error('Unavailable');
+    bridge.historyReader.workspaces = new Map(next ? [['p',next]] : []);
+    return [];
+  };
+  await bridge.catalog();
+  for (next of ['error', {...project,rootPaths:['D:/other']}, {...project,nativeId:'other'}, null]) {
+    bridge.historyReader.workspaces = new Map([['p',project]]);
+    await assert.rejects(bridge.createThread({workspaceId:'p'}), /工作区/);
+  }
+  next = project;
+  await bridge.refreshCatalog({force:true});
+  const pending = bridge.createThread({workspaceId:'p'}, () => authorized);
+  authorized = false;
+  await assert.rejects(pending, /撤销/);
+  assert.equal(reads,7);
+  assert.equal(writes,0);
+});
+
 test('sidebar reads live status only for permitted catalog rows without opening chats', async t => {
   const {bridge,client}=fixture([],{allowSelectedChats:true});
   t.after(()=>bridge.close());
@@ -419,6 +445,30 @@ test('speed must exist in the model catalog and be confirmed by live thread stat
   await assert.rejects(bridge.command('active',{op:'model',model:'one',effort:'high',serviceTier:'invented'}),/速度/);
   await bridge.command('active',{op:'model',model:'one',effort:'high',serviceTier:'priority'});
   assert.equal(bridge.snapshot()[0].serviceTier,'priority');assert.equal((await bridge.modelOptions('active')).current.serviceTier,'priority');
+});
+test('proxy status compares fixed fields and suppresses equivalent updates', async t => {
+  const {bridge, client} = fixture([{id:'active'}]); t.after(() => bridge.close());
+  await bridge.connect();
+  const changed = [];
+  bridge.on('changed', () => changed.push(bridge.thread('active')?.requestStatus));
+  const status = {
+    phase:'generating', model:'gpt-5', relayName:'渠道甲', firstTokenMs:410,
+    startedAtMs:1730000000000, autoRetries:2, attempts:3,
+    estimatedOutputTokens:8192, additional:1, lastError:'',
+  };
+  const emit = value => client.emit('proxyStatus', {
+    conversationId:'active', status:value, observedAtMs:Date.now(),
+  });
+  emit(status);
+  assert.equal(changed.length, 1);
+  emit({...status});
+  assert.equal(changed.length, 1);
+  emit({...status, attempts:4});
+  assert.equal(changed.length, 2);
+  emit(null);
+  assert.equal(changed.length, 3);
+  emit(undefined);
+  assert.equal(changed.length, 3);
 });
 function fixture(threads, options = {}) {
   const client = new Client();

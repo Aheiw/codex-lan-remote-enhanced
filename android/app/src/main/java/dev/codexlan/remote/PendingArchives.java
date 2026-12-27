@@ -1,5 +1,6 @@
 package dev.codexlan.remote;
 
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -17,6 +18,12 @@ final class PendingArchives {
     void finish(String id) { ids.remove(id); }
     void clear() { ids.clear(); }
     boolean hides(String owner, String id) { return computer.equals(owner) && ids.contains(id); }
+    Set<String> hiddenIn(String owner, Set<String> catalog) {
+        if (ids.isEmpty() || !computer.equals(owner)) return Collections.emptySet();
+        Set<String> hidden = new HashSet<>(ids);
+        hidden.retainAll(catalog);
+        return hidden;
+    }
     String label(String owner) {
         if (!computer.equals(owner) || ids.isEmpty()) return "";
         return ids.size() == 1 ? "归档中…" : "正在归档 " + ids.size() + " 个会话…";

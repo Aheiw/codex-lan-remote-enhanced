@@ -109,8 +109,8 @@ function summarizeTurn(turn) {
   };
 }
 
-export function summarizeThread(state, turnCache = null) {
-  const turns = getTurns(state);
+export function summarizeThread(state, turnCache = null, sourceTurns = getTurns(state)) {
+  const turns = sourceTurns;
   const latest = turns.at(-1);
   const active = latest?.status === 'inProgress' ? latest : null;
   const summarizedTurns = turns.map(turn => {

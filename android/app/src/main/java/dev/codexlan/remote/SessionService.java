@@ -885,10 +885,8 @@ public final class SessionService extends Service {
                     if(stopped || syncRecovery.blocked() || owner != api || epoch != refreshVersion || revision != catalogRevision) return;
                     catalogSynced=true;
                     catalogRows=rows;
-                    latest=MobileState.pruneCatalog(latest,rows);
-                    latest.put("workspaces",response.optJSONArray("workspaces"));
+                    latest=MobileState.applyCatalog(latest,response);
                     received=true;
-                    latest.put("canManageThreads",response.optBoolean("canManageThreads",latest.optBoolean("canManageThreads")));
                     if(!selection.isEmpty()&&!MobileState.catalogContains(rows,selection)){
                         recoveredSelectionFrom=selection;selection=latest.optString("selectedThreadId");refreshVersion++;switched=true;
                     }else if((selection==null||selection.isEmpty())&&rows.length()>0){
@@ -1021,13 +1019,21 @@ public final class SessionService extends Service {
                     try{polling.call("POST", "/v1/select", new JSONObject().put("threadId", desired), null, 4000, 12000);opened=desired;}
                     catch(RemoteApi.ApiException error){
                         if(error.status!=404&&error.status!=403)throw error;
-                        JSONArray available=polling.call("GET","/v1/threads",null,null).getJSONArray("threads");
+                        JSONObject catalog = polling.call("GET","/v1/threads",null,null);
+                        JSONArray available=catalog.getJSONArray("threads");
                         if(MobileState.pollObsolete(epoch,refreshVersion,requestedSelection,selection,owner==api))continue;
                         // Older plugins may report a deleted/out-of-scope saved chat as 403.
                         // Only recover when the server's authorized catalog no longer contains it.
                         if(MobileState.catalogContains(available,desired))throw error;
-                        String replacement=MobileState.replacementSelection(available,desired);catalogSynced=true;catalogRows=available;recoveredSelectionFrom=desired;selection=replacement;
-                        refreshVersion++;synchronized(stateLock){latest=MobileState.pruneCatalog(latest,available).put("selectedThreadId",replacement).put("recoveredSelectionFrom",desired).put("online",true);}saveHistory();broadcast();version="";opened="";continue;
+                        String replacement=MobileState.replacementSelection(available,desired);
+                        synchronized (stateLock) {
+                            if (stopped || MobileState.pollObsolete(epoch,refreshVersion,requestedSelection,selection,owner==api)) continue;
+                            latest=MobileState.applyCatalog(latest,catalog).put("selectedThreadId",replacement)
+                                .put("recoveredSelectionFrom",desired).put("online",true);
+                            catalogSynced=true;catalogRows=available;recoveredSelectionFrom=desired;selection=replacement;
+                            refreshVersion++;
+                        }
+                        saveHistory();broadcast();version="";opened="";continue;
                     } finally {
                         Diagnostics.recordPhase("sync.select_chat", SystemClock.elapsedRealtime() - selectStarted);
                     }

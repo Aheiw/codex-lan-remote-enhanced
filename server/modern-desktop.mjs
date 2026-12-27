@@ -26,6 +26,9 @@ function requestRoute(route) {
   const path = value.split(/[?#]/, 1)[0];
   return (path.startsWith('/') ? path : '/').slice(0, 160);
 }
+function cacheRequestStateSignature(state, signature) {
+  Object.defineProperty(state, 'requestStateSignature', {value:signature, writable:true, configurable:true});
+}
 function preserveSummary(previous, item) {
   if (previous?.type === item.type && item.type === 'commandExecution' && previous.command && !item.command) {
     item = {...item, command:previous.command};
@@ -49,7 +52,10 @@ function preserveSummary(previous, item) {
 
 export function applyNativeEvent(state,method,params) {
   const task=taskEvent(state,method,params);
-  if(task!==undefined)return task;
+  if(task!==undefined) {
+    if(task && method==='serverRequest/resolved') cacheRequestStateSignature(state,JSON.stringify(state.requests));
+    return task;
+  }
   if(method==='error'&&!params.willRetry&&state.compaction?.status==='inProgress')state.compaction={status:'failed'};
   if(method==='thread/settings/updated') {state.latestThreadSettings={...params.threadSettings};state.latestModel=params.threadSettings?.model;return true;}
   if(method==='thread/status/changed') {state.threadRuntimeStatus=params.status;return true;}
@@ -200,9 +206,17 @@ export class ModernDesktopClient extends EventEmitter {
   }
   publishRequests(requests) {
     const observedAtMs=Date.now();
+    const grouped = new Map();
+    for (const item of requests) {
+      const conversationId = String(item?.threadId || '').replace(/^local:/,'').trim();
+      if (!this.watching.has(conversationId)) continue;
+      const entry = grouped.get(conversationId);
+      if (entry) entry.count++;
+      else grouped.set(conversationId, { request: item, count: 1 });
+    }
     for(const conversationId of this.watching) {
-      const matches=requests.filter(item=>String(item?.threadId || '').replace(/^local:/,'').trim()===conversationId);
-      const request=matches[0];
+      const match = grouped.get(conversationId);
+      const request = match?.request;
       const last=Array.isArray(request?.attemptDetails) ? request.attemptDetails.at(-1) : null;
       const status=request ? {
         phase:String(request.phase || '').slice(0,32), model:String(request.upstreamModel || request.model || '').slice(0,180),
@@ -210,7 +224,7 @@ export class ModernDesktopClient extends EventEmitter {
         firstTokenMs:Math.max(0, Number(request.firstTokenMs) || 0),
         startedAtMs:Number(request.startedAtMs)||0, autoRetries:Number(request.autoRetries)||0,
         attempts:Number(request.attempts)||0, estimatedOutputTokens:Number(request.estimatedOutputTokens)||0,
-        additional:matches.length-1, lastError:taskFailureDetail({error:last?.code || last?.message}).slice(0,80),
+        additional:match.count-1, lastError:taskFailureDetail({error:last?.code || last?.message}).slice(0,80),
       } : null;
       this.emit('proxyStatus',{conversationId,status,observedAtMs});
     }
@@ -647,8 +661,11 @@ export class ModernDesktopClient extends EventEmitter {
       state.latestThreadSettings=this.settings.get(id);
       changed=true;
     }
-    if(Array.isArray(data.requests)&&JSON.stringify(state.requests)!==JSON.stringify(data.requests)){
-      state.requests=data.requests;changed=true;
+    if(Array.isArray(data.requests)){
+      const nextSignature=JSON.stringify(data.requests);
+      const previousSignature=state.requestStateSignature??JSON.stringify(state.requests);
+      if(previousSignature!==nextSignature){state.requests=data.requests;changed=true;}
+      cacheRequestStateSignature(state,nextSignature);
     }
     if(progress===state.progress&&data.steps?.length&&data.turnId===state.turns.at(-1)?.turnId&&state.progress?.turnId!==data.turnId){
       state.progress={turnId:data.turnId,steps:data.steps};changed=true;

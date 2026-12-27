@@ -12,7 +12,7 @@ import { createGateway } from '../server/gateway.mjs';
 import { streamState } from '../server/state-stream.mjs';
 import { DesktopBridge } from '../server/desktop-bridge.mjs';
 import { HistoryReader } from '../server/history-reader.mjs';
-import { gunzipSync } from 'node:zlib';
+import { gzipSync, gunzipSync } from 'node:zlib';
 import { fileReference } from '../server/chat-files.mjs';
 import { networkInterfaces } from 'node:os';
 import { privateV4 } from '../server/lan-access.mjs';
@@ -20,7 +20,7 @@ import { UploadStore } from '../server/upload-store.mjs';
 import { ComputerFiles } from '../server/computer-files.mjs';
 import { computerFixture } from './computer-fixture.mjs';
 import { runInNewContext } from 'node:vm';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
 import { ModernDesktopClient } from '../server/modern-desktop.mjs';
 import createBridge from '../integrations/codexpp-live-bridge/backend.mjs';
 
@@ -248,6 +248,71 @@ test('live appends require opt-in, stable metadata and a verified prefix on the 
   }
 });
 
+test('fast metadata comparison ignores key order and volatile timestamps', {timeout:10000}, async t => {
+  let revision = 0, text = '甲'.repeat(4095), flip = false;
+  const f = await fixture(t, {
+    networkPathProvider: () => {
+      flip = !flip;
+      const path = flip
+        ? {lossRate:0, transport:'tcp', route:'直连', latencyMs:4, updatedAt:`probe-${flip}`}
+        : {route:'直连', latencyMs:4, transport:'tcp', lossRate:0, updatedAt:`probe-${flip}`};
+      return flip
+        ? {paths:[path], label:'直连', updatedAt:`probe-${flip}`, route:'direct', mode:'lan'}
+        : {mode:'lan', route:'direct', updatedAt:`probe-${flip}`, label:'直连', paths:[path]};
+    },
+  });
+  f.bridge.snapshot = () => [{id:'allowed-chat',ready:true,historyReady:true,revision,writable:true,activeTurnId:'t',turns:[
+    {id:'t',status:'inProgress',agentMessages:[text],timeline:[{type:'message',id:'m',text}]},
+  ]}];
+  const headers = {authorization:'Bearer '+await f.pair()};
+  const stream = await openStateStream(f.gateway.server,
+    '/v1/state?delta=1&stream=1&timelineReplies=1&replyPrefixes=2&replyAppend=1', headers);
+  let base = await stream.read();
+  assert.ok(base.connectionAddresses);
+  for (const suffix of ['a','b']) {
+    text += suffix;
+    revision++;
+    f.bridge.emit('changed', false, 'allowed-chat');
+    const next = await stream.read();
+    assert.equal(next.baseVersion, base.version);
+    assert.equal(next.connectionAddresses, undefined);
+    assert.equal(next.networkPath, undefined);
+    assert.ok(next.threads[0].replyAppend);
+    base = next;
+  }
+  stream.res.destroy();
+});
+
+test('fast metadata comparison republishes direct provider path changes', {timeout:10000}, async t => {
+  let revision = 0, text = '甲'.repeat(4095), latencyMs = 4;
+  const f = await fixture(t, {
+    networkPathProvider: () => ({
+      mode: 'lan',
+      route: 'direct',
+      label: '直连',
+      paths: [{route:'直连', transport:'tcp', latencyMs, lossRate:0, updatedAt:String(revision)}],
+      updatedAt: String(revision),
+    }),
+  });
+  f.bridge.snapshot = () => [{id:'allowed-chat',ready:true,historyReady:true,revision,writable:true,activeTurnId:'t',turns:[
+    {id:'t',status:'inProgress',agentMessages:[text],timeline:[{type:'message',id:'m',text}]},
+  ]}];
+  const headers = {authorization:'Bearer '+await f.pair()};
+  const stream = await openStateStream(f.gateway.server,
+    '/v1/state?delta=1&stream=1&timelineReplies=1&replyPrefixes=2&replyAppend=1', headers);
+  let base = await stream.read();
+  assert.equal(base.networkPath.paths[0].latencyMs, 4);
+  latencyMs = 9;
+  revision++;
+  text += 'a';
+  f.bridge.emit('changed', false, 'allowed-chat');
+  const next = await stream.read();
+  assert.equal(next.networkPath.paths[0].latencyMs, 9);
+  assert.equal(next.networkPath.paths[0].lossRate, 0);
+  assert.ok(next.threads[0].replyAppend);
+  stream.res.destroy();
+});
+
 test('only the same stream format, device and chat can repair one lost update', {timeout:10000}, async t => {
   const f = await fixture(t);
   const headers = {authorization:'Bearer '+await f.pair()};
@@ -333,7 +398,7 @@ test('fast replies only advance the watching phone; other readers catch up once'
   const devices = tokens.map(token => ({tokenHash:createHash('sha256').update(token).digest('hex')}));
   const {server} = createGateway({bridge,devices});
   t.after(() => server.close());
-  t.mock.timers.enable({apis:['setTimeout']});
+  t.mock.timers.enable({apis:['setTimeout','setImmediate']});
   const [fast,legacy,slow] = tokens.map((token,index) => {
     const response = new EventEmitter(), frames = [];
     response.writeHead = status => assert.equal(status,200);
@@ -347,7 +412,9 @@ test('fast replies only advance the watching phone; other readers catch up once'
   const counts = () => [fast,legacy,slow].map(x => x.frames.length);
   assert.deepEqual(counts(),[1,1,1]);
   bridge.emit('changed',false,'allowed-chat');
-  t.mock.timers.tick(1);
+  bridge.emit('changed',false,'allowed-chat');
+  assert.deepEqual(counts(),[1,1,1]);
+  t.mock.timers.tick(0);
   assert.deepEqual(counts(),[2,1,1]);
   slow.response.emit('drain');
   assert.deepEqual(counts(),[2,1,1]);
@@ -362,6 +429,114 @@ test('fast replies only advance the watching phone; other readers catch up once'
   assert.deepEqual(counts(),[3,3,3]);
   t.mock.timers.tick(250);
   assert.deepEqual(counts(),[3,3,3]);
+});
+
+function fastReader(t) {
+  const bridge = new FakeBridge(), token = 'a'.repeat(64);
+  const {server} = createGateway({bridge, devices:[{tokenHash:createHash('sha256').update(token).digest('hex')}]});
+  const response = new EventEmitter(), versions = [];
+  t.after(() => { response.emit('close'); server.close(); });
+  response.writeHead = response.destroy = () => {};
+  response.write = frame => { versions.push(JSON.parse(gunzipSync(frame.subarray(4))).version); return true; };
+  t.mock.timers.enable({apis:['setTimeout']});
+  const scheduled = t.mock.method(globalThis, 'setImmediate');
+  const cancelled = t.mock.method(globalThis, 'clearImmediate');
+  server.emit('request',{method:'GET',socket:{server,setTimeout(){}},headers:{authorization:'Bearer '+token},
+    url:'/v1/state?delta=1&stream=1&timelineReplies=1&replyPrefixes=2&replyAppend=1'},response);
+  return { bridge, server, versions, scheduled, cancelled };
+}
+
+test('a due reply keeps one immediate referenced until urgent state cancels it', t => {
+  const { bridge, versions, scheduled, cancelled } = fastReader(t);
+  bridge.emit('changed', false, 'allowed-chat');
+  bridge.emit('changed', false, 'allowed-chat');
+  assert.equal(scheduled.mock.callCount(),1);
+  const pending = scheduled.mock.calls[0].result;
+  assert.ok(pending.hasRef());
+  bridge.emit('changed', true);
+  assert.equal(cancelled.mock.callCount(),1);
+  assert.equal(cancelled.mock.calls[0].arguments[0],pending);
+  assert.deepEqual(versions,[0]);
+  t.mock.timers.tick(1);
+  assert.deepEqual(versions,[0,1]);
+  bridge.emit('changed', false, 'allowed-chat');
+  t.mock.timers.tick(0);
+  assert.equal(scheduled.mock.callCount(),1);
+  assert.deepEqual(versions,[0,1]);
+  t.mock.timers.tick(250);
+  assert.deepEqual(versions,[0,1,2]);
+});
+
+test('a timed reply includes a delta arriving after expiry but before the check phase', async t => {
+  const { bridge, versions, scheduled } = fastReader(t);
+  t.mock.method(performance, 'now', () => 0);
+  const snapshots = [];
+  let text = '';
+  const snapshot = bridge.snapshot.bind(bridge);
+  bridge.snapshot = () => { snapshots.push(text); return snapshot(); };
+  const delta = value => { text += value; bridge.emit('changed', false, 'allowed-chat'); };
+  delta('a');
+  await nextTurn();
+  delta('b');
+  t.mock.timers.tick(94);
+  assert.equal(scheduled.mock.callCount(), 1);
+  t.mock.timers.tick(1);
+  assert.ok(scheduled.mock.calls[1].result.hasRef());
+  delta('c');
+  assert.equal(scheduled.mock.callCount(), 2);
+  assert.deepEqual(versions, [0, 1]);
+  await nextTurn();
+  t.mock.timers.tick(250);
+  await nextTurn();
+  assert.deepEqual(versions, [0, 1, 2]);
+  assert.deepEqual(snapshots, ['a', 'abc']);
+});
+
+for (const preempt of ['regular', 'urgent', 'close']) {
+  test(`${preempt} cancels an expired reply before its queued write`, async t => {
+    const { bridge, server, versions, scheduled, cancelled } = fastReader(t);
+    t.mock.method(performance, 'now', () => 0);
+    bridge.emit('changed', false, 'allowed-chat');
+    await nextTurn();
+    bridge.emit('changed', false, 'allowed-chat');
+    t.mock.timers.tick(95);
+    const pending = scheduled.mock.calls[1].result;
+    if (preempt === 'close') server.emit('close');
+    if (preempt === 'urgent') bridge.emit('changed', true);
+    t.mock.timers.tick(250);
+    assert.equal(cancelled.mock.calls.at(-1).arguments[0], pending);
+    await nextTurn();
+    assert.deepEqual(versions, preempt === 'close' ? [0, 1] : [0, 1, 2]);
+  });
+}
+
+test('state frames preserve standalone gzip members across window sizes and reject oversized UTF-8', t => {
+  const res = new EventEmitter();
+  let payload, frame, writes = 0, stops = 0;
+  res.writeHead = res.destroy = () => {};
+  res.write = bytes => { frame = bytes; writes++; return true; };
+  const stream = streamState(res, () => ({ payload }), () => true, () => stops++);
+  t.after(stream.stop);
+  const text = Array.from({length: 520}, (_, i) => createHash('sha256').update(String(i)).digest('hex')).join('');
+  const overhead = Buffer.byteLength(JSON.stringify({ text: '中文' }));
+  for (const limit of [512, 1024, 16384, 32768]) {
+    for (const size of [limit - 1, limit, limit + 1]) {
+      payload = { text: '中文' + text.slice(0, size - overhead) };
+      const raw = Buffer.from(JSON.stringify(payload));
+      assert.equal(raw.length, size);
+      frame = undefined;
+      stream.send();
+      assert.equal(frame.readUInt32BE(), frame.length - 4);
+      assert.deepEqual(gunzipSync(frame.subarray(4)), raw);
+      assert.deepEqual(frame.subarray(4), gzipSync(raw, {level: 1}));
+    }
+  }
+  assert.equal(stops, 0);
+  const before = writes;
+  payload = { text: '界'.repeat(3 * 1024 * 1024) };
+  stream.send();
+  assert.equal(stops, 1);
+  assert.equal(writes, before);
 });
 
 test('a slow reader receives a single catch-up frame and idle heartbeat', {timeout:2000}, async t => {
@@ -1029,6 +1204,43 @@ test('bridge enforces live approval identity, offered choices, and single submis
   await assert.rejects(bridge.command('allowed-chat', { op: 'approve', requestId: 15, decision: 'cancel' }), /已提交/);
   assert.equal(count, 1);
   await assert.rejects(bridge.command('allowed-chat', { op: 'interrupt', turnId: 'old-turn' }), /变化/);
+});
+
+test('workspace choices expose only authorized labels; create is scoped, validated and idempotent', async t => {
+  const f = await fixture(t);
+  const headers = {authorization:'Bearer '+await f.pair(), 'idempotency-key':'new-workspace-chat-001'};
+  f.bridge.historyReader = {workspaces:new Map([['p',{id:'p',name:'Empty',nativeId:'private',rootPaths:['D:/private']}]])};
+  f.bridge.chatCreator = {};
+  const choices = async () => (await f.request('GET','/v1/threads',undefined,headers)).data.workspaces;
+  assert.deepEqual(await choices(), []);
+  f.bridge.allowSelectedChats = true;
+  assert.deepEqual(await choices(), [{id:'p',name:'Empty'}]);
+  let calls = 0;
+  f.bridge.createThread = async (input, authorized) => {
+    assert.equal(authorized(), true);
+    assert.deepEqual(input,{workspaceId:'p'});
+    calls++;
+    return {id:'created',name:'New'};
+  };
+  const create = body => f.request('POST','/v1/threads/new',body,headers);
+  for (const body of [{workspaceId:' '},{workspaceId:'p',cwd:'D:/other'},
+    {baseThreadId:'t',workspaceId:42},{workspaceId:'p',baseThreadId:'t'}]) {
+    assert.equal((await create(body)).status, 400);
+  }
+  assert.equal((await create({workspaceId:'p'})).status,200);
+  assert.equal((await create({workspaceId:'p'})).status,200);
+  assert.equal((await create({workspaceId:'other'})).status,409);
+  assert.equal(calls,1);
+});
+
+test('revocation during a catalog refresh cannot return workspace labels', async t => {
+  const f = await fixture(t);
+  const headers = {authorization:'Bearer '+await f.pair()};
+  f.bridge.catalog = async () => {
+    await f.gateway.revokeDevice(f.gateway.listDevices()[0].id);
+    return [];
+  };
+  assert.equal((await f.request('GET','/v1/threads',undefined,headers)).status,401);
 });
 
 test('catalog and selection require pairing and never accept an arbitrary thread ID', async t => {

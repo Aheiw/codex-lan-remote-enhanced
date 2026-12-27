@@ -54,7 +54,7 @@ npm test
   -GradlePath 'C:\Tools\gradle-9.5.0\bin\gradle.bat'
 ```
 
-以上是已获准使用既有签名和联网的完整构建。脚本运行单元测试和 `assembleDebug`，输出到新的 `.local/releases/android-<唯一编号>/`。`-BuildRoot` 必须是尚不存在的新目录，即使已有目录为空也拒绝复用。Android 原生库目录 `.local/native/easytier/arm64-v8a/` 只允许两个固定摘要的 EasyTier 库。仅在线构建缺失时获取固定版本，校验临时文件后再写入缓存。共享 Gradle 配置暗中引入的私人构建参数会被拒绝。
+以上是已获准使用既有签名和联网的完整构建。脚本运行单元测试和 `assembleDebug`，输出到新的 `.local/releases/android-<唯一编号>/`。未显式指定 `-BuildRoot` 时，已配置的 `CODEX_LAN_BUILD_ROOT` 或 `$GRADLE_USER_HOME/codex-lan-builds` 直接作为默认父目录；只有没有这些配置时才用唯一嵌套探针选择仓库 `.local` 回退。`-BuildRoot` 仍必须是尚不存在的新目录，即使已有目录为空也拒绝复用。Android 原生库目录 `.local/native/easytier/arm64-v8a/` 只允许两个固定摘要的 EasyTier 库。仅在线构建缺失时获取固定版本，校验临时文件后再写入缓存。共享 Gradle 配置暗中引入的私人构建参数会被拒绝。
 
 只运行单元测试可加 `-TestOnly`；该模式强制离线，缺原生库或 Gradle 缓存直接失败，不访问签名密钥、不构建 APK，默认使用 768 MB 堆、Serial GC 和单 worker。资源紧张时可配合 `-GradleMaxHeap 512m` 调低测试进程堆；正式构建默认值仍为 2048 MB。
 

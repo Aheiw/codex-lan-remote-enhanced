@@ -33,7 +33,37 @@ if ($TestOnly) {
 if ($CreateLocalDebugKey -and ($TestOnly -or $SigningKey)) {
     throw '-CreateLocalDebugKey is only for the first local build using the default debug key path.'
 }
-if (-not $BuildRoot) { $BuildRoot = Join-Path $taskRoot ('.local\android-' + [guid]::NewGuid().ToString('N')) }
+function Select-DefaultBuildRoot {
+    $configured = if ($env:CODEX_LAN_BUILD_ROOT) {
+        $env:CODEX_LAN_BUILD_ROOT
+    } elseif ($GradleUserHome) {
+        Join-Path $GradleUserHome 'codex-lan-builds'
+    } else {
+        $null
+    }
+    if ($configured) {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($configured)
+        New-Item -ItemType Directory -Force -Path $resolved | Out-Null
+        return Join-Path $resolved ('android-' + [guid]::NewGuid().ToString('N'))
+    }
+    $parent = Join-Path $taskRoot '.local'
+    foreach ($candidate in @($parent)) {
+        $probe = $null
+        try {
+            $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($candidate)
+            $probe = Join-Path $resolved ('.codex-lan-write-probe-' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Force -Path (Join-Path $probe 'project-cache\9.5.0\fileHashes') | Out-Null
+            Remove-Item -LiteralPath $probe -Recurse -Force
+            return Join-Path $resolved ('android-' + [guid]::NewGuid().ToString('N'))
+        } catch {
+            if ($probe -and (Test-Path -LiteralPath $probe)) {
+                Remove-Item -LiteralPath $probe -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    throw 'No writable default Android BuildRoot. Supply an explicit -BuildRoot.'
+}
+if (-not $BuildRoot) { $BuildRoot = Select-DefaultBuildRoot }
 $BuildRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildRoot)
 if (Test-Path -LiteralPath $BuildRoot) { throw 'Choose a fresh -BuildRoot. Existing build directories are never reused.' }
 if ($TestOnly) {

@@ -13,30 +13,36 @@ import { readNoteGuardStatus } from './live-sync.mjs';
 import { uptime } from 'node:os';
 const fail = (status, message) => Object.assign(Error(message), { status });
 const safeEqual = (a, b) => typeof a === 'string' && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+export function buildNetworkPathSnapshot(mode, status) {
+  const paths = Array.isArray(status?.paths) ? status.paths : [];
+  let direct = 0, relay = 0;
+  for (const row of paths) {
+    if (row?.route === '直连') direct++;
+    else if (row?.route === '中继') relay++;
+  }
+  const route = direct && relay ? 'mixed' : direct ? 'direct' : relay ? 'relay' : 'unknown';
+  return {
+    mode: mode === 'bundled' ? 'easytier' : 'lan',
+    route,
+    label: route === 'direct' ? '直连' : route === 'relay' ? '中转' : route === 'mixed' ? '直连/中转候选' : '路径确认中',
+    paths: paths.slice(0, 8).map(row => ({
+      route: row?.route || '未知',
+      transport: row?.transport || '',
+      latencyMs: Number.isFinite(row?.latencyMs) ? row.latencyMs : null,
+      lossRate: Number.isFinite(row?.lossRate) ? row.lossRate : null,
+    })),
+    updatedAt: new Date().toISOString(),
+  };
+}
+export function networkPathSnapshot(runtime, easytier) {
+  return buildNetworkPathSnapshot(runtime.active?.config?.mode, easytier.status());
+}
 export async function createManager({ root, assets, binDir, port = 19547, runtime = new GatewayRuntime(root), easytier = new EasyTierManager(binDir, { dataDir: join(root, 'easytier') }), store = new ConfigStore(root), token = randomBytes(32).toString('hex'), onShutdown = () => {}, syncAutoStart = async () => {}, restoreDelays = [1000, 3000, 10000, 30000] }) {
   let mutation = Promise.resolve(); const events = [];
   const startedAt=new Date().toISOString();
   let restoreTimer, restoreGeneration = 0, closed = false;
   let recovery = { state: 'idle', attempts: 0, nextRetryAt: null };
-  const networkPath = () => {
-    const paths = Array.isArray(easytier.status?.().paths) ? easytier.status().paths : [];
-    const direct = paths.filter(row => row?.route === '直连');
-    const relay = paths.filter(row => row?.route === '中继');
-    const route = direct.length && relay.length ? 'mixed' : direct.length ? 'direct' : relay.length ? 'relay' : 'unknown';
-    return {
-      mode: runtime.active?.config?.mode === 'bundled' ? 'easytier' : 'lan',
-      route,
-      label: route === 'direct' ? '直连' : route === 'relay' ? '中转' : route === 'mixed' ? '直连/中转候选' : '路径确认中',
-      paths: paths.slice(0, 8).map(row => ({
-        route: row?.route || '未知',
-        transport: row?.transport || '',
-        latencyMs: Number.isFinite(row?.latencyMs) ? row.latencyMs : null,
-        lossRate: Number.isFinite(row?.lossRate) ? row.lossRate : null,
-      })),
-      updatedAt: new Date().toISOString(),
-    };
-  };
-  runtime.connectionPathProvider = networkPath;
+  runtime.connectionPathProvider = () => networkPathSnapshot(runtime, easytier);
   const cancelRestore = () => { ++restoreGeneration; clearTimeout(restoreTimer); restoreTimer = null; recovery = { state: 'idle', attempts: 0, nextRetryAt: null }; };
   const enqueue = operation => { const pending = mutation.catch(() => {}).then(operation); mutation = pending; return pending; };
   const record = message => { events.push({ at: new Date().toISOString(), message:message.slice(0,512) }); if (events.length > 50) events.shift(); };

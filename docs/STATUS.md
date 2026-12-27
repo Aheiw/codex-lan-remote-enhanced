@@ -11,8 +11,8 @@
 | `fix/upload-capacity-diagnostics` | `cedb14e` | `render-40-reconcile`，PR #5 独立方案，不直接合并 |
 | `fix/upload-connections-resumable` 与同名 `origin/…` | `2366a32` | 当前 `render-46-upload-fix` 的 HEAD，`.76`，领先本地 `origin/main` 64 个提交 |
 | [公开预发布 v0.5.0-render.77](https://github.com/Aheiw/codex-lan-remote-enhanced/releases/tag/v0.5.0-render.77) | `5e4f643`，父提交 `2366a32` | 双端 `.77`；公开轻量 ARM64 APK、Windows x64 ZIP、`SHA256SUMS.txt` |
-| 当前 Android | [构建清单](../android/app/build.gradle) | `0.5.0-render.78` / `109`，局域网恢复候选源码；未构建或签名 APK |
-| 当前桌面 | [插件清单](../plugins/codex-lan-desktop/.codex-plugin/plugin.json) | `0.5.0-render.78`，有线跟随源码 `42ecc2d`，未发布 |
+| 当前 Android | [构建清单](../android/app/build.gradle) | `0.5.0-render.78` / `109`，局域网恢复候选源码；已生成个人 ARM64 APK，未公开发布 |
+| 当前桌面 | [插件清单](../plugins/codex-lan-desktop/.codex-plugin/plugin.json) | `0.5.0-render.78`，有线跟随源码 `42ecc2d`，已更新本机插件，未公开发布 |
 | 扩展 | [Codex++](../integrations/codexpp-live-bridge/codexpp.json) / [Note Guard](../integrations/obsidian-note-guard/manifest.json) | `0.3.0` / `0.2.0`，不随两端强制递增 |
 
 ## `.78` 候选（未发布）
@@ -20,7 +20,20 @@
 - **公开版本**：GitHub 最新公开预发布仍是 `.77`（2026-12-27 01:15:10 UTC）。本地 `public-render77` 中轻量 APK、桌面 ZIP 及清单的 SHA-256 均与该次发布的资产摘要一致。公开轻量和本地私人完整版 `.77` 均为 `dev.codexlan.remote.render` / `108`、ARM64，同签且验签通过。这不是用户手机已装包的签名证据。
 - **本机桌面**：插件来源清单、安装缓存和 `background.mjs` 进程路径均为 `.78`。仅将本地来源和安装缓存的 `skills/phone-settings/agents/openai.yaml` 从 GBK 同步为 UTF-8，文本不变，原件已备份。未重装、重启或修改连接、配对、证书及笔记配置。未测试设置面板刷新或实际网络换址。
 - **候选范围**：见[发布说明草稿](#发布说明草稿)。在隔离分支 `release/render.78` 从 `.77` 依次恢复桌面 `42ecc2d` 和手机 `c2241c7`。两批共 17 项暂存对象与维护前快照一致，定向 Node 69/69、Android 53/53。随后分开核对性能工具、构建保护、文档及工作流；版本递增与搜索窗口的四种组合单列。原开发树未随发布树提交。
-- **未放行**：尚缺原升级签名文件、目标手机已装版本和签名证据、[独立构建留证](BUILD.md#独立构建留证)及真实 ReleaseCheck。不得自动创建替代密钥或卸载旧应用。私人完整版与公开轻量版需分别构建，前者不得进入发布目录。[短回复尾延迟](KNOWN-ISSUES.md#待复测的性能证据)另行复核。
+- **未放行**：公开发布、真实 ReleaseCheck、目标手机安装和升级兼容性仍未执行。个人 APK 使用新建的本地 debug 签名，不能据此覆盖旧 `.77` 安装；私人包不进入公开发布流程。最终网关复测仍为 `review`，不能替代手机首字上屏或真机稳定性验收。
+
+### 个人构建收尾
+
+2026-12-27 UTC，在保留未提交工作树的前提下完成个人构建和本机插件更新；未连接手机、未访问真实聊天、未重启 Codex。
+
+| 项目 | 结果 |
+| --- | --- |
+| Android APK | `.local/releases/android-0ba153aaa8194e8d956b1600dc57b2b8/Codex-LAN-Enhanced-0.5.0-render.78-arm64.apk`；SHA-256 `f03ada8200823a0b381b7394240b14e4bd9d1cb7adf9ffbdbe058d24cf4cb106` |
+| APK 签名 | 新本地 debug 签名；证书 SHA-256 `e57e4b2256e1de67d33c23557d5cc3bc13a2ea240d319cd0ce15ecf5e08aeb0a`，`apksigner` v2 验证通过 |
+| 桌面 ZIP | `.local/releases/desktop-df6ed4f7f7de4f2d947c6dc880b35937/codex-lan-desktop-0.5.0-render.78.zip`；SHA-256 `df0522b54a3b3b0478f690ed0881458c14ffe8f76556080d01fbad2e3f5aebca` |
+| 回归 | `npm test` 359/359；Standard Node 359/359、Android 405/405；Compatibility Node 162/162、Android 227/227；入口/离线 30 项、合成交付 25 项、桌面包 82 文件及 26 个负例均通过 |
+| 本机更新 | Codex 本地插件 `codex-lan-desktop@codex-lan-local` 已启用，版本 `0.5.0-render.78`；安装器保留现有配置、证书和设备授权 |
+| 未执行 | 真实 ReleaseCheck（工作树有意保持未提交且没有独立 `build-info.txt`）、手机安装、真实网络/聊天验收、公开发布 |
 
 ### 隔离树验证
 
@@ -32,8 +45,112 @@
 | Quick / 定向 | 40/40，两个 PowerShell 版本各解析 27 脚本，202 个本地链接有效；有线、设置页及网关 69/69。性能工具 22 项及旧六批统计复算通过。 |
 | Standard / Compatibility | 全量 Node 337、Android 401（其中 `LanRecoveryTest` 7 项），入口及离线 30、模拟交付 25；兼容 Node 148、Android 223。均通过，零跳过，重叠项不累加。 |
 | Package | 离线验证 ZIP SHA-256 `156885de1eb9bced96ad71dc114bf6e42a1034d154cf670100f9a47ad9893de2`，82 项文件、9 脚本、4 组件及 26 个反例通过。插件目录 67 项对照安装缓存，66 项逐字节一致，`server/thread-tasks.mjs` 只有换行差异。后台路径仍为 `.78`，未切换或安装。此 ZIP 不作为正式构建记录。 |
-| Performance | [一批同源码与两批版本对照](LIVE-BENCHMARK.md#快速与普通发帧复核)各 12 条、384 段。均为 `review`，慢段主要额外等待在快速回调之前；初始帧、首段及长回复字节待查。 |
 | 交付状态 | 未识别到连接的手机，未取得已装签名，未找到经核实的原升级签名文件。未生成新版 APK、未执行真实 ReleaseCheck、未推送或发布。不将模拟检查或旧版同签当作覆盖安装依据。 |
+
+### 当前工作树到期合帧
+
+2026-12-27 UTC，`release/render.78`，祖先 `4e8a3ba33904d0e06a3ed2f56c7b562820e798b3`。20 个已跟踪文件改动，另有未跟踪的 `WorkspaceCatalog.java`、`WorkspacePicker.java`；未暂存、未提交。手机可搜索和选择桌面授权的工作区，包括空项目，新会话创建仍需校验项目归属和设备授权。
+
+- 网关 95 ms 窗口到期后通过 `queueReply()` 合并同轮增量。计时工具定向 19/19，网关定向 7/7，覆盖普通批次、紧急更新和关闭取消，以及旧端和慢读端。
+- 离线串行验证：Quick 43/43，PowerShell 7.7 和 5.1 各解析 27 个脚本，209 个本地链接有效。Standard：Node 348/348、Android 405/405，入口和离线检查 30 项、模拟交付 25 项。Compatibility：Node 156/156、Android 227/227。均零跳过，重叠项不累加。Gradle 仍有统计设置不可写和弃用警告。
+- [合成网关复测](LIVE-BENCHMARK.md#到期合帧复测)：改动前同源码对照 `control-F4fgD3`、独立版本对照 `live-ZdEVIT` / `live-hCVJm7` 均为 `review`。超过 100 ms 的段分别 8 → 1 / 12 → 0，但长初始帧慢 11.82% / 41.54%，保留全部负收益和注入异常。连同前两批共五批数据已按原计划复算。
+- 未连接设备、未访问真实聊天、未签名、未安装、未运行真实 ReleaseCheck 或发布。本轮未重新打包，此前隔离 ZIP 不含此次合帧改动。
+
+### 当前工作树小帧 gzip 对照
+
+2026-12-27 UTC，继续在 `release/render.78` 以祖先 `4e8a3ba33904d0e06a3ed2f56c7b562820e798b3` 为 B，当前未提交工作树为 A。仅使用本地 Node 24.14.0 和合成输入；没有切换工作树、连接设备或访问真实聊天。
+
+| 检查 | 结果 |
+| --- | --- |
+| Standard | Node `350/350`、Android `405/405`，入口与离线检查 30 项、模拟交付 25 项通过，零跳过。 |
+| Compatibility | Node `157/157`、Android `227/227`，零跳过。 |
+| Package | 离线 ZIP `desktop-d743249ea78f460281d0e61593ea173d`，82 个文件、9 个脚本、4 个运行组件摘要及 26 个负例通过；ZIP SHA-256 `89e8d080af757a5befbaa69820f6d031344353bd6a56c030649c36361b0346f4`。仅为隔离验证包。 |
+| Performance | 报告 [`live-02VqAv`](LIVE-BENCHMARK.md#小帧-gzip-复测) 含 12 个样本，状态 `review`，29 个告警、9 个负收益。短 P50/P95 为 `47.466→46.600` / `108.486→93.852 ms`；长为 `48.437→32.401` / `108.311→93.525 ms`。更新线缆字节短 `5346→5148`、长 `4819→4619`，但长 `requestMs` 和 `encodeMs` 分别回退 16.36% 与 10.96%。 |
+| 交付边界 | 未构建或签名 APK，未执行真实 ReleaseCheck，未取得手机已装签名，未安装、未发布。性能报告不能替代真机首字上屏、资源峰值和长期运行验收。 |
+
+本轮另完成[封帧分配 A/B 复核](LIVE-BENCHMARK.md#封帧分配-ab-复核)，三轮 Node 24 独立进程均校验哈希、顺序、字节上限和异常；定向网关与性能记录回归 `79/79` 通过。短帧候选方案的 P50/P95 改善未在长帧 P95 重现，RSS 峰值均上升，未改生产代码。
+
+### 会话抽屉重复刷新
+
+2026-12-27，`release/render.78` 未提交工作树。[两批 JVM 对照](LIVE-BENCHMARK.md#会话抽屉重复刷新)的 12 份语义清单一致；1,200 项无变化时线程分配 P50 下降 99.25%。12 项工作切换首批 P95 回退，长预热未复现。定向脚本补齐本机缓存的 ZXing 类路径后，6 个套件 `165/165`；`build-android.ps1 -TestOnly -Offline` 全量 36 个套件 `420/420`，零失败、零错误、零跳过，重叠项不累加。Gradle 仍有统计设置不可写和弃用提示。未测设备、真实聊天或网络，未构建、签名、安装 APK 或发布。
+
+Quick 首次因查到多个 Node 路径停在入口检查，显式指定 `-NodePath`（Node 26.13.1）后 `verify-project.ps1 -Mode Quick -Offline` 通过 `45/45`，233 个本地链接有效，PowerShell 7.7 与 5.1 各解析 27 个脚本。`git diff --check` 通过，仅有既有换行提示。
+
+### 会话抽屉分组复用最终收尾
+
+2026-12-27 UTC，最终源码在 `release/render.78` 完成 `B1、A1、A2、B2、B3、A3` 六组串行 JVM 对照。六份语义清单 SHA-256 均为 `D34D2494466506F4900E3D07A587BD7A15EA0DC7231065FC75F54EA8DCF7BD2D`。1,200 项工作、未读和强制刷新分配 P50 均为 `66,080 → 20,048 B`，搜索为 `252,160 → 9,536 B`；归档互换保持完整重建，P50 `130.980 → 132.960 µs`，P95 `162.420 → 203.380 µs`，列为 `PERF8 review`。定向 `FolderSnapshotTest` 等 6 个套件 `168/168` 通过。
+
+| 收尾检查 | 实际结果 |
+| --- | --- |
+| Android 离线全量 | `scripts/build-android.ps1 -TestOnly -Offline`：36 个套件，`423/423`，零失败、零错误、零跳过 |
+| Quick | `scripts/verify-project.ps1 -Mode Quick -Offline -NodePath "C:\Program Files\nodejs\node.exe"`：`45/45`，234 个本地链接有效；PowerShell 7.7 和 5.1 各解析 27 个脚本 |
+| 差异检查 | `git diff --check` 通过；仅有既有 LF/CRLF 提示 |
+| 个人 APK | `.local/releases/android-9f0681349d734633902f667cd1543acc/Codex-LAN-Enhanced-0.5.0-render.78-arm64.apk`；SHA-256 `98f3a7ee9d1ec51cf855b9fc56604352c4d9646f5e2870701ba1008a939307ec` |
+| APK 身份 | `dev.codexlan.remote.render` / `0.5.0-render.78` / `109` / ARM64；`apksigner` v2 通过；个人 debug 证书 SHA-256 `DC:FB:FC:CA:EC:E6:98:7F:3A:97:36:E9:A0:17:8E:89:07:EB:7B:46:03:CB:D0:81:7A:38:CE:11:D7:3B:C8:9D` |
+| 设备边界 | 未安装、未连接手机或模拟器，未访问真实聊天或网络；个人 debug APK 不保证覆盖旧签名安装 |
+
+### 侧栏分批查询
+
+2026-12-27，`release/render.78` 未提交工作树。[侧栏分批查询对照](LIVE-BENCHMARK.md#侧栏分批查询)四种负载的 ID、顺序、批次边界一致。`SidebarStatusTest` 定向 11/11，含批次间归档与恢复、无关归档、实时状态变化、目录重排和电脑切换。`build-android.ps1 -TestOnly -Offline` 全量 35 个套件 414/414，零失败、零错误、零跳过。未构建 APK，未连接设备。
+
+### 侧栏重复快照应用
+
+2026-12-27，继续在未提交的 `release/render.78` 工作树中优化 `SidebarStatus.applySnapshot` 的重复目录路径。行对象与 ID 快照完全一致时复用已有目录集合，仍逐行观察实时状态；若广播带来目录外迟到状态，显式清理 `working` 和 `falseSince`。三轮独立 JVM 对照中，1,200 项普通目录分配 P50 `64,536→32 B`，混合 1,200 项目录 `72,568→8,000 B`；普通目录 P95 有 JVM 尾部波动，未宣称端到端耗时收益。新增回归覆盖实时状态变化与失效 ID 清理。
+
+| 检查 | 结果 |
+| --- | --- |
+| Android 离线全量 | `build-android.ps1 -TestOnly -Offline`：35 个套件，`415/415`，零失败、零错误、零跳过。 |
+| Quick | `verify-project.ps1 -Mode Quick -Offline`：45/45，226 个本地链接有效，PowerShell 7.7 和 5.1 各解析 27 个脚本。 |
+| 差异检查 | `git diff --check` 通过；仅保留既有 LF/CRLF 提示。 |
+| 设备边界 | 未构建、签名或安装 APK，未连接模拟器或手机，未访问真实聊天或网络。 |
+
+### 手机发送与侧栏状态
+
+2026-12-27，`release/render.78` 未提交工作树，JDK 17、Android SDK 36、Gradle 9.5.0 离线串行验证。首轮 408 项中 1 项失败：测试把仍在等待正文的第一条已确认回显当成了第二条待确认消息。修正用例并补充回归后，按本轮 XML 报告核对如下，各组有重叠，不累加。
+
+| 检查 | 结果 |
+| --- | --- |
+| 状态定向 | `MobileStateTest` 138/138、`SidebarStatusTest` 8/8。覆盖多条回显独立更新、正文早于回执、历史同文、空目录迟到响应和分批复查缺项。 |
+| Android 兼容与全量 | `build-android.ps1 -TestOnly -Compatibility -Offline` 7 个套件 231/231；`-TestOnly -Offline` 35 个套件 411/411，均零失败、零错误、零跳过。 |
+| 验证边界 | 未构建、签名或安装 APK，未连接模拟器或手机。回显提前调度不代表电脑确认变快；按钮外观、首字绘制、ART 峰值内存、长期运行和真实网络仍未实测。 |
+
+### 会话列表缓存与默认构建路径
+
+2026-12-27 UTC，继续在未提交的 `release/render.78` 工作树中完成两项低风险收尾。`ChatCatalog.Cache` 在 `catalog/threads` 源数组保持不变时复用已排序的行投影，源数组替换或权威性变化时完整重建；`ChatFolders` 仅在会话抽屉内持有该缓存，不改变协议、权限或行顺序。`scripts/build-android.ps1` 未显式传 `-BuildRoot` 时直接使用已确认的用户级 `GRADLE_USER_HOME=D:\DevCache\Gradle` 下的 `codex-lan-builds`，不再重复探测该路径；无该配置时才探测仓库 `.local` 回退。
+
+| 检查 | 结果 |
+| --- | --- |
+| Android 兼容定向 | `build-android.ps1 -TestOnly -Compatibility -Offline` 默认路径运行成功；`7` 个报告、`228/228` tests、`0` failures、`0` skipped。 |
+| 默认临时根 | 实际使用 `D:\DevCache\Gradle\codex-lan-builds\android-e349903a5fbd45f5a5a1a1d8840465ce`；未读取签名密钥，未构建 APK。 |
+| 限制 | 这证明离线编译与缓存失效边界，不证明 Android ART 帧时延、峰值内存、真机首字上屏或长期运行收益。 |
+
+### 网关快速回复元数据缓存复核
+
+2026-12-27 UTC，Node `v24.14.0` x64 的隔离探针、三轮控制/候选 A/B 及三轮生产报告均通过。候选只省略快速 `replyAppend` 中未变化的元数据，忽略纯 `updatedAt` 变化，地址、路由及路径字段（含延迟和丢包）变化仍会刷新。元数据帧由每轮 `33` 减至 `1`，完整帧字节 `12,046 → 7,237`（约 `-39.9%`）；版本顺序、异常、重连、撤权和背压断言均通过。
+
+该结果的等待 P50/P95 方向混合，RSS、堆和 CPU 无稳定下降，状态保持 `review`。它只证明合成网关的重复元数据减少，不能替代真实网络、手机首字上屏、资源峰值或长期运行验收；下一步先隔离 `networkPathProvider()` 与语义比较本身的每帧成本。
+
+本轮已完成语义比较隔离优化：去掉每帧字段排序，改为按字段集合和值直接比较；路径比较局部基准约降 `58.4%`，地址比较约降 `56.3%`。网关定向回归和三轮 Node 24 生产微基准均保持元数据帧 `1`、总字节 `7,237`、异常 `0`，未改变路径字段变化触发重发的协议语义。真实设备和网络证据仍未覆盖。
+
+2026-12-27 UTC，继续收紧 `sameShallowFields` 的比较循环：无忽略字段时先校验键数，再单向核对；有忽略字段时改为双向存在性核对，保留字段增删、值变化和 `updatedAt` 忽略语义。Node `v26.13.1`、`100,000 × 5` 局部基准中，地址比较中位数 `9.9355 → 7.0223 ms`（约 `-29.3%`），网络路径比较 `123.7721 → 114.0795 ms`（约 `-7.8%`）。`tests/gateway.test.mjs` 定向回归 `61/61` 通过；未改变元数据帧数量、字节或真实网络/设备边界。
+
+### 共享大帧 gzip 配置三轮复核
+
+同日使用发行包内 Node `v24.14.0` 和同一驱动，在 `.local/performance/gzip-config-ab-repeats-20261227/repeat-1/` 至 `repeat-3/` 连续完成三轮独立进程复核。短/长原始内容与完整帧哈希、32 帧顺序、长度头、8 MiB 上限均一致；每轮基线与候选异常均为 `0/0`。短 P50 变化为 `+2.08%`、`+1.03%`、`-2.02%`，长 P50 为 `-1.93%`、`+1.96%`、`-1.15%`；长 P95 首轮 `+2.46%`，后两轮仅 `-0.35%` / `-0.69%`。长帧 RSS 三轮均增加，短帧方向混合；完整 P50/P95、RSS、堆、最小/最大值和哈希保存在各 `report.json`。因此关闭共享大帧配置候选，未修改生产代码。
+
+### 到期合帧前的工作树验证
+
+2026-12-27 UTC，`release/render.78`，Node 24.14.0 x64、JDK 17、SDK 36、Gradle 9.5.0，所有检查串行执行。此前包和历史快照均保留，未安装、未连接设备、未发布。
+
+| 检查 | 结果 |
+| --- | --- |
+| 工作树与调度 | 基线与工作树祖先均为 `4e8a3ba33904d0e06a3ed2f56c7b562820e798b3`；零剩余时间的 `setImmediate` 保持引用，`cancelReply()` 同时取消 timeout/immediate。 |
+| Quick | `42/42`，双版 PowerShell 各解析 27 个脚本，交接时复核 204 个本地链接有效。 |
+| Standard | Node `343/343`、Android `405/405`，另有 30 项入口/离线检查和 25 项模拟交付检查通过，零跳过。 |
+| Compatibility | Node `152/152`、Android `227/227`，零跳过。 |
+| Package | 离线包 `desktop-1e25130567684229aa75996808c391f5`：82 个文件、9 个脚本、4 个运行组件哈希和 26 个反例通过；ZIP SHA-256 `ce5516b9a7ebd9dc3cb65218dd54a601b0358f61585e976f71635523378ec6d0`。仅作隔离验证，不是正式候选包。 |
+| Performance | `live-xbNKvK`、`live-H3lV2B` 均固定 B 为基线模块摘要 `8ca19f2c0ecc974428d8717e1dbc4d94af7687f88235bfdfcbf3d5332bdae383`，A 为当时源码摘要 `1937c42d7297ea8d47868739d5ab7df052625374b46c423583d8a500180a533d`，驱动摘要 `257a26072b03fc58f619e777a9c4a6567ea27caec1e51a3f2e4a54df45533553`。报告、逐轮文件和尾段均以脚本复算一致；两批状态均为 `review`。 |
+| 交付边界 | 未构建或签名 APK，未执行真实 ReleaseCheck，未取得手机已装签名，未连接模拟器/真机，未访问真实聊天或发布资产。 |
 
 ### 原开发工作树验证
 

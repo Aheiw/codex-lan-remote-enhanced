@@ -114,7 +114,16 @@ final class ProcessRows {
     }
 
     static List<ChatRows.Row> visible(List<ChatRows.Row> rows, Map<String,Boolean> choices) {
-        List<ChatRows.Row> result = new ArrayList<>();
+        int capacity = rows.size();
+        for (int i = 0; i < rows.size(); i++) {
+            ChatRows.Row row = rows.get(i);
+            if (!"process".equals(row.type)) continue;
+            int count = row instanceof Header header ? header.count : row.data.optInt("count");
+            if (!expanded(row, choices)) capacity -= count;
+            else if (count >= 5) capacity++;
+            i += count;
+        }
+        List<ChatRows.Row> result = new ArrayList<>(Math.max(0, capacity));
         for (int i = 0; i < rows.size(); i++) {
             ChatRows.Row row = rows.get(i);
             result.add(row);

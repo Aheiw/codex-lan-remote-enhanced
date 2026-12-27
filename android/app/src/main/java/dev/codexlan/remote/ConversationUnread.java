@@ -14,7 +14,11 @@ final class ConversationUnread {
 
     static String turnId(Context context, String computer, String threadId) {
         if (context == null || computer == null || computer.isEmpty() || threadId == null || threadId.isEmpty()) return "";
-        return preferences(context).getString(key(computer, threadId), "");
+        return turnId(preferences(context), key(computer, threadId));
+    }
+
+    static String turnId(SharedPreferences prefs, String key) {
+        return key.isEmpty() ? "" : prefs.getString(key, "");
     }
 
     static boolean isUnread(Context context, String computer, String threadId) {
@@ -34,11 +38,12 @@ final class ConversationUnread {
         if (prefs.contains(key)) prefs.edit().remove(key).apply();
     }
 
-    private static SharedPreferences preferences(Context context) {
+    static SharedPreferences preferences(Context context) {
         return context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);
     }
 
-    private static String key(String computer, String threadId) {
+    static String key(String computer, String threadId) {
+        if (computer == null || computer.isEmpty() || threadId == null || threadId.isEmpty()) return "";
         return computer + ":" + threadId;
     }
 }

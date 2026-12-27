@@ -52,6 +52,20 @@ test('selected chat is first and other chats do not transmit their history or er
   assert.equal(rows[0].id,'current');assert.equal(rows[0].turns[0].input,'selected content');assert.equal(rows[1].turns[0].input,undefined);assert.equal(rows[1].turns[0].failureReason,'quota');
   const wire=mobileStateWindow(rows,null,2,null).payload;assert.deepEqual(wire.threads[0].turnOrder,['now']);assert.equal('turnOrder' in wire.threads[1],false);
 });
+
+test('selected thread partition keeps duplicate IDs grouped and preserves background order',()=>{
+  const rows=prioritizeThreads([
+    {id:'before',turns:[]},
+    {id:'selected',turns:[]},
+    {id:'before-2',turns:[]},
+    {id:'selected',turns:[]},
+    {id:'after',turns:[]},
+  ],'selected');
+  assert.deepEqual(rows.map(row=>row.id),['selected','selected','before','before-2','after']);
+  assert.equal(rows[0].metadataOnly,false);
+  assert.equal(rows[1].metadataOnly,false);
+  assert.equal(rows[2].metadataOnly,true);
+ });
 test('mobileStateWindow delta detects frozen cached turns and mutable in-place updates', () => {
   const frozenTurn = Object.freeze({ id: 't1', input: 'hello', agentMessages: ['world'] });
   const threads = [{ id: 'c1', turns: [frozenTurn] }];

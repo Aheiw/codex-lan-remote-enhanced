@@ -11,6 +11,21 @@ import { CodexXPromptStore } from './codexx-prompts.mjs';
 import { randomUUID } from 'node:crypto';
 import { projectTasks } from './thread-tasks.mjs';
 
+function sameProxyStatus(left, right) {
+  if (left === right) return true;
+  if (left == null || right == null) return left == null && right == null;
+  return left.phase === right.phase
+    && left.model === right.model
+    && left.relayName === right.relayName
+    && left.firstTokenMs === right.firstTokenMs
+    && left.startedAtMs === right.startedAtMs
+    && left.autoRetries === right.autoRetries
+    && left.attempts === right.attempts
+    && left.estimatedOutputTokens === right.estimatedOutputTokens
+    && left.additional === right.additional
+    && left.lastError === right.lastError;
+}
+
 export class DesktopBridge extends EventEmitter {
   constructor(threads, { clientFactory = options => createDesktopClient(options), historyReader,backgroundHistoryReader=historyReader, allowSelectedChats = false,chatCreator, tokenStats, promptStore, providerCachePath, balances } = {}) {
     super();
@@ -67,7 +82,7 @@ export class DesktopBridge extends EventEmitter {
       const entry = this.entries.get(conversationId);
       if (generation !== this.generation || !entry) return;
       clearTimeout(entry.proxyTimeout);
-      const changed = JSON.stringify(entry.requestStatus ?? null) !== JSON.stringify(status ?? null);
+      const changed = !sameProxyStatus(entry.requestStatus, status);
       if (changed) entry.requestStatus = status || null;
       if (status) {
         entry.proxyTimeout = setTimeout(() => {
@@ -198,7 +213,8 @@ export class DesktopBridge extends EventEmitter {
       });
       this.catalogRows = nextRows;
       if (changed) this.emit('changed');
-    } catch { /* Keep known chats available. */ }
+      return true;
+    } catch { return false; } // Cached rows are still readable, but not a fresh project authorization.
   }
   async catalog() {
     await this.refreshCatalog();
@@ -401,12 +417,24 @@ export class DesktopBridge extends EventEmitter {
     this.dropEntry(threadId);
     return result;
   }
-  async createThread({baseThreadId,workspaceId,name}){
+  async createThread({baseThreadId,workspaceId,name}, authorized = () => true){
     if(!this.allowSelectedChats||!this.chatCreator)throw Error('请先在电脑允许手机选择和新建会话');
-    const rows=await this.catalog();
-    const project=this.historyReader?.workspaces?.get(workspaceId);
-    const base=project?{groupId:'project:'+project.id,groupName:project.name,groupOrder:rows.find(r=>r.groupId==='project:'+project.id)?.groupOrder??0}:rows.find(row=>row.id===baseThreadId);
+    let project, base;
+    if (workspaceId !== undefined) {
+      const selected = this.historyReader?.workspaces?.get(workspaceId);
+      if (baseThreadId !== undefined || !selected || !await this.refreshCatalog({force:true}))
+        throw Error('项目工作区不可用，请刷新会话列表后重试');
+      project = this.historyReader.workspaces.get(workspaceId);
+      if (!project?.rootPaths?.[0] || project.rootPaths[0] !== selected.rootPaths[0] || project.nativeId !== selected.nativeId)
+        throw Error('项目工作区已变化，请刷新会话列表后重试');
+      const groupId = 'project:' + project.id;
+      base = {groupId, groupName:project.name, groupOrder:this.catalogRows.find(r=>r.groupId===groupId)?.groupOrder??0};
+    } else {
+      base = (await this.catalog()).find(row=>row.id===baseThreadId);
+    }
     if(!base)throw Error('项目工作区不可用，请刷新会话列表后重试');
+    if (!authorized() || this.closed || !this.allowSelectedChats || !this.chatCreator)
+      throw Object.assign(Error('设备授权已撤销'), {status:401});
     const cwd=project?.rootPaths[0]||this.entries.get(baseThreadId)?.store.state?.cwd||this.historyReader?.threadDirectories?.get(baseThreadId);if(!cwd)throw Error('当前会话工作目录未就绪，请选择其他项目');
     const title=typeof name==='string'?name.trim().slice(0,80):'';
     const created=await this.chatCreator.create({cwd,name:title,model:this.entries.get(baseThreadId)?.store.state?.latestModel,...(project?.nativeId?{projectId:project.nativeId}:{})});
@@ -669,10 +697,12 @@ export class DesktopBridge extends EventEmitter {
       && last.queueResumeSupported === queueResumeSupported) {
       return last;
     }
-    const liveTurn = entry.ready ? activeTurn(state) : null;
+    const stateTurns = getTurns(state);
+    const latestStateTurn = stateTurns.at(-1);
+    const liveTurn = entry.ready && latestStateTurn?.status === 'inProgress' ? latestStateTurn : null;
     if (!entry._turnSummaryCache || cached?.uploadRevision !== uploadRevision) entry._turnSummaryCache = new WeakMap();
     entry._mergedTurns ??= new WeakMap();
-    const summary = summarizeThread(state, entry._turnSummaryCache);
+    const summary = summarizeThread(state, entry._turnSummaryCache, stateTurns);
     const turns = new Map((entry.history || []).map(turn => [turn.id, turn]));
     // A complete owner window can shrink after a desktop edit. Keep cached
     // bodies for matching IDs only, even if a slow history read finishes later.
@@ -716,7 +746,7 @@ export class DesktopBridge extends EventEmitter {
       queueResumeSupported,
       continueSupported,
       ownerPending: !!state?.ownerPending,
-      ownerWorking: entry.ready && summary.runtimeStatus === 'active' && !getTurns(state).at(-1)?.ownerEnded,
+      ownerWorking: entry.ready && summary.runtimeStatus === 'active' && !latestStateTurn?.ownerEnded,
       queuedMessages: (entry.nativeQueue || []).slice(0, 100).map(message => {
         const text = String(message.prompt || message.context?.prompt || '').slice(0, 16000);
         return { id: message.id, text, files: messageFiles(text), status: message.submission?.status || 'queued' };
@@ -749,8 +779,7 @@ export class DesktopBridge extends EventEmitter {
         if (!liveTurn) return [];
         const requests = state?.requests;
         if (!requests?.length) return [];
-        const stateTurns = getTurns(state);
-        const lastTurnId = stateTurns.at(-1)?.turnId;
+        const lastTurnId = latestStateTurn?.turnId;
         let itemsById = null;
         return requests.flatMap(request => {
           const type = String(request.type || request.method || '');

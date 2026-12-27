@@ -4,6 +4,112 @@ import org.json.*;
 import static org.junit.Assert.*;
 
 public class MobileStateTest {
+    private static JSONObject workspace(String id, String name) throws Exception {
+        return new JSONObject().put("id", id).put("name", name);
+    }
+
+    @Test public void chatCatalogCacheReusesStableProjectionAndInvalidatesOnSourceReplacement() throws Exception {
+        JSONArray catalog = new JSONArray().put(new JSONObject()
+            .put("id", "chat").put("name", "First").put("groupId", "chats"));
+        JSONArray threads = new JSONArray().put(new JSONObject().put("id", "chat").put("name", "First"));
+        JSONObject state = new JSONObject().put("catalog", catalog).put("threads", threads);
+        ChatCatalog.Cache cache = new ChatCatalog.Cache();
+        java.util.List<JSONObject> first = ChatCatalog.rows(state, cache);
+        assertSame(first, ChatCatalog.rows(state, cache));
+        assertEquals("First", first.get(0).getString("name"));
+
+        JSONArray nextThreads = new JSONArray().put(new JSONObject().put("id", "chat").put("name", "Renamed"));
+        state.put("threads", nextThreads);
+        java.util.List<JSONObject> second = ChatCatalog.rows(state, cache);
+        assertNotSame(first, second);
+        assertEquals("Renamed", second.get(0).getString("name"));
+    }
+
+    @Test public void oneEmptyWorkspaceIsSearchableAndAcceptsItsFirstChat() throws Exception {
+        JSONObject state = new JSONObject().put("computer","pc").put("online",true);
+        JSONObject response = new JSONObject().put("threads",new JSONArray()).put("canCreateThreads",true)
+            .put("workspaces",new JSONArray().put(workspace("p","Research")));
+        WorkspaceCatalog model = new WorkspaceCatalog();
+        state = MobileState.applyCatalog(state,response);
+        assertTrue(model.update(state));
+        assertFalse(model.update(state));
+        assertEquals(java.util.List.of("","p"),model.choices("",false));
+        assertEquals(java.util.List.of("p"),model.choices("  SEArcH ",false));
+        assertEquals(java.util.List.of("p"),model.choices("",true));
+        assertTrue(model.choices("unrelated",true).isEmpty());
+        assertTrue(WorkspaceCatalog.permits(state,"project:p"));
+        assertFalse(WorkspaceCatalog.permits(state,"project:missing"));
+        JSONObject next = MobileState.addCreatedThread(state,"first","", "project:p");
+        assertEquals("first",next.getString("selectedThreadId"));
+        JSONObject row = ChatCatalog.rows(next).get(0);
+        assertEquals("p",row.getString("workspaceId"));
+        assertEquals("Research",row.getString("groupName"));
+        assertEquals("project:p",model.creationTarget(row));
+        assertEquals(0,state.getJSONArray("catalog").length());
+        assertEquals(1,ChatCatalog.rows(MobileState.addCreatedThread(next,"first","", "project:p")).size());
+    }
+
+    @Test public void workspaceRefreshUsesIdsAndDropsRemovedOrCrossComputerSelections() throws Exception {
+        WorkspaceCatalog model = new WorkspaceCatalog();
+        JSONObject state = new JSONObject().put("computer","pc").put("online",true)
+            .put("workspaces",new JSONArray().put(workspace("p","Same")).put(workspace("q","Same")));
+        model.update(state);
+        assertTrue(model.select("q"));
+        assertFalse(model.select("missing"));
+        assertEquals("q",model.selected());
+        JSONArray changed = new JSONArray().put(workspace("q","资料")).put(workspace("p","Same"))
+            .put(workspace("q","duplicate")).put(JSONObject.NULL).put(workspace("","blank")).put(new JSONObject().put("id",5));
+        assertTrue(model.update(state.put("workspaces",changed)));
+        assertEquals("q",model.selected());
+        assertEquals("资料",model.label(model.selected()));
+        assertEquals(java.util.List.of("q","p"),model.choices("",true));
+        assertEquals(java.util.List.of("q"),model.choices("资",true));
+        model.update(state.put("computer","other"));
+        assertEquals("",model.selected());
+        assertTrue(model.select("p"));
+        model.update(state.put("workspaces",new JSONArray().put(workspace("q","Same"))));
+        assertEquals("",model.selected());
+        assertFalse(WorkspaceCatalog.permits(state,"project:p"));
+        assertFalse(WorkspaceCatalog.permits(state,"project:"));
+    }
+
+    @Test public void catalogUpdatesPreserveProjectOrderAndBlockStaleCreationAfterRevocation() throws Exception {
+        JSONObject existing = workspace("t","Prior").put("workspaceId","p")
+            .put("groupId","project:p").put("groupOrder",3);
+        JSONObject state = new JSONObject().put("computer","pc").put("online",true).put("selectedThreadId","gone");
+        JSONObject response = new JSONObject().put("threads",new JSONArray().put(existing))
+            .put("workspaces",new JSONArray().put(workspace("p","Project"))).put("canCreateThreads",true);
+        state = MobileState.applyCatalog(state,response);
+        assertEquals("t",state.getString("selectedThreadId"));
+        JSONObject created = MobileState.addCreatedThread(state,"t2","Second","project:p");
+        assertEquals(3,created.getJSONArray("catalog").getJSONObject(1).getInt("groupOrder"));
+        assertFalse(WorkspaceCatalog.permits(MobileState.offline(state),"project:p"));
+        JSONObject denied = MobileState.applyCatalog(state,response.put("canCreateThreads",false));
+        assertFalse(WorkspaceCatalog.permits(denied,"project:p"));
+        JSONObject merged = MobileState.merge(denied,new JSONObject().put("threads",new JSONArray()).put("version",1));
+        assertFalse(merged.getBoolean("canCreateThreads"));
+        assertSame(denied.getJSONArray("workspaces"),merged.getJSONArray("workspaces"));
+        assertFalse(WorkspaceCatalog.permits(merged.put("computer","pc").put("online",true),"project:p"));
+    }
+
+    @Test public void legacyThreadTargetsAreSeparateFromExplicitlyEmptyWorkspaceLists() throws Exception {
+        JSONObject row = workspace("base","Legacy").put("groupId","project:p");
+        JSONObject state = new JSONObject().put("computer","pc").put("online",true);
+        JSONObject response = new JSONObject().put("threads",new JSONArray().put(row));
+        WorkspaceCatalog model = new WorkspaceCatalog();
+        state = MobileState.applyCatalog(state,response);
+        model.update(state);
+        assertTrue(model.isEmpty());
+        assertEquals("base",model.creationTarget(row));
+        assertTrue(WorkspaceCatalog.permits(state,"base"));
+        assertFalse(WorkspaceCatalog.permits(state,"other"));
+        state = MobileState.applyCatalog(state,response.put("workspaces",new JSONArray()));
+        model.update(state);
+        assertEquals("",model.creationTarget(row));
+        assertFalse(WorkspaceCatalog.permits(state,"base"));
+        assertFalse(WorkspaceCatalog.permits(state,"project:p"));
+    }
+
     @Test public void shorterPrefixesRequireAnExactDigestAndLiveTurnEvenOnCacheHits() throws Exception {
         String prefix = "x".repeat(4096);
         JSONObject message = new JSONObject().put("type","message").put("id","m").put("text",prefix);
@@ -425,6 +531,59 @@ public class MobileStateTest {
         SentMessages sent=new SentMessages();JSONObject before=echoThread("old");java.util.Set<String> baseline=SentMessages.users(before).keySet();sent.accepted("chat","op","same",baseline);sent.accepted("chat","op","same",baseline);
         assertEquals(1,sent.project(before).getJSONArray("confirmedMessages").length());assertEquals(2,ChatRows.build(sent.project(before)).size());
         assertEquals(0,sent.project(echoThread("old","new")).getJSONArray("confirmedMessages").length());assertEquals(2,ChatRows.build(sent.project(echoThread("old","new"))).size());
+    }
+    @Test public void optimisticSendsKeepIndependentDeliveryUntilDesktopEcho() throws Exception {
+        SentMessages sent = new SentMessages();
+        JSONObject before = echoThread("old");
+        var baseline = SentMessages.users(before).keySet();
+        sent.pending("chat", "op", "same", baseline, new JSONArray());
+        assertEquals("发送中", ChatRows.build(sent.project(before)).get(1).data.getString("delivery"));
+        sent.confirmed("chat", "op");
+        sent.pending("chat", "uncertain", "later", baseline, new JSONArray());
+        sent.unconfirmed("chat", "uncertain");
+        JSONArray echoes = sent.project(before).getJSONArray("confirmedMessages");
+        assertEquals(2, echoes.length());
+        assertEquals("op", echoes.getJSONObject(0).getString("id"));
+        assertFalse(echoes.getJSONObject(0).has("delivery"));
+        assertEquals("uncertain", echoes.getJSONObject(1).getString("id"));
+        assertEquals("发送状态待确认", echoes.getJSONObject(1).getString("delivery"));
+
+        sent.pending("chat", "rejected", "not sent", baseline, new JSONArray());
+        sent.failed("chat", "rejected");
+        echoes = sent.project(echoThread("old", "new")).getJSONArray("confirmedMessages");
+        assertEquals(1, echoes.length());
+        assertEquals("uncertain", echoes.getJSONObject(0).getString("id"));
+        assertEquals("发送状态待确认", echoes.getJSONObject(0).getString("delivery"));
+        JSONObject synced = echoThread("old", "new", "last");
+        synced.getJSONArray("turns").getJSONObject(0).getJSONArray("timeline").getJSONObject(2).put("text", "later");
+        assertEquals(3, ChatRows.build(sent.project(synced)).size());
+        assertSame(synced, sent.project(synced));
+    }
+
+    @Test public void failedSendAndLateAcknowledgmentDoNotRecreateLocalMessages() throws Exception {
+        SentMessages sent = new SentMessages();
+        JSONObject before = echoThread("old");
+        var baseline = SentMessages.users(before).keySet();
+        sent.pending("chat", "rejected", "same", baseline, new JSONArray());
+        sent.failed("chat", "rejected");
+        assertSame(before, sent.project(before));
+        sent.pending("chat", "op", "same", baseline, new JSONArray());
+        JSONObject synced = echoThread("old", "new");
+        assertEquals(2, ChatRows.build(sent.project(synced)).size());
+        sent.confirmed("chat", "op");
+        assertSame(synced, sent.project(synced));
+    }
+
+    @Test public void earlierPageWithIdenticalTextDoesNotConsumeNewSend() throws Exception {
+        SentMessages sent = new SentMessages();
+        JSONObject before = echoThread("old");
+        JSONObject page = echoThread("historical");
+        page.getJSONArray("turns").getJSONObject(0).put("id", "earlier");
+        sent.pending("chat", "op", "same", SentMessages.users(before).keySet(), new JSONArray());
+        JSONObject transcript = sent.project(before, page);
+        assertEquals(2, transcript.getJSONArray("turns").length());
+        assertEquals("发送中", ChatRows.build(transcript).get(2).data.getString("delivery"));
+        assertEquals(3, ChatRows.build(sent.project(echoThread("old", "new"), page)).size());
     }
     @Test public void sentImagesStayVisibleUntilDesktopEchoArrives() throws Exception {
         SentMessages sent = new SentMessages();

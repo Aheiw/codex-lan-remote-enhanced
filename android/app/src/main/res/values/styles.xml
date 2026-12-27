@@ -2,6 +2,7 @@
     <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:fontFamily">sans</item>
         <item name="android:colorAccent">#DCE9E1</item>
+        <item name="android:alertDialogTheme">@style/AppAlertDialogDark</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowLightNavigationBar">false</item>
         <item name="android:statusBarColor">#121212</item>
@@ -11,10 +12,21 @@
     <style name="AppThemeLight" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>
         <item name="android:colorAccent">#245840</item>
+        <item name="android:alertDialogTheme">@style/AppAlertDialogLight</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
         <item name="android:statusBarColor">#FAFAFA</item>
         <item name="android:navigationBarColor">#FAFAFA</item>
         <item name="android:windowBackground">#FAFAFA</item>
+    </style>
+
+    <style name="AppAlertDialogDark" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_surface_dark</item>
+        <item name="android:colorAccent">#DCE9E1</item>
+    </style>
+
+    <style name="AppAlertDialogLight" parent="android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_surface_light</item>
+        <item name="android:colorAccent">#245840</item>
     </style>
 </resources>

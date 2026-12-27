@@ -7,7 +7,9 @@ export const livePlan = {
   segments: 32, intervalMs: 60, drainMs: 550, warmupsPerScenario: 1, repetitions: 3, order,
   injectionTrace: 'timer-v1',
 };
-export const gatewayPlan = { ...livePlan, publishTrace: 'gateway-timer-v1' };
+const timerPlan = { ...livePlan, publishTrace: 'gateway-timer-v1' };
+const framePlan = { ...timerPlan, frameTrace: 'state-write-v1' };
+export const gatewayPlan = { ...framePlan, publishTrace: 'gateway-timer-v2' };
 
 export function contentDigest(files) {
   const entries = Object.keys(files).sort().map(name => [name, files[name]]);
@@ -62,7 +64,7 @@ export const liveMetrics = ['firstFrameMs', 'first', 'p50', 'p95', 'frames', 'in
 
 // A regular timer can fire without writing, or preempt and cancel a fast timer.
 // Timer creation order is therefore not necessarily frame order.
-export function publishWrites(row) {
+export function publishWrites(row, workload) {
   assert.ok(Array.isArray(row.publishes), 'Missing publish trace');
   const writes = [];
   let previous = 0;
@@ -72,6 +74,21 @@ export function publishWrites(row) {
     previous = scheduledMs;
     assert.ok(Number.isFinite(delayMs) && (kind === 'fast' && delayMs >= 0 && delayMs <= 95 ||
       kind === 'regular' && delayMs === 250 || kind === 'urgent' && delayMs === 0), 'Invalid publish delay');
+    if ('immediate' in event) assert.ok(event.immediate === true && kind === 'fast' && delayMs === 0,
+      'Invalid immediate publish');
+    const { readyMs, idleMs, activeMs } = event;
+    if ('readyMs' in event) {
+      assert.ok(kind === 'fast' && delayMs > 0 && Number.isFinite(readyMs) &&
+        readyMs >= scheduledMs && readyMs <= (cancelledMs ?? callbackMs), 'Invalid publish handoff');
+    }
+    const observed = 'idleMs' in event || 'activeMs' in event || 'readyMs' in event;
+    if (workload) assert.equal(observed, workload.publishTrace === gatewayPlan.publishTrace &&
+      (callbackMs !== undefined || readyMs !== undefined), 'Unexpected publish loop trace');
+    if (observed) {
+      // The two utilization reads are inside the corresponding wall-clock interval.
+      assert.ok(Number.isFinite(idleMs) && idleMs >= 0 && Number.isFinite(activeMs) && activeMs >= 0 &&
+        idleMs + activeMs <= (readyMs ?? callbackMs) - scheduledMs + 1e-6, 'Invalid publish loop time');
+    }
     if (cancelledMs !== undefined) {
       assert.ok(Number.isFinite(cancelledMs) && cancelledMs >= scheduledMs &&
         callbackMs === undefined && writeMs === undefined, 'Invalid publish cancellation');
@@ -100,6 +117,33 @@ export function publishWrites(row) {
   return writes;
 }
 
+function validateFrames(row, writes) {
+  assert.ok(Array.isArray(row.frameTrace) && row.frameTrace.length === writes.length + 1, 'Incomplete frame trace');
+  for (const [i, frame] of row.frameTrace.entries()) {
+    const { snapshotMs, encodeMs, writeMs, returnedMs, bytes, rawBytes, kind } = frame;
+    const start = i ? writes[i - 1].callbackMs : 0;
+    assert.ok([snapshotMs, encodeMs, writeMs, returnedMs].every(Number.isFinite) &&
+      start <= snapshotMs && snapshotMs <= encodeMs && encodeMs <= writeMs && writeMs <= returnedMs &&
+      (!i || i === writes.length || returnedMs <= writes[i].callbackMs), 'Unordered frame trace');
+    assert.equal(writeMs, i ? writes[i - 1].writeMs : row.firstFrameMs, 'Unmatched frame write');
+    assert.equal(bytes, i ? row.frameBytes[i - 1] : row.initialBytes, 'Unmatched frame bytes');
+    assert.ok(Number.isSafeInteger(rawBytes) && rawBytes > 0 && rawBytes <= 8 * 1024 * 1024, 'Invalid raw frame size');
+    assert.ok(i ? ['append','prefix','turn'].includes(kind) : kind === 'full', 'Unexpected frame kind');
+  }
+}
+
+function frameMetrics(row) {
+  const [initial, ...updates] = row.frameTrace;
+  return {
+    requestMs: initial.snapshotMs, snapshotMs: initial.encodeMs - initial.snapshotMs,
+    encodeMs: initial.writeMs - initial.encodeMs, writeCallMs: initial.returnedMs - initial.writeMs,
+    updateSnapshotMs: percentile(updates.map(f => f.encodeMs - f.snapshotMs), .5),
+    updateEncodeMs: percentile(updates.map(f => f.writeMs - f.encodeMs), .5),
+    updateRawBytes: updates.reduce((sum, frame) => sum + frame.rawBytes, 0),
+    bytesPerFrame: row.wire / row.frames,
+  };
+}
+
 export function validateLive(row, workload = livePlan) {
   const { segments, intervalMs, warmupsPerScenario } = livePlan;
   assert.equal(row.warmups, warmupsPerScenario, 'Unexpected warmup count');
@@ -111,13 +155,20 @@ export function validateLive(row, workload = livePlan) {
     .every(x => Number.isFinite(x) && x >= 0), 'Invalid live metric');
   assert.ok(row.injectedMs.every((t, i, times) => !i || t >= times[i - 1]), 'Unordered injection');
   if (workload.publishTrace === undefined) assert.ok(!('publishes' in row), 'Unexpected publish trace');
+  if (workload.frameTrace === undefined) assert.ok(!('frameTrace' in row), 'Unexpected frame trace');
   if (workload.injectionTrace === undefined) {
     const { injectionTrace, ...originalPlan } = livePlan;
     assert.deepEqual(workload, originalPlan, 'Unexpected original live plan');
     assert.ok(!('timerStartedMs' in row || 'timerResumedMs' in row), 'Unexpected injection trace');
   } else {
-    assert.deepEqual(workload, workload.publishTrace === undefined ? livePlan : gatewayPlan, 'Unexpected traced live plan');
-    if (workload.publishTrace) publishWrites(row);
+    const expected = workload.publishTrace === undefined ? livePlan
+      : workload.frameTrace === undefined ? timerPlan
+      : workload.publishTrace === framePlan.publishTrace ? framePlan : gatewayPlan;
+    assert.deepEqual(workload, expected, 'Unexpected traced live plan');
+    if (workload.publishTrace) {
+      const writes = publishWrites(row, workload);
+      if (workload.frameTrace) validateFrames(row, writes);
+    }
     const { timerStartedMs: started, timerResumedMs: resumed, injectedMs } = row;
     // Segment zero has no timer. Each wait is bounded by the two adjacent injections.
     assert.ok([started, resumed].every(a => Array.isArray(a) && a.length === segments - 1 &&
@@ -165,7 +216,11 @@ export function summarize(samples, workload = livePlan) {
     if (alert) alerts.push(alert);
   }
   for (const name of names) {
-    const result = compareMetrics(name, samples.filter(row => row.name === name), liveMetrics, { neutral: ['frames'] });
+    const rows = samples.filter(row => row.name === name);
+    const metrics = [...liveMetrics];
+    if (workload.frameTrace) metrics.push(...Object.keys(frameMetrics(rows[0])));
+    const result = compareMetrics(name, workload.frameTrace ? rows.map(row => ({ ...row, ...frameMetrics(row) })) : rows,
+      metrics, { neutral: ['frames', 'bytesPerFrame'] });
     summary[name] = result.summary;
     alerts.push(...result.alerts);
     losses.push(...result.losses);

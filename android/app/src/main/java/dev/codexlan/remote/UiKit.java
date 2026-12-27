@@ -186,6 +186,14 @@ final class UiKit {
             int width = activity.getResources().getDisplayMetrics().widthPixels;
             window.setLayout(Math.min(dp(420), width - dp(48)), WindowManager.LayoutParams.WRAP_CONTENT);
         }
+        for (int which : new int[]{AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL}) {
+            Button button = dialog.getButton(which);
+            if (button == null) continue;
+            button.setAllCaps(false);
+            button.setMinHeight(dp(42));
+            button.setPadding(dp(14), 0, dp(14), 0);
+            button.setBackground(pressable(rounded(Color.TRANSPARENT, 12), 12, false));
+        }
         return dialog;
     }
 

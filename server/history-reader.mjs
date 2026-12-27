@@ -88,7 +88,6 @@ export class HistoryReader {
     const threads = (await this.catalogPages('thread/list', { sourceKinds: [], sortKey: 'updated_at' }, '会话目录'))
       .filter(row => !row.ephemeral && !row.archived && !row.attachedToThreadId &&
         !row.source?.subAgent && !['subAgent','subagent'].includes(row.source));
-    this.threadDirectories=new Map(threads.filter(row=>typeof row.cwd==='string'&&row.cwd).map(row=>[row.id,row.cwd]));
     const sidebar=await this.sidebarReader();
     const projects=new Map(Object.values(sidebar['local-projects']||{}).map(p=>[p.id,p]));
     try{
@@ -112,12 +111,16 @@ export class HistoryReader {
       }
     }catch{ /* Older app servers expose only legacy projects. */ }
     sidebar['local-projects']=Object.fromEntries(projects);
-    this.workspaces=new Map([...projects].filter(([,p])=>p.rootPaths?.[0]));
     try {
       const pinned = await this.catalogPages('thread/list', { sectionId: PINNED_SECTION_ID, sortKey:'section_position' }, '置顶');
       sidebar._desktopPinnedIds = pinned.map(row => row.id);
     } catch { /* Older desktop versions retain legacy pin order. */ }
-    return groupThreads([...new Map(threads.map(row=>[row.id,row])).values()], sidebar);
+    const rows = groupThreads([...new Map(threads.map(row=>[row.id,row])).values()], sidebar);
+    // Only publish roots after the matching sidebar snapshot is complete.
+    this.threadDirectories=new Map(threads.filter(row=>typeof row.cwd==='string'&&row.cwd).map(row=>[row.id,row.cwd]));
+    this.workspaces=new Map([...projects].filter(([id,p])=>typeof id==='string' && id.trim() &&
+      typeof p.name==='string' && p.name.trim() && Array.isArray(p.rootPaths) && typeof p.rootPaths[0]==='string' && p.rootPaths[0]));
+    return rows;
   }
   async queuedMessages(threadId){
     const sidebar=await this.sidebarReader();const rows=sidebar['queued-follow-ups']?.[threadId];return Array.isArray(rows)?rows:[];

@@ -23,12 +23,10 @@ import android.widget.ListView;
 import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -50,7 +48,6 @@ final class ChatFolders extends ListView {
     private final Map<String, List<JSONObject>> groups = new LinkedHashMap<>();
     private RemoteApi statusChannel;
     private boolean legacyGateway;
-    private boolean checkingIdle;
     private long idleCheckAt;
     private final Runnable refreshStatus = this::readCatalogStatus;
     private String selected;
@@ -63,17 +60,12 @@ final class ChatFolders extends ListView {
     private final Map<String, UiIcon> iconCache = new HashMap<>();
 
     private List<JSONObject> rows;
+    private final ChatCatalog.Cache catalogCache = new ChatCatalog.Cache();
     private final List<JSONObject> visible = new ArrayList<>();
-    private final Set<String> headers = new HashSet<>();
+    private final Map<String, JSONObject> headers = new LinkedHashMap<>();
     private String query = "";
-    private String workspace = "";
-
-    void workspace(String id) {
-        workspace = id;
-        rebuild(true);
-        setSelection(0);
-    }
-    private String signature = "";
+    private final WorkspacePicker picker;
+    private final FolderSnapshot snapshot;
     private String animateGroup = "";
 
     private static final class HeaderHolder {
@@ -124,7 +116,7 @@ final class ChatFolders extends ListView {
         @Override public long getItemId(int position) { return position; }
         @Override public int getViewTypeCount() { return 2; }
         @Override public int getItemViewType(int position) {
-            return headers.contains(getItem(position).optString("id")) ? TYPE_HEADER : TYPE_CHAT;
+            return headers.containsKey(getItem(position).optString("id")) ? TYPE_HEADER : TYPE_CHAT;
         }
 
         @Override public View getView(int position, View reused, ViewGroup parent) {
@@ -353,9 +345,10 @@ final class ChatFolders extends ListView {
                 if (!state.optBoolean("online") && (statusChannel != null || !statuses.working.isEmpty())) {
                     stopStatus();
                     scheduleStatus(1000);
-                    signature = "";
+                    snapshot.invalidate();
                 }
-                rows = ChatCatalog.rows(state);
+                rows = ChatCatalog.rows(state, catalogCache);
+                if (picker.update(state)) snapshot.invalidate();
                 String active = state.optString("selectedThreadId");
                 if (!active.isEmpty() || rows.isEmpty()) selected = active;
                 rebuild(false);
@@ -363,7 +356,7 @@ final class ChatFolders extends ListView {
         }
     };
 
-    ChatFolders(Activity activity, SidebarStatus statuses, List<JSONObject> rows, TextView archiving, Executor worker, Supplier<RemoteApi> onlineApi,
+    ChatFolders(Activity activity, SidebarStatus statuses, List<JSONObject> rows, WorkspacePicker picker, TextView archiving, Executor worker, Supplier<RemoteApi> onlineApi,
             String computer, String selected,
             Consumer<String> open, Consumer<String> create, BiConsumer<JSONObject, View> manage) {
         super(activity);
@@ -375,7 +368,13 @@ final class ChatFolders extends ListView {
         this.worker = worker;
         this.onlineApi = onlineApi;
         this.rows = rows;
+        this.picker = picker;
+        picker.selectionChanged = () -> {
+            rebuild(true);
+            setSelection(0);
+        };
         this.computer = computer;
+        this.snapshot = new FolderSnapshot(computer, ConversationUnread.preferences(activity));
         this.selected = selected;
         this.open = open;
         this.create = create;
@@ -414,7 +413,7 @@ final class ChatFolders extends ListView {
         int last = Math.min(getLastVisiblePosition(), visible.size() - 1);
         for (int i = Math.max(0, getFirstVisiblePosition()); i <= last && ids.size() < 32; i++) {
             String id = visible.get(i).optString("id");
-            if (!headers.contains(id) && !id.isEmpty()) ids.add(id);
+            if (!headers.containsKey(id) && !id.isEmpty()) ids.add(id);
         }
         return ids;
     }
@@ -425,12 +424,7 @@ final class ChatFolders extends ListView {
             scheduleStatus(2000);
             return;
         }
-        List<String> catalog = new ArrayList<>();
-        for (JSONObject row : rows) {
-            String id = row.optString("id");
-            if (!id.isEmpty() && !SessionService.archives.hides(computer, id)) catalog.add(id);
-        }
-        List<String> ids = statuses.next(catalog, visibleIds());
+        List<String> ids = statuses.next(visibleIds(), SessionService.archives);
         if (ids.isEmpty()) return;
         RemoteApi channel = owner.readChannel();
         statusChannel = channel;
@@ -466,12 +460,11 @@ final class ChatFolders extends ListView {
                 } else if (statuses.merge(result, SystemClock.elapsedRealtime())) {
                     rebuild(true);
                 }
-                if (statuses.more()) scheduleStatus(result.isEmpty() ? 1000 : 80);
-                else if (current && !legacyGateway && !checkingIdle) {
+                if (statuses.needsRefresh()) scheduleStatus(result.isEmpty() ? 1000 : 80);
+                else if (current && !legacyGateway && !result.isEmpty()) {
                     long now = SystemClock.elapsedRealtime();
                     long delay = statuses.queueIdleCheck(now);
                     if (delay >= 0) {
-                        checkingIdle = true;
                         idleCheckAt = now + delay;
                         scheduleStatus(delay);
                     }
@@ -517,14 +510,13 @@ final class ChatFolders extends ListView {
     }
 
     private boolean expanded(String group) {
-        boolean current = false;
-        for (JSONObject row : rows) {
-            if (row.optString("id").equals(selected) && row.optString("groupId", "chats").equals(group)) {
-                current = true;
-                break;
-            }
+        if (!query.isEmpty()) return true;
+        try {
+            return preferences.getBoolean(computer + ":" + group, group.equals(snapshot.selectedGroup())
+                || "pinned".equals(group) || "chats".equals(group) || group.startsWith("project:"));
+        } catch (ClassCastException invalidPreference) {
+            return false;
         }
-        return !query.isEmpty() || preferences.getBoolean(computer + ":" + group, current || "pinned".equals(group) || "chats".equals(group) || group.startsWith("project:"));
     }
 
     void query(String value) {
@@ -534,38 +526,38 @@ final class ChatFolders extends ListView {
 
     private void rebuild(boolean force) {
         PendingArchives archives = SessionService.archives;
-        statuses.applySnapshot(rows);
-        String progress = archives.label(computer);
-        StringBuilder next = new StringBuilder(query).append('|').append(selected).append('|').append(progress);
-        for (JSONObject row : rows) {
-            if (!workspace.isEmpty() && !workspace.equals(row.optString("workspaceId"))) continue;
-            if (archives.hides(computer, row.optString("id"))) continue;
-            next.append(row.optString("id"))
-                .append(row.optString("name"))
-                .append(row.optString("groupId"))
-                .append(row.optString("groupName"))
-                .append(row.optBoolean("pinned"))
-                .append(row.optBoolean("projectPinned"))
-                .append(row.optInt("groupOrder"))
-                .append(row.optInt("order"))
-                .append(row.optBoolean("ready"))
-                .append(row.optBoolean("historyPending"))
-                .append(row.optBoolean("metadataOnly"))
-                .append(working(row))
-                .append(row.optString("activeTurnId"))
-                .append(row.optString("runtimeStatus"))
-                .append(ConversationUnread.turnId(activity, computer, row.optString("id")));
+        if (statuses.applySnapshot(rows)) {
+            idleCheckAt = 0;
+            scheduleStatus(150);
         }
-        String nextSignature = next.toString();
-        if (!force && nextSignature.equals(signature)) return;
-        signature = nextSignature;
+        String progress = archives.label(computer);
+        String workspace = picker.catalog.selected();
+        FolderSnapshot.Filter filter = new FolderSnapshot.Filter(query, selected, progress, workspace, picker.catalog.canCreate());
+        boolean changed = snapshot.update(rows, filter, archives, this::working);
+        if (!force && !changed) return;
         if (!progress.contentEquals(archiving.getText())) archiving.setText(progress);
 
         int first = getFirstVisiblePosition();
         int offset = getChildCount() == 0 ? 0 : getChildAt(0).getTop();
+        if (snapshot.needsGrouping()) rebuildGroups(archives, workspace);
+
+        // Expansion can change independently of the catalog, including during a status refresh.
         visible.clear();
+        for (JSONObject header : headers.values()) {
+            visible.add(header);
+            String groupId = header.optString("groupId");
+            List<JSONObject> members = groups.get(groupId);
+            if (members != null && expanded(groupId)) visible.addAll(members);
+        }
+        adapter.notifyDataSetChanged();
+        if (!force) setSelectionFromTop(first, offset);
+        if (force) scheduleStatus(150);
+    }
+
+    private void rebuildGroups(PendingArchives archives, String workspace) {
         headers.clear();
         groups.clear();
+        boolean complete = true;
         for (JSONObject row : rows) {
             if (!workspace.isEmpty() && !workspace.equals(row.optString("workspaceId"))) continue;
             if (archives.hides(computer, row.optString("id"))) continue;
@@ -586,27 +578,22 @@ final class ChatFolders extends ListView {
                     .put("groupName", source.optString("groupName", "其他会话"))
                     .put("count", group.getValue().size())
                     .put("projectPinned", source.optBoolean("projectPinned"))
-                    .put("baseThreadId", groupId.startsWith("project:") ?
-                        (source.optString("workspaceId").isEmpty() ? source.optString("id") : groupId) : "");
-                headers.add(header.getString("id"));
-                visible.add(header);
-                if (expanded(groupId)) visible.addAll(group.getValue());
-            } catch (Exception ignored) {}
+                    .put("baseThreadId", picker.catalog.creationTarget(source));
+                headers.put(header.getString("id"), header);
+            } catch (Exception ignored) { complete = false; }
         }
-        if (visible.isEmpty()) {
+        if (headers.isEmpty()) {
             try {
                 JSONObject empty = new JSONObject()
                     .put("id", "folder:empty")
                     .put("groupId", "empty")
-                    .put("groupName", query.isEmpty() ? "暂无会话" : "没有找到匹配的会话")
+                    .put("groupName", !query.isEmpty() ? "没有找到匹配的会话" :
+                        workspace.isEmpty() ? "暂无会话" : "此工作区暂无会话")
                     .put("count", 0);
-                headers.add("folder:empty");
-                visible.add(empty);
-            } catch (Exception ignored) {}
+                headers.put("folder:empty", empty);
+            } catch (Exception ignored) { complete = false; }
         }
-        adapter.notifyDataSetChanged();
-        if (!force) setSelectionFromTop(first, offset);
-        if (force) scheduleStatus(150);
+        if (complete) snapshot.grouped();
     }
 
     @Override protected void onAttachedToWindow() {

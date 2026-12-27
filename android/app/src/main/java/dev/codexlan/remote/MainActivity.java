@@ -99,6 +99,7 @@ public final class MainActivity extends Activity {
     private ModelPickerController modelPicker;
     private SettingsDialogs settingsDialogs;
     private Dialog conversationDrawer;
+    private final WorkspaceCatalog workspaceCatalog = new WorkspaceCatalog();
     private final SidebarStatus sidebarStatus = SessionService.sidebarStatus;
     private SplitHost split;
     private TextView access;
@@ -153,7 +154,7 @@ public final class MainActivity extends Activity {
         }
     };
     private final Map<String, String> drafts = new HashMap<>();
-    private final SentMessages sentMessages = new SentMessages();
+    private SentMessages sentMessages = new SentMessages();
     private JSONObject currentThread;
     private TranscriptListView scroll;
     private InlineQuestionsView questionArea;
@@ -231,19 +232,21 @@ public final class MainActivity extends Activity {
         if (thread == null || !visible || isDestroyed() || !renderGate.begin()) return;
         final ChatAdapter page = chatAdapter;
         final JSONObject older=olderPage;
+        final SentMessages messages = sentMessages;
         if (rowHistory == null) rowHistory = new ChatRows.History();
         final ChatRows.History history = rowHistory;
         final String chat = thread.optString("id");
         renderWorker.execute(() -> {
             try {
                 long renderStarted = SystemClock.elapsedRealtime();
-                JSONObject transcript=older==null?thread:MobileState.prependHistory(thread,older);
-                List<ChatRows.Row> rows = ProcessRows.prepare(ChatRows.build(sentMessages.project(transcript), history));
+                JSONObject transcript = messages.project(thread, older);
+                List<ChatRows.Row> rows = ProcessRows.prepare(ChatRows.build(transcript, history));
                 Diagnostics.recordPhase("render.build_rows", SystemClock.elapsedRealtime() - renderStarted);
                 runOnUiThread(() -> {
                     boolean samePage = !isDestroyed()
                         && visible
                         && page == chatAdapter
+                        && messages == sentMessages
                         && currentThread != null
                         && chat.equals(currentThread.optString("id"));
                     // Apply a completed same-chat result even if a newer snapshot is
@@ -379,6 +382,7 @@ public final class MainActivity extends Activity {
                     api.cancel();
                     stopService(new Intent(MainActivity.this, SessionService.class));
                     drafts.clear();
+                    sentMessages = new SentMessages();
                     expandedTools.clear();
                     summaryChoices.clear();
                     processChoices.clear();
@@ -490,6 +494,7 @@ public final class MainActivity extends Activity {
                 currentState = null;
                 selectedThreadId = "";
                 drafts.clear();
+                sentMessages = new SentMessages();
                 revealed.clear();
                 synchronized (NetworkSettings.class) { storage.clear(); }
                 connectionPage();
@@ -1062,6 +1067,14 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void refreshLocalMessage(String chat) {
+        if (!chat.equals(selectedThreadId)) return;
+        renderRevision++;
+        // Promote any delayed metadata refresh to the next UI turn.
+        renderHandler.removeCallbacks(prepareRows);
+        scheduleRows();
+    }
+
     private int firstRowTop() {
         View first = scroll.getChildAt(0);
         return first == null ? 0 : first.getTop();
@@ -1263,15 +1276,22 @@ public final class MainActivity extends Activity {
         String textBefore = composer.getText().toString();
         String id = UUID.randomUUID().toString();
         String chat = payload.optString("threadId");
+        boolean localMessage = clearComposer
+            && ("start".equals(payload.optString("op")) || "steer".equals(payload.optString("op")));
+        SentMessages messages = sentMessages;
         final Set<String> before;
         final JSONArray sentFiles;
         try {
-            sentFiles = clearComposer ? attachments.sentFiles(payload.optJSONArray("attachments")) : null;
-            before = clearComposer ? new HashSet<>(SentMessages.users(currentThread).keySet()) : null;
+            sentFiles = localMessage ? attachments.sentFiles(payload.optJSONArray("attachments")) : null;
+            before = localMessage ? SentMessages.users(currentThread).keySet() : null;
         } catch (Exception e) {
             return;
         }
         if (!commands.begin(chat, id)) return;
+        if (localMessage) {
+            messages.pending(chat, id, payload.optString("text"), before, sentFiles);
+            refreshLocalMessage(chat);
+        }
         setButtons(false);
         RemoteApi channel = client.readChannel();
         commandChannels.put(id, channel);
@@ -1289,19 +1309,14 @@ public final class MainActivity extends Activity {
                     response = channel.call("POST", "/v1/command", payload, id);
                 }
                 JSONObject outcome = response;
+                if (localMessage) messages.confirmed(chat, id);
                 runOnUiThread(() -> {
                     if (epoch == generation && client == api) {
                         if (result != null && chat.equals(selectedThreadId)) {
                             if ("fork".equals(payload.optString("op"))) selectBranch(chat, outcome);
                             result.accept(outcome);
                         }
-                        if (clearComposer && ("start".equals(payload.optString("op")) || "steer".equals(payload.optString("op")))) {
-                            sentMessages.accepted(chat, id, payload.optString("text"), before, sentFiles);
-                            if (chat.equals(selectedThreadId)) {
-                                renderRevision++;
-                                scheduleRows();
-                            }
-                        }
+                        if (localMessage) refreshLocalMessage(chat);
                         if (clearComposer && payload.optString("threadId").equals(selectedThreadId) && composer.getText().toString().equals(textBefore)) {
                             composer.setText("");
                             drafts.remove(selectedThreadId);
@@ -1311,10 +1326,16 @@ public final class MainActivity extends Activity {
                 });
             } catch (Exception e) {
                 Diagnostics.recordEvent("command " + payload.optString("op") + " failed " + e.getClass().getSimpleName());
+                boolean unconfirmed = ConnectionFailure.commandUnconfirmed(e);
+                if (localMessage) {
+                    if (unconfirmed) messages.unconfirmed(chat, id);
+                    else messages.failed(chat, id);
+                }
                 runOnUiThread(() -> {
                     if (epoch == generation && client == api) {
                         if (failed != null) failed.run();
-                        if (ConnectionFailure.commandUnconfirmed(e)) {
+                        if (localMessage) refreshLocalMessage(chat);
+                        if (unconfirmed) {
                             if (visible && chat.equals(selectedThreadId)) beginPolling(true);
                             ui.toast(clearComposer ? "暂未收到电脑确认，草稿已保留。请先查看聊天，避免重复发送。"
                                 : "暂未收到电脑确认，请先查看聊天状态。");
@@ -1378,7 +1399,7 @@ public final class MainActivity extends Activity {
         if (!visualKey.equals(lastSendVisualKey)) {
             lastSendVisualKey = visualKey;
             send.setStateListAnimator(null);
-            int fill = voice || stop || resume ? 0xff1e1f21 : empty ? ui.muted : palette.dark ? 0xff3478f6 : 0xff2867d7;
+            int fill = voice || stop || resume || !empty ? 0xff1e1f21 : ui.muted;
             send.setBackground(new android.graphics.drawable.InsetDrawable(ui.pressable(ui.rounded(fill,18),18,true),ui.dp(4)));
             send.setPadding(ui.dp(12),0,ui.dp(12),0);
             send.setGravity(Gravity.CENTER);
@@ -3198,13 +3219,33 @@ public final class MainActivity extends Activity {
             searchSpacing.bottomMargin = ui.dp(12);
             panel.addView(searchBar, searchSpacing);
 
+            String computer = api == null ? "" : api.fingerprint;
+            java.util.function.Consumer<String> create = base -> {
+                JSONObject latest = SessionService.latest;
+                if (!drawer.isShowing() || !visible || api == null || !computer.equals(api.fingerprint)
+                        || latest == null || !computer.equals(latest.optString("computer"))
+                        || !latest.optBoolean("online")) {
+                    ui.toast("请先连接原来的电脑");
+                    return;
+                }
+                if (!WorkspaceCatalog.permits(latest, base)) {
+                    ui.toast("工作区已不可用，请刷新会话列表");
+                    refreshCatalogNow();
+                    return;
+                }
+                drawer.dismiss();
+                createProjectChat(base);
+            };
+            WorkspacePicker picker = new WorkspacePicker(this, ui, workspaceCatalog, currentState, create);
+            panel.addView(picker, panel.indexOfChild(searchBar));
             ChatFolders folders = new ChatFolders(
                 this,
                 sidebarStatus,
                 rows,
+                picker,
                 archiving,
                 worker, () -> visible && currentState != null && currentState.optBoolean("online") ? api : null,
-                api == null ? "" : api.fingerprint,
+                computer,
                 selectedThreadId,
                 id -> {
                     chatChoice++;
@@ -3215,49 +3256,9 @@ public final class MainActivity extends Activity {
                     beginPolling();
                     drawer.dismiss();
                 },
-                id -> {
-                    drawer.dismiss();
-                    createProjectChat(id);
-                },
+                create,
                 this::showChatActions
             );
-            JSONArray spaces = currentState.optJSONArray("workspaces");
-            if (spaces != null && spaces.length() > 1) {
-                LinearLayout line = new LinearLayout(this);
-                line.setGravity(Gravity.CENTER_VERTICAL);
-                TextView picker = ui.text("全部工作区  ⌄", 15, ui.foreground);
-                picker.setTextIsSelectable(false);
-                picker.setSingleLine(true);
-                picker.setEllipsize(TextUtils.TruncateAt.END);
-                picker.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-                picker.setPadding(ui.dp(12), 0, ui.dp(8), 0);
-                picker.setBackground(ui.pressable(ui.rounded(Color.TRANSPARENT, 8), 8, false));
-                View add = ui.icon("plus", "在工作区新建会话", false);
-                String[] labels = new String[spaces.length()+1];
-                labels[0] = "全部工作区";
-                for (int i=0;i<spaces.length();i++) labels[i+1]=spaces.getJSONObject(i).getString("name");
-                picker.setOnClickListener(v -> ui.showChatDialog(new AlertDialog.Builder(this)
-                    .setTitle("选择工作区").setItems(labels,(dialog,index)->{
-                        String id=index==0?"":spaces.optJSONObject(index-1).optString("id");
-                        picker.setText(labels[index]+"  ⌄");
-                        folders.workspace(id);
-                        add.setTag(id);
-                    })));
-                add.setOnClickListener(v -> {
-                    String id=(String)v.getTag();
-                    if(id!=null&&!id.isEmpty()){
-                        drawer.dismiss();
-                        createProjectChat("project:"+id);
-                    }else ui.showChatDialog(new AlertDialog.Builder(this).setTitle("在哪个工作区新建会话？")
-                        .setItems(java.util.Arrays.copyOfRange(labels,1,labels.length),(dialog,index)->{
-                            drawer.dismiss();
-                            createProjectChat("project:"+spaces.optJSONObject(index).optString("id"));
-                        }));
-                });
-                line.addView(picker,new LinearLayout.LayoutParams(0,ui.dp(44),1));
-                line.addView(add,new LinearLayout.LayoutParams(ui.dp(44),ui.dp(44)));
-                panel.addView(line, panel.indexOfChild(searchBar));
-            }
             panel.addView(folders, new LinearLayout.LayoutParams(-1, 0, 1));
 
             search.addTextChangedListener(new TextWatcher() {
