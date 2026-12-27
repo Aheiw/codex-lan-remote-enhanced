@@ -139,8 +139,14 @@ public final class TransferBenchmark {
                 }
             } finally { retry.cancel(); }
         }
+        return timing(new JSONObject().put("deltas",deltas), "reconnect", samples);
+    }
+
+    private static JSONObject timing(JSONObject result, String key, double[] samples) throws Exception {
+        var raw = new org.json.JSONArray();
+        for (double ms : samples) raw.put(ms);
         java.util.Arrays.sort(samples);
-        return new JSONObject().put("reconnectMs",samples[4]).put("deltas",deltas);
+        return result.put(key + "SamplesMs", raw).put(key + "Ms", samples[4]).put(key + "P95Ms", samples[8]);
     }
 
     private static JSONObject recovery(RemoteApi api) throws Exception {
@@ -166,8 +172,7 @@ public final class TransferBenchmark {
         }
         var result=new JSONObject();
         for(int i=0;i<keys.length;i++) {
-            java.util.Arrays.sort(samples[i]);
-            result.put(keys[i]+"Ms",samples[i][4]);
+            timing(result, keys[i], samples[i]);
         }
         // Synthetic discovery and a stalled saved address, real pinned session validation.
         var saved=new RemoteApi(api.address,api.fingerprint,api.token);

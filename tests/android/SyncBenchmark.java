@@ -14,9 +14,17 @@ import org.json.JSONObject;
 /** Run with JDK 17, android-json and the app's compiled debug classes. */
 public final class SyncBenchmark {
     interface Operation { int run() throws Exception; }
+    private static final boolean JSON_REPORT = Boolean.getBoolean("codex.benchmark.json");
+
+    private static JSONArray raw(long[] values) {
+        var result = new JSONArray();
+        for (long value : values) result.put(value);
+        return result;
+    }
 
     static void measure(String name, int count, int expected, Operation operation) throws Exception {
         var memory = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+        if (!memory.isThreadAllocatedMemoryEnabled()) throw new IllegalStateException("Thread allocation counters required");
         long[] samples = new long[7];
         long[] allocated = new long[7];
         for (int pass = -4; pass < samples.length; pass++) {
@@ -27,6 +35,11 @@ public final class SyncBenchmark {
             }
             if (pass >= 0) samples[pass] = (System.nanoTime() - start) / count;
             if (pass >= 0) allocated[pass] = (memory.getCurrentThreadAllocatedBytes() - before) / count;
+        }
+        if (JSON_REPORT) {
+            System.out.println(new JSONObject().put("name",name).put("iterations",count)
+                .put("nsPerOp",raw(samples)).put("bytesPerOp",raw(allocated)));
+            return;
         }
         Arrays.sort(samples);
         Arrays.sort(allocated);
@@ -105,7 +118,10 @@ public final class SyncBenchmark {
         HistoryEnvelope.KeyCodec codec = byte[]::clone;
         byte[] sealed = HistoryEnvelope.seal(plain, codec);
         if (!Arrays.equals(plain, HistoryEnvelope.open(sealed, codec))) throw new AssertionError("history round trip");
-        System.out.printf("history bytes/%s: %d plain, %d sealed%n", name, plain.length, sealed.length);
+        if (JSON_REPORT) {
+            System.out.println(new JSONObject().put("name","history bytes/" + name)
+                .put("plainBytes",plain.length).put("sealedBytes",sealed.length));
+        } else System.out.printf("history bytes/%s: %d plain, %d sealed%n", name, plain.length, sealed.length);
         measure("history seal/" + name, 10, sealed.length, () -> HistoryEnvelope.seal(plain, codec).length);
         measure("history open/" + name, 10, plain.length, () -> HistoryEnvelope.open(sealed, codec).length);
     }
@@ -629,6 +645,7 @@ public final class SyncBenchmark {
         for (int i=0;i<32;i++) expected.append(' ').append(i).append(' ').append(Digests.sha256("sample-"+i),0,25).append('\n');
         String target = expected.toString();
         var memory = (com.sun.management.ThreadMXBean)ManagementFactory.getThreadMXBean();
+        if (!memory.isThreadAllocatedMemoryEnabled()) throw new IllegalStateException("Thread allocation counters required");
         long[] costs = new long[15], allocated = new long[15];
         for (int pass=-10;pass<costs.length;pass++) {
             JSONObject state = null;
@@ -656,9 +673,11 @@ public final class SyncBenchmark {
                 allocated[pass] = memory.getCurrentThreadAllocatedBytes()-before;
             }
         }
+        var result = new JSONObject().put("verified", wire.size()).put("javaNs",raw(costs))
+            .put("allocatedBytes",raw(allocated));
         Arrays.sort(costs);
         Arrays.sort(allocated);
-        System.out.println(new JSONObject().put("verified", wire.size()).put("javaMs",costs[7]/1e6).put("allocated",allocated[7]));
+        System.out.println(result.put("javaMs",costs[7]/1e6).put("allocated",allocated[7]));
     }
 
     public static void main(String[] args) throws Exception {

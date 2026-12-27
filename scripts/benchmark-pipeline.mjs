@@ -6,6 +6,7 @@ import { EventEmitter, once } from 'node:events';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { percentile } from './benchmark-stats.mjs';
 
 const [, , classpath, root = resolve(import.meta.dirname, '..'), prefixMin = '4096', mode] = process.argv;
 assert.ok(classpath, 'Expected Java classpath');
@@ -71,10 +72,12 @@ async function run(name, size, repeats = 350) {
     result.payload.version = revision;
     return result;
   }, () => true, () => {});
-  const samples = [];
+  const samples = [], resources = [];
+  let cpu, initial;
   try {
     const end = mode === '--tail' ? 1450 : 450;
     for (revision = 0; revision <= end; revision++) {
+      if (revision === 151 || revision === 1151) cpu = process.cpuUsage();
       last.text = prefix + revision;
       frame = undefined;
       const start = performance.now();
@@ -86,27 +89,39 @@ async function run(name, size, repeats = 350) {
       const { value } = await replies.next();
       const total = performance.now() - start;
       assert.ok(value, 'Missing Java acknowledgement');
-      const [version, decode, merge, rows] = value.split(' ').map(Number);
+      const fields = value.split(' ').map(Number);
+      assert.ok(fields.length === 4 && fields.every(n => Number.isFinite(n) && n >= 0), 'Invalid Java timing');
+      const [version, decode, merge, rows] = fields;
       assert.equal(version, revision);
-      if (revision > 150 && revision <= 450 || revision > 1150) samples.push({ total, server, decode, merge, rows, bytes: frame.length });
-    }
-    if (mode === '--tail') {
-      for (const [stage, batch] of [['early', samples.slice(0,300)], ['warm', samples.slice(300)]]) {
-        assert.equal(batch.length,300);
-        batch.sort((a,b) => a.total - b.total);
-        const slow = batch.slice(-15);
-        const mean = field => slow.reduce((sum, row) => sum + row[field], 0) / slow.length;
-        const parts = ['server','decode','merge','rows'];
-        const residual = mean('total') - parts.reduce((sum, key) => sum + mean(key), 0);
-        console.log(JSON.stringify({name:stage,total:batch[149].total,p95:batch[284].total,
-          ...Object.fromEntries(parts.map(key => [key,mean(key)])), residual}));
+      if (revision === 0) initial = { firstFrameMs: total, initialBytes: frame.length };
+      if (revision > 150 && revision <= 450 || revision > 1150) {
+        samples.push({ revision, total, server, decode, merge, rows, bytes: frame.length });
       }
-      return;
+      if (revision === 450 || revision === 1450) {
+        const used = process.cpuUsage(cpu);
+        resources.push({ cpuMs: (used.user + used.system) / 1000, maxRssKiB: process.resourceUsage().maxRSS });
+      }
     }
-    const percentile = (field, p) => samples.map(s => s[field]).sort((a, b) => a - b)[Math.ceil(p * samples.length) - 1];
-    const median = key => Number(percentile(key, .5).toFixed(4));
-    console.log(JSON.stringify({ name, ...Object.fromEntries(Object.keys(samples[0]).map(k => [k, median(k)])),
-      p95: Number(percentile('total', .95).toFixed(4)) }));
+    const windows = mode === '--tail' ? ['early', 'warm'] : [name];
+    for (const [index, stage] of windows.entries()) {
+      const batch = samples.slice(index * 300, (index + 1) * 300);
+      assert.equal(batch.length, 300);
+      const median = key => percentile(batch.map(s => s[key]), .5);
+      const result = { name: stage, ...initial, ...resources[index], total: median('total'),
+        p95: percentile(batch.map(s => s.total), .95), bytes: median('bytes'),
+        wire: batch.reduce((sum, row) => sum + row.bytes, 0) };
+      const parts = ['server', 'decode', 'merge', 'rows'];
+      if (mode === '--tail') {
+        const slow = [...batch].sort((a,b) => a.total - b.total).slice(-15);
+        const mean = field => slow.reduce((sum, row) => sum + row[field], 0) / slow.length;
+        for (const key of parts) result[key] = mean(key);
+        result.residual = mean('total') - parts.reduce((sum, key) => sum + result[key], 0);
+      } else {
+        for (const key of parts) result[key] = median(key);
+      }
+      if (process.env.CODEX_BENCH_RAW === '1') result.samples = batch;
+      console.log(JSON.stringify(result));
+    }
   } finally {
     stream.stop();
     bridge.close();

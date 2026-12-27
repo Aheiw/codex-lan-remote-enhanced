@@ -1,4 +1,4 @@
-// node scripts/benchmark-live.mjs [desktop root] [SyncBenchmark classpath]. Synthetic events only.
+// node scripts/benchmark-live.mjs [desktop root] [SyncBenchmark classpath | --samples]. Synthetic events only.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { hash } from 'node:crypto';
@@ -7,6 +7,7 @@ import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import { livePlan, percentile, validateLive } from './benchmark-stats.mjs';
 
 const root = process.argv[2] || resolve(import.meta.dirname, '..');
 const load = name => import(pathToFileURL(resolve(root, 'server', name + '.mjs')));
@@ -17,7 +18,7 @@ const digest = text => hash('sha256', text, 'hex');
 const token = '0'.repeat(64);
 const id = 'synthetic';
 
-async function run(name, seed) {
+async function run(name, seed, warmup) {
   const client = new ModernDesktopClient();
   const bridge = new DesktopBridge([{id}], {clientFactory: () => client});
   client.connect = async () => {};
@@ -37,19 +38,31 @@ async function run(name, seed) {
   });
   try {
     // Drive the production request handler in memory; measure at write(), before any decoding.
+    const requested = performance.now();
     server.emit('request', {method:'GET',socket:{server,setTimeout(){}},headers:{authorization:'Bearer '+token},
       url:'/v1/state?delta=1&timelineReplies=1&stream=1&replyPrefixes=2&replyAppend=1'}, response);
     assert.equal(frames.length, 1);
-    const decode = frame => JSON.parse(gunzipSync(frame.bytes.subarray(4)));
+    const decode = frame => {
+      assert.equal(frame.bytes.readUInt32BE(), frame.bytes.length - 4);
+      return JSON.parse(gunzipSync(frame.bytes.subarray(4)));
+    };
     const initial = frames.shift();
     const snapshot = decode(initial);
     const recordings = [initial.bytes];
     let version = snapshot.version, body = snapshot.threads[0].turns[0].timeline.at(-1)?.text || '';
+    assert.equal(snapshot.threads[0].id, id);
     assert.equal(body, seed);
+    const timerStartedMs = [], timerResumedMs = [];
     const cpu = process.cpuUsage();
     const start = performance.now();
-    for (let i = 0; i < 32; i++) {
-      if (i) await delay(Math.max(0, start + i * 60 - performance.now()));
+    for (let i = 0; i < livePlan.segments; i++) {
+      if (i) {
+        const before = performance.now();
+        await delay(Math.max(0, start + i * livePlan.intervalMs - before));
+        const resumed = performance.now();
+        timerStartedMs.push(before - start);
+        timerResumedMs.push(resumed - start);
+      }
       const delta = ` ${i} ${digest('sample-' + i).slice(0, 25)}\n`;
       chunks.push({at:performance.now(), delta});
       client.checkedAt = client.metricsFetchedAt = Date.now();
@@ -60,12 +73,16 @@ async function run(name, seed) {
       await client.poll();
       clearTimeout(client.pollTimer);
     }
-    await delay(550);
+    await delay(livePlan.drainMs);
     const used = process.cpuUsage(cpu);
+    const heapUsedBytes = process.memoryUsage().heapUsed;
+    const maxRssKiB = process.resourceUsage().maxRSS;
     let sent = 0, expected = seed, wire = 0;
     for (const frame of frames) {
       const payload = decode(frame);
       assert.equal(payload.baseVersion,version);
+      assert.ok(Number.isSafeInteger(payload.version) && payload.version > version, 'Stale live frame');
+      assert.equal(payload.threads[0].id, id);
       version = payload.version;
       wire += frame.bytes.length;
       const {turns, replyAppend} = payload.threads[0];
@@ -84,11 +101,17 @@ async function run(name, seed) {
       recordings.push(frame.bytes);
     }
     assert.equal(sent,chunks.length);
-    const first = waits[0];
-    waits.sort((a,b) => a-b);
-    const ms = value => +value.toFixed(2);
+    if (warmup) return;
+    const row = {
+      name, warmups: livePlan.warmupsPerScenario, firstFrameMs: initial.at - requested, initialBytes: initial.bytes.length,
+      first: waits[0], p50: percentile(waits, .5), p95: percentile(waits, .95),
+      frames: frames.length, wire, cpuMs: (used.user + used.system) / 1000, heapUsedBytes, maxRssKiB,
+      timerStartedMs, timerResumedMs, injectedMs: chunks.map(chunk => chunk.at - start),
+      waitsMs: waits, frameBytes: frames.map(frame => frame.bytes.length),
+    };
+    validateLive(row);
     let replay;
-    if (process.argv[3]) {
+    if (process.argv[3] && process.argv[3] !== '--samples') {
       const result = spawnSync('java',['-Xms8m','-Xmx64m','-XX:+UseSerialGC','-cp',process.argv[3],
         'dev.codexlan.remote.SyncBenchmark','--live',name],
         {input:Buffer.concat(recordings),encoding:'utf8',windowsHide:true,timeout:30000});
@@ -96,8 +119,7 @@ async function run(name, seed) {
       replay = JSON.parse(result.stdout);
       assert.equal(replay.verified,recordings.length);
     }
-    console.log(JSON.stringify({name, first:ms(first), p50:ms(waits[15]), p95:ms(waits[30]), frames:frames.length,
-      wire, cpuMs:ms((used.user + used.system) / 1000), ...replay}));
+    console.log(JSON.stringify({ ...row, ...replay }));
   } finally {
     response.emit('close');
     server.close();
@@ -105,5 +127,8 @@ async function run(name, seed) {
   }
 }
 
-await run('short', '');
-await run('long', Array.from({length:190}, (_,i) => digest(`line-${i}`)).join('\n'));
+for (const [index, name] of livePlan.names.entries()) {
+  const seed = Array.from({ length: livePlan.seedLines[index] }, (_, i) => digest(`line-${i}`)).join('\n');
+  for (let pass = 0; pass < livePlan.warmupsPerScenario; pass++) await run(name, seed, true);
+  await run(name, seed, false);
+}

@@ -68,7 +68,7 @@ try {
   }
   let posts = 0, executions = 0, lost = 0, requests = 0, handshakes = 0, dropped = false;
   let cut = false, queried = false, resumedAt = null;
-  const stages = [];
+  const stages = [], downloads = [];
   const concurrent = mode === 'concurrent', commands = [];
   let writing = false, overlap = 0;
   bridge.command = async (_, command) => {
@@ -83,6 +83,17 @@ try {
   gateway.server.on('secureConnection', () => handshakes++);
   gateway.server.prependListener('request', (req, res) => {
     const {pathname:path, searchParams} = new URL(req.url, 'https://localhost');
+    if (path === '/v1/file' && req.method === 'GET') {
+      // Server clock only: finish means handed to the transport, not committed on the client.
+      const arrived = performance.now(), sample = {}, writeHead = res.writeHead.bind(res);
+      res.writeHead = (status, ...args) => {
+        sample.status = status;
+        sample.headersMs = performance.now() - arrived;
+        return writeHead(status, ...args);
+      };
+      res.once('finish', () => { sample.finishMs = performance.now() - arrived; });
+      downloads.push(sample);
+    }
     if (mode === 'cut' && path === '/v1/state') {
       const resume = searchParams.has('after'), write = res.write.bind(res);
       let first = true;
@@ -157,8 +168,11 @@ try {
   gateway.server.listen(0, '127.0.0.1');
   await once(gateway.server, 'listening');
   const address = `https://127.0.0.1:${gateway.server.address().port}`;
+  const cpu = process.cpuUsage();
   const { stdout } = await run('java', ['-XX:+UseSerialGC', '-Xms8m', '-Xmx64m', '-cp', cp, 'dev.codexlan.remote.TransferBenchmark', address, pin, file, mode],
     { windowsHide: true, timeout: 120000 });
+  const used = process.cpuUsage(cpu);
+  const resources = { cpuMs: (used.user + used.system) / 1000, maxRssKiB: process.resourceUsage().maxRSS };
   assert.equal(executions, transfer ? 12 : mode === 'idle' ? 4 : concurrent ? 3 : 0);
   if (concurrent) {
     assert.deepEqual(commands, ['start','interrupt','approve']);
@@ -167,6 +181,7 @@ try {
   assert.equal(posts, executions);
   assert.equal(lost, transfer ? 6 : 0);
   assert.equal(dropped, transfer);
+  const sizeSamples = { ...sizes };
   if (mode === 'cut') {
     assert.equal(cuts, 12);
     assert.equal(handshakes, cuts * 2);
@@ -185,13 +200,21 @@ try {
   }
   assert.equal(uploadStore.records.size, concurrent ? 1 : !transfer ? 0 : mib > 1 ? 4 : 3);
   if (transfer && mib > 1) assert.equal(resumedAt, 1048576);
+  assert.equal(downloads.length, transfer || mode === 'download' ? 2 : 0);
+  for (const sample of downloads) {
+    assert.ok(sample.status === 200 && sample.finishMs >= sample.headersMs, 'Incomplete download response');
+  }
   for (const record of uploadStore.records.values()) {
     const actual = createHash('sha256');
     for await (const chunk of createReadStream(record.path)) actual.update(chunk);
     assert.equal(actual.digest('hex'), digest);
   }
-  console.log(JSON.stringify({mib, ackMs, posts, executions, lost, requests, handshakes, resumedAt,
-    ...(mode === 'idle' ? {stages} : concurrent ? {overlap} : mode === 'recovery' || mode === 'cut' ? {sizes} : {}), ...JSON.parse(stdout)}));
+  console.log(JSON.stringify({mode, mib, ackMs, inputSha256: digest, ...resources,
+    posts, executions, lost, requests, handshakes, resumedAt,
+    downloads, verifiedDownloadBytes: downloads.length * data.length * mib,
+    verifiedUploadBytes: uploadStore.records.size * data.length * mib,
+    ...(mode === 'idle' ? {stages} : concurrent ? {overlap} : mode === 'recovery' || mode === 'cut' ? {sizes, sizeSamples} : {}),
+    ...JSON.parse(stdout), verified: true}));
 } finally {
   gateway?.server.closeAllConnections();
   gateway?.server.close();

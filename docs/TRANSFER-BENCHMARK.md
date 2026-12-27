@@ -1,5 +1,7 @@
 # 手机连接与附件传输验收
 
+> 新版复测按[性能口径](PERFORMANCE.md)使用独立基准类目录。`-TransferMode all` 保留上传后首次下载，`-TransferMode download` 固定独立下载四组合，R/A 分别表示 RR/AA，RA/AR 首字母为 Android。`headersMs`、`finishMs` 从网关收到请求到写响应头及响应交给传输层，第二次为 `warmHeadersMs`、`warmFinishMs`。均非手机首字节。以下是历史批次，不含新版测量结果。
+
 后续三轮复测、上传期间的聊天操作和回复延迟见[实时性与连接验收](LIVE-BENCHMARK.md)。下文保留先前批次和取舍。
 
 2026-12-26，基线 `2366a32`（render.76），对照为该版解包插件和相同版本 Android 编译类。新版为连接改动后的工作树。与 [同步计算基准](SYNC-BENCHMARK.md) 的负载和对照不同，两者不能合并计算。

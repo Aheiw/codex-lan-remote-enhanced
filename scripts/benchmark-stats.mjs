@@ -1,0 +1,131 @@
+import assert from 'node:assert/strict';
+import { hash } from 'node:crypto';
+
+export const order = ['B', 'A', 'A', 'B', 'B', 'A'];
+export const livePlan = {
+  endpoint: 'synthetic-gateway-write', names: ['short', 'long'], seedLines: [0, 190],
+  segments: 32, intervalMs: 60, drainMs: 550, warmupsPerScenario: 1, repetitions: 3, order,
+  injectionTrace: 'timer-v1',
+};
+
+export function contentDigest(files) {
+  const entries = Object.keys(files).sort().map(name => [name, files[name]]);
+  assert.ok(entries.length, 'Empty source manifest');
+  return hash('sha256', JSON.stringify(entries), 'hex');
+}
+
+export function percentile(values, fraction) {
+  assert.ok(values.length && fraction > 0 && fraction <= 1);
+  assert.ok([...values].every(Number.isFinite), 'Non-numeric sample');
+  return [...values].sort((a, b) => a - b)[Math.ceil(fraction * values.length) - 1];
+}
+
+// Use process medians, not a pooled distribution that weights runs by frame count.
+export function compareMetrics(name, rows, metrics, { neutral = [], higher = [], signed = [] } = {}) {
+  const summary = {}, alerts = [], losses = [];
+  const groups = [...new Set(rows.map(row => row.group))];
+  assert.ok(groups.includes('A'));
+  for (const metric of metrics) {
+    const result = summary[metric] = {};
+    for (const group of groups) {
+      const runs = rows.filter(row => row.group === group);
+      assert.equal(runs.length, 3, `Missing samples: ${name}/${group}`);
+      const values = runs.map(row => row[metric]);
+      assert.ok(values.every(x => Number.isFinite(x) && (signed.includes(metric) || x >= 0)),
+        `Invalid metric: ${name}/${group}/${metric}`);
+      const median = result[group] = percentile(values, 0.5);
+      if ((Math.max(...values) - Math.min(...values)) * 5 > Math.abs(median)) {
+        alerts.push({ name, metric, group, reason: 'spread-over-20pct',
+          rounds: runs.map(row => row.round), values });
+      }
+    }
+    if (neutral.includes(metric)) continue;
+    for (const baseline of groups.filter(group => group !== 'A')) {
+      const before = result[baseline], after = result.A;
+      const [numerator, denominator] = higher.includes(metric) ? [after, before] : [before, after];
+      result[baseline === 'B' ? 'speedup' : `speedupVs${baseline}`] = denominator ? numerator / denominator : null;
+      const loss = denominator - numerator;
+      if (loss > 0) {
+        const detail = { name, metric, baseline, before, after, lossPct: before ? 100 * loss / before : null };
+        losses.push(detail);
+        const regression = higher.includes(metric) ? after * 10 <= before * 9 : after * 10 >= before * 11;
+        if (regression) alerts.push({ ...detail, reason: 'regression-at-least-10pct' });
+      }
+    }
+  }
+  return { summary, alerts, losses };
+}
+
+export const liveMetrics = ['firstFrameMs', 'first', 'p50', 'p95', 'frames', 'initialBytes', 'wire',
+  'cpuMs', 'maxRssKiB', 'heapUsedBytes'];
+
+export function validateLive(row, workload = livePlan) {
+  const { segments, intervalMs, warmupsPerScenario } = livePlan;
+  assert.equal(row.warmups, warmupsPerScenario, 'Unexpected warmup count');
+  assert.ok(Array.isArray(row.waitsMs) && row.waitsMs.length === segments, 'Incomplete waits');
+  assert.ok(Array.isArray(row.injectedMs) && row.injectedMs.length === segments, 'Incomplete injection times');
+  assert.ok(Array.isArray(row.frameBytes) && row.frameBytes.length === row.frames && row.frames > 0 &&
+    row.frameBytes.every(n => Number.isSafeInteger(n) && n > 4), 'Incomplete update frames');
+  assert.ok([...row.waitsMs, ...row.injectedMs, ...liveMetrics.map(k => row[k])]
+    .every(x => Number.isFinite(x) && x >= 0), 'Invalid live metric');
+  assert.ok(row.injectedMs.every((t, i, times) => !i || t >= times[i - 1]), 'Unordered injection');
+  if (workload.injectionTrace === undefined) {
+    const { injectionTrace, ...originalPlan } = livePlan;
+    assert.deepEqual(workload, originalPlan, 'Unexpected original live plan');
+    assert.ok(!('timerStartedMs' in row || 'timerResumedMs' in row), 'Unexpected injection trace');
+  } else {
+    assert.deepEqual(workload, livePlan, 'Unexpected traced live plan');
+    const { timerStartedMs: started, timerResumedMs: resumed, injectedMs } = row;
+    // Segment zero has no timer. Each wait is bounded by the two adjacent injections.
+    assert.ok([started, resumed].every(a => Array.isArray(a) && a.length === segments - 1 &&
+      [...a].every(Number.isFinite)), 'Incomplete timer trace');
+    assert.ok(started.every((t, i) => injectedMs[i] <= t && t <= resumed[i] && resumed[i] <= injectedMs[i + 1]),
+      'Unordered timer trace');
+  }
+  assert.equal(row.wire, row.frameBytes.reduce((sum, n) => sum + n, 0), 'Incorrect byte total');
+  assert.ok(Number.isSafeInteger(row.initialBytes) && row.initialBytes > 4 && row.maxRssKiB > 0 && row.heapUsedBytes > 0);
+  assert.equal(row.first, row.waitsMs[0], 'First segment mismatch');
+  assert.equal(row.p50, percentile(row.waitsMs, .5), 'P50 mismatch');
+  assert.equal(row.p95, percentile(row.waitsMs, .95), 'P95 mismatch');
+  return Math.max(...row.injectedMs.map((t, i) => Math.abs(t - i * intervalMs)));
+}
+
+export function injectionAlert(row, workload = livePlan) {
+  const driftMs = validateLive(row, workload);
+  const { name, group, round, injectedMs, timerStartedMs, timerResumedMs } = row;
+  const limit = livePlan.intervalMs * .2;
+  if (driftMs <= limit) return;
+  const alert = { name, group, round, reason: 'injection-drift', driftMs };
+  if (!timerStartedMs) return alert; // Original schema 2 reports have only injection timestamps.
+  const counts = { early: 0, beforeWait: 0, onResume: 0, preparation: 0 };
+  for (const [i, t] of injectedMs.entries()) {
+    const target = i * livePlan.intervalMs;
+    if (t - target < -limit) counts.early++;
+    if (t - target <= limit) continue;
+    // Attribute a late injection to the first observation beyond the threshold, not a cause.
+    if (i && timerStartedMs[i - 1] - target > limit) counts.beforeWait++;
+    else if (i && timerResumedMs[i - 1] - target > limit) counts.onResume++;
+    else counts.preparation++;
+  }
+  return { ...alert, counts };
+}
+
+export function summarize(samples, workload = livePlan) {
+  const { names } = livePlan;
+  const summary = {}, alerts = [], losses = [];
+  assert.equal(samples.length, order.length * names.length, 'Incomplete benchmark');
+  for (const [index, row] of samples.entries()) {
+    const round = Math.floor(index / names.length) + 1;
+    assert.ok(row.round === round && row.group === order[round - 1] && row.name === names[index % names.length],
+      `Unexpected order: sample ${index + 1}`);
+    const alert = injectionAlert(row, workload);
+    if (alert) alerts.push(alert);
+  }
+  for (const name of names) {
+    const result = compareMetrics(name, samples.filter(row => row.name === name), liveMetrics, { neutral: ['frames'] });
+    summary[name] = result.summary;
+    alerts.push(...result.alerts);
+    losses.push(...result.losses);
+  }
+  return { summary, alerts, losses };
+}
