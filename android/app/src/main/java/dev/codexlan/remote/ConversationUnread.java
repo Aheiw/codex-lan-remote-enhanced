@@ -28,8 +28,10 @@ final class ConversationUnread {
     }
 
     static void markRead(Context context, String computer, String threadId) {
-        if (computer == null || computer.isEmpty() || threadId == null || threadId.isEmpty()) return;
-        preferences(context).edit().remove(key(computer, threadId)).apply();
+        if (context == null || computer == null || computer.isEmpty() || threadId == null || threadId.isEmpty()) return;
+        SharedPreferences prefs = preferences(context);
+        String key = key(computer, threadId);
+        if (prefs.contains(key)) prefs.edit().remove(key).apply();
     }
 
     private static SharedPreferences preferences(Context context) {

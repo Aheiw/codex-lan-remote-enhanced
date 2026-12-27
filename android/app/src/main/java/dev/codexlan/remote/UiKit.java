@@ -48,6 +48,17 @@ final class UiKit {
         return layout;
     }
 
+    static boolean setPlainText(TextView view, String value) {
+        if (value.contentEquals(view.getText())) return false;
+        view.setText(value);
+        return true;
+    }
+
+    static void setDescription(View view, String value) {
+        CharSequence current = view.getContentDescription();
+        if (current == null || !value.contentEquals(current)) view.setContentDescription(value);
+    }
+
     TextView text(String value, int size, int color) {
         TextView view = new TextView(activity);
         view.setText(value);

@@ -29,15 +29,19 @@ final class DirectConnection {
         verifySession(candidate::probe);
     }
 
-    static void verifySession(Probe probe) throws Exception {
+    static JSONObject verifySession(Probe probe) throws Exception {
         try {
-            if (!probe.get("/v1/session", 4500).getBoolean("authenticated")) {
+            JSONObject result = probe.get("/v1/session", 4500);
+            if (!result.getBoolean("authenticated")) {
                 throw new RemoteApi.ApiException(401, "电脑未确认授权");
             }
+            return result;
         } catch (RemoteApi.ApiException error) {
             // Plugins before render.60 only support DELETE on /v1/session.
             if (error.status != 404) throw error;
-            probe.get("/v1/threads", 15000).getJSONArray("threads");
+            JSONObject result = probe.get("/v1/threads", 15000);
+            result.getJSONArray("threads");
+            return result;
         }
     }
 }

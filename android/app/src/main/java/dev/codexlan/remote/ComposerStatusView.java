@@ -54,8 +54,8 @@ final class ComposerStatusView extends LinearLayout {
         details = "";
         closeDetails();
         pulse.setVisibility(GONE);
-        label.setText(value);
-        setContentDescription(value);
+        UiKit.setPlainText(label, value);
+        UiKit.setDescription(this, value);
         setVisibility(TextUtils.isEmpty(value) ? INVISIBLE : VISIBLE);
     }
 
@@ -96,10 +96,9 @@ final class ComposerStatusView extends LinearLayout {
             if (value.isEmpty()) value = phase;
             details = RequestStatus.details(request, now) + (persistent ? "\n" + timer : "");
         }
-        if (!value.contentEquals(label.getText())) label.setText(value);
+        UiKit.setPlainText(label, value);
         if (detailDialog != null) detailDialog.setMessage(details);
-        String description = details;
-        if (!description.contentEquals(getContentDescription() == null ? "" : getContentDescription())) setContentDescription(description);
+        UiKit.setDescription(this, details);
         if (isShown() && (persistent || request != null)) postDelayed(tick, 500);
     }
 

@@ -29,6 +29,7 @@ final class ChatFiles {
         TransferActions.Task notice;
         boolean running;
         volatile int generation;
+        final TransferActions.Retry retry=new TransferActions.Retry();
         final CompletableFuture<File> result=new CompletableFuture<>();
         final RemoteApi original;
         final String chat,job,key;
@@ -52,6 +53,7 @@ final class ChatFiles {
             }catch(JSONException ignored){}
         }
         void interrupt(){
+            retry.clear();
             generation++;
             RemoteApi api=channel;
             if(api!=null)CompletableFuture.runAsync(api::cancel);
@@ -73,6 +75,7 @@ final class ChatFiles {
         // Scheduling and completion run on the main thread. Only active I/O uses a worker.
         void start(){
             if(closed||running||notice.paused||canceled||result.isDone())return;
+            retry.clear();
             running=true;
             int attempt=++generation;
             RemoteApi latest=currentApi;
@@ -81,7 +84,8 @@ final class ChatFiles {
                 RemoteApi active=source.readChannel();
                 channel=active;channels.add(active);
                 try{
-                    if(closed||canceled||notice.paused||attempt!=generation)throw new InterruptedIOException();
+                    InteractionPriority.yieldTransfer();
+                    if(closed||canceled||notice.paused||attempt!=generation||Thread.currentThread().isInterrupted())throw new InterruptedIOException();
                     File file=download(active);
                     ui(()->complete(attempt,file,null));
                 }catch(Exception error){
@@ -94,13 +98,11 @@ final class ChatFiles {
             if(canceled){finish(null,new InterruptedIOException());return;}
             if(file!=null){finish(file,null);return;}
             if(attempt!=generation){start();return;}
-            if(failure instanceof IOException && !(failure instanceof FileNotFoundException)
+            if(ReconnectPolicy.transportFailed(failure) && !(failure instanceof FileNotFoundException)
                 && (++retries<=6||failure instanceof java.net.SocketException||failure instanceof java.net.UnknownHostException
                     ||failure instanceof java.net.SocketTimeoutException)){
                 notice.show("等待网络恢复 · 重试 "+retries,0,false);
-                activity.getWindow().getDecorView().postDelayed(()->{
-                    if(attempt==generation)start();
-                },Math.min(15000,500L<<Math.min(5,retries)));
+                activity.getWindow().getDecorView().postDelayed(retry.schedule(this::start),Math.min(15000,500L<<Math.min(5,retries)));
                 return;
             }
             finish(null,failure);
@@ -150,6 +152,16 @@ final class ChatFiles {
     private volatile boolean closed;
     private String restoredAddress="";
     private volatile RemoteApi currentApi;
+    boolean transferring() {
+        if (!channels.isEmpty()) return true;
+        for (Transfer transfer : loading.values()) if (transfer.running) return true;
+        return false;
+    }
+    void connected(RemoteApi api){
+        if(closed)return;
+        currentApi=api;
+        for(Transfer task:loading.values())task.retry.connected(task.original.fingerprint,api.fingerprint);
+    }
     void resumeDownloads(RemoteApi api){
         currentApi=api;
         if(api==null||closed||restoredAddress.equals(api.fingerprint+api.address))return;
@@ -515,8 +527,9 @@ final class ChatFiles {
     private void downloadPreview(File temp, RemoteApi original, String chat, String id, String suffix,
                                  long limit, HtmlAssets owner) throws Exception {
         for (int attempt = 0; ; attempt++) {
+            InteractionPriority.yieldTransfer();
             RemoteApi source = previewSource(original);
-            if (source == null || closed || owner != null && owner.ended) throw new InterruptedIOException();
+            if (source == null || closed || owner != null && owner.ended || Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
             RemoteApi channel = source.readChannel();
             channels.add(channel);
             if (owner != null) owner.reads.add(channel);
@@ -784,7 +797,17 @@ final class ChatFiles {
                 try{
                     int status=connection.getResponseCode();if(status>=300&&status<400){String next=connection.getHeaderField("Location");if(next==null)throw new IOException("图片跳转地址无效");url=new java.net.URL(url,next);continue;}
                     if(status!=200)throw new IOException("图片加载失败（"+status+"）");mime=connection.getContentType();if(mime==null||!mime.toLowerCase(java.util.Locale.ROOT).startsWith("image/"))throw new IOException("链接未返回图片");if(connection.getContentLengthLong()>12*1024*1024)throw new IOException("图片超过 12 MB");
-                    ByteArrayOutputStream output=new ByteArrayOutputStream();try(InputStream input=connection.getInputStream()){byte[] buffer=new byte[32768];int count;while((count=input.read(buffer))!=-1){if(closed||Thread.currentThread().isInterrupted())throw new InterruptedIOException();if(output.size()+count>12*1024*1024)throw new IOException("图片超过 12 MB");output.write(buffer,0,count);}}bytes=output.toByteArray();break;
+                    ByteArrayOutputStream output=new ByteArrayOutputStream();
+                    try(InputStream input=connection.getInputStream()){
+                        byte[] buffer=new byte[32768];int count;
+                        while((count=input.read(buffer))!=-1){
+                            InteractionPriority.yieldTransfer();
+                            if(closed||Thread.currentThread().isInterrupted())throw new InterruptedIOException();
+                            if(output.size()+count>12*1024*1024)throw new IOException("图片超过 12 MB");
+                            output.write(buffer,0,count);
+                        }
+                    }
+                    bytes=output.toByteArray();break;
                 }finally{connection.disconnect();}
             }
             if(bytes==null)throw new IOException("图片链接跳转次数过多");boolean svg=mime.toLowerCase(java.util.Locale.ROOT).contains("svg");String extension=svg?"svg":mime.contains("png")?"png":mime.contains("webp")?"webp":mime.contains("gif")?"gif":"jpg";

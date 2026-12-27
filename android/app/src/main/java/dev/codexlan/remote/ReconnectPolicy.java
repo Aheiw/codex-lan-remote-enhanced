@@ -6,15 +6,16 @@ final class ReconnectPolicy {
     synchronized boolean exhausted() { return failures >= LIMIT; }
     synchronized int attempts() { return failures; }
     private long retryAt;
+    private long cooldownUntil;
     private int failures;
     private String interruptedMode;
     private long settleUntil;
 
     synchronized void interrupted(String mode, long now) {
+        if (!pending(mode) && !exhausted()) reset();
         interruptedMode = mode;
         // Android can revoke our interface before publishing the replacement VPN.
         settleUntil = now + 1500;
-        reset();
     }
 
     synchronized boolean pending(String mode) {
@@ -31,7 +32,22 @@ final class ReconnectPolicy {
 
     synchronized void reset() {
         retryAt = 0;
+        cooldownUntil = 0;
         failures = 0;
+    }
+
+    // Start cooling down only after the last claimed start has actually failed.
+    // A network callback can wake the worker early, but cannot replenish this budget.
+    synchronized long cooldownRemaining(long now) {
+        if (!exhausted()) return 0;
+        if (cooldownUntil == 0) cooldownUntil = now + 30000;
+        if (now < cooldownUntil) return cooldownUntil - now;
+        reset();
+        return 0;
+    }
+
+    synchronized boolean delayingRestore(long now) {
+        return exhausted() || now < retryAt || (interruptedMode != null && now < settleUntil);
     }
 
     synchronized boolean claim(long now) {
@@ -62,8 +78,32 @@ final class ReconnectPolicy {
         return online && failures == 1 && retryAfterCooldown(error);
     }
 
+    static boolean resumeStream(Exception error, long now, long allowedAt) {
+        if (now < allowedAt || !transportFailed(error)) return false;
+        return error instanceof java.io.EOFException || error instanceof java.net.SocketException
+            || error instanceof java.net.SocketTimeoutException || error instanceof javax.net.ssl.SSLException
+            || String.valueOf(error.getMessage()).toLowerCase(java.util.Locale.ROOT).contains("unexpected end of stream");
+    }
+
+    // Decoding a bad gzip frame can also throw IOException. A read retry is cheaper than
+    // rebuilding a tunnel and does not by itself establish that the network was lost.
+    static boolean linkFailure(Exception error) {
+        if (!transportFailed(error)) return false;
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof java.net.SocketException || cause instanceof java.net.SocketTimeoutException
+                    || cause instanceof java.net.UnknownHostException || cause instanceof java.io.EOFException
+                    || cause instanceof javax.net.ssl.SSLException) return true;
+        }
+        return String.valueOf(error.getMessage()).toLowerCase(java.util.Locale.ROOT).contains("unexpected end of stream");
+    }
+
     static boolean shouldWakePoll(boolean routeChanged, long now, long lastSnapshot) {
-        return routeChanged || now - lastSnapshot >= 3000;
+        return routeChanged || SessionRecovery.wakeDelay(false, now, lastSnapshot, SessionRecovery.FOREGROUND) == 0;
+    }
+
+    static boolean shouldFindLan(int failures, boolean foreground, long now, long lastAttempt) {
+        return failures > 1 && (foreground || failures <= LIMIT)
+            && (lastAttempt == 0 || now - lastAttempt >= 30000);
     }
 
     static boolean mayRestore(boolean visible, boolean syncDemand, boolean online, boolean vpnActive) {
@@ -71,7 +111,7 @@ final class ReconnectPolicy {
     }
 
     static boolean shouldCheckTunnel(int failures, String mode, Exception error) {
-        return failures >= LIMIT && NetworkSettings.shouldRestoreVpn(mode, "") && transportFailed(error);
+        return failures >= LIMIT && NetworkSettings.shouldRestoreVpn(mode, "") && linkFailure(error);
     }
 
     interface GatewayCheck {
@@ -85,7 +125,7 @@ final class ReconnectPolicy {
                 check.probe();
                 return false;
             } catch (Exception error) {
-                if (!transportFailed(error)) return false;
+                if (!linkFailure(error)) return false;
             }
         }
         return current.getAsBoolean();
@@ -99,14 +139,18 @@ final class ReconnectPolicy {
         return transportFailed(error);
     }
 
+    static boolean retryUpload(Exception error) {
+        if (error instanceof java.io.FileNotFoundException || error instanceof RemoteApi.ApiException http && http.status == 507) return false;
+        return error instanceof org.json.JSONException || retryAfterCooldown(error);
+    }
+
     static boolean transportFailed(Throwable error) {
         boolean network = false;
         boolean handshake = false;
         boolean disconnected = false;
         for (Throwable cause = error; cause != null; cause = cause.getCause()) {
-            if (cause instanceof RemoteApi.ApiException || cause instanceof java.security.cert.CertificateException
-                || cause instanceof javax.net.ssl.SSLPeerUnverifiedException
-                || cause instanceof org.json.JSONException) return false;
+            if (cause instanceof RemoteApi.ApiException || ConnectionFailure.securityFailure(cause)
+                    || cause instanceof org.json.JSONException) return false;
             if (cause instanceof javax.net.ssl.SSLException) {
                 handshake = true;
                 String message = String.valueOf(cause.getMessage()).toLowerCase(java.util.Locale.ROOT);

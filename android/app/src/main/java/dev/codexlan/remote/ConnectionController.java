@@ -53,6 +53,10 @@ final class ConnectionController {
         LinearLayout currentRoot();
         void onPaired(RemoteApi client);
         void onConnectionSwitched(RemoteApi candidate, JSONObject verified, String mode) throws Exception;
+        default SmartRoutePolicy.Link smartRouteLink() { return SmartRoutePolicy.Link.BLOCKED; }
+        default void onSmartRouteSwitched(RemoteApi candidate, JSONObject verified, String mode) throws Exception {
+            onConnectionSwitched(candidate, verified, mode);
+        }
         void onLeaveGuide();
         void onOpenConnectionGuide();
         void onOpenNatPierce();
@@ -64,6 +68,7 @@ final class ConnectionController {
     private final SecureSession storage;
     private final ExecutorService worker;
     private final Host host;
+    private final SmartRouteController smartRoutes;
 
     private LinearLayout pairingProgressCard;
     private TextView pairingProgressText;
@@ -85,6 +90,17 @@ final class ConnectionController {
         this.storage = storage;
         this.worker = worker;
         this.host = host;
+        smartRoutes = new SmartRouteController(activity, worker, host,
+            () -> activePopup != null || activeDialog != null, ui::toast);
+    }
+
+    void startSmartRoute() { smartRoutes.start(); }
+    void stopSmartRoute() { smartRoutes.stop(); }
+
+    void lockManualRoute() {
+        routeRequest++;
+        smartRoutes.stop();
+        NetworkSettings.setSmartRoute(activity, false);
     }
 
     boolean hasPairingUi() {
@@ -94,8 +110,9 @@ final class ConnectionController {
     String networkModeLabel() {
         String mode = NetworkSettings.preferences(activity).getString("networkMode", "");
         if ("natpierce".equals(mode)) return "皎月连网络  ›";
-        if ("lan".equals(mode)) return "局域网直连  ›";
-        if ("easytier".equals(mode)) return "EasyTier 网络  ›";
+        String prefix = NetworkSettings.smartRouteEnabled(activity) ? "智能 · " : "";
+        if ("lan".equals(mode)) return prefix + "局域网直连  ›";
+        if ("easytier".equals(mode)) return prefix + "EasyTier 网络  ›";
         return "连接方式  ›";
     }
 
@@ -108,6 +125,7 @@ final class ConnectionController {
 
     void close() {
         routeRequest++;
+        stopSmartRoute();
         routeHandler.removeCallbacksAndMessages(null);
         dismissPopups();
         if (easyTierHandler != null && easyTierRefresh != null) {
@@ -262,6 +280,7 @@ final class ConnectionController {
         modes.setOnCheckedChangeListener((group, id) -> {
             boolean direct = id == lan.getId();
             if (host.api() == null) {
+                lockManualRoute();
                 NetworkSettings.preferences(activity).edit().putString("networkMode", direct ? "lan" : "easytier").apply();
             }
             easytier.setVisibility(direct || host.api() != null ? View.GONE : View.VISIBLE);
@@ -542,7 +561,7 @@ final class ConnectionController {
                 status(true, "正在扫描同一局域网的电脑…");
                 worker.execute(() -> {
                     try {
-                        List<JSONObject> computers = LanDiscovery.find(activity, null);
+                        List<JSONObject> computers = LanDiscovery.find(activity);
                         activity.runOnUiThread(() -> {
                             if (!visible()) return;
                             discover.setText("重新扫描");
@@ -602,6 +621,11 @@ final class ConnectionController {
                     return;
                 }
                 RemoteApi original = host.api();
+                if (original != null && original.hasActiveUploads()) {
+                    status(false, "请等待文件传输完成");
+                    return;
+                }
+                lockManualRoute();
                 int epoch = host.generation();
                 status(true, easyTier ? "正在等待电脑响应…" : "正在验证电脑身份…");
                 worker.execute(() -> {
@@ -631,7 +655,8 @@ final class ConnectionController {
             }
             boolean valid(RemoteApi original, int epoch) {
                 if (!visible()) return false;
-                if (host.api() == original && host.generation() == epoch && !host.isSending() && !PairingCoordinator.busy()) return true;
+                if (host.api() == original && host.generation() == epoch && !host.isSending() && !PairingCoordinator.busy()
+                        && (original == null || !original.hasActiveUploads())) return true;
                 status(false, "连接状态已变化，请重新选择");
                 return false;
             }
@@ -712,6 +737,7 @@ final class ConnectionController {
 
     private void joinPairingNetwork(PairingInfo info, Consumer<String> failed) {
         try {
+            lockManualRoute();
             PairingCoordinator.prepare(activity, info);
             continuePendingPairing();
         } catch (Exception error) {
@@ -778,13 +804,14 @@ final class ConnectionController {
         title.setPadding(ui.dp(12), ui.dp(6), ui.dp(10), ui.dp(6));
         card.addView(title);
         String current = NetworkSettings.preferences(activity).getString("networkMode", "lan");
+        if (SmartRoutePolicy.supported(current)) addSmartRouteSwitch(card);
         addRoute(card, "局域网直连", "lan", current, this::showLanComputers);
         addRoute(card, "皎月连网络", "natpierce", current, host::onOpenNatPierce);
         addRoute(card, "EasyTier 网络", "easytier", current, this::easyTierDialog);
         boolean canRestore = NetworkSettings.canRestore(activity, current);
         if (canRestore && SessionService.phase != SessionService.ConnectionPhase.CONNECTED) {
             addNetworkRow(card, "停止重连", false, () -> {
-                routeRequest++;
+                lockManualRoute();
                 NetworkSettings.pauseVpn(activity, current);
                 if ("natpierce".equals(current)) NatPierceVpnService.disconnect(activity);
                 else EasyTierVpnService.disconnect(activity);
@@ -798,9 +825,55 @@ final class ConnectionController {
                 }
             } catch (Exception ignored) {}
         }
-        PopupWindow popup = AnchoredMenu.show(activity, anchor, card, ui.dp(240), false);
+        ScrollView scroll = new ScrollView(activity);
+        scroll.addView(card);
+        PopupWindow popup = AnchoredMenu.show(activity, anchor, scroll, ui.dp(268), false);
         activePopup = popup;
         popup.setOnDismissListener(() -> { if (activePopup == popup) activePopup = null; });
+    }
+
+    private void addSmartRouteSwitch(LinearLayout card) {
+        Switch toggle = new Switch(activity);
+        toggle.setText("智能线路 · 局域网优先");
+        toggle.setContentDescription("智能线路，优先局域网，备用 EasyTier");
+        toggle.setTextColor(ui.foreground);
+        toggle.setTextSize(14);
+        toggle.setMinHeight(ui.dp(48));
+        toggle.setPadding(ui.dp(12), ui.dp(4), ui.dp(8), ui.dp(4));
+        toggle.setSwitchPadding(ui.dp(8));
+        toggle.setChecked(NetworkSettings.smartRouteEnabled(activity));
+        toggle.setOnCheckedChangeListener((button, checked) -> {
+            dismissPopups();
+            if (!checked) {
+                lockManualRoute();
+                return;
+            }
+            String mode = NetworkSettings.preferences(activity).getString("networkMode", "");
+            if (!SmartRoutePolicy.supported(mode) || host.api() == null) return;
+            if (NetworkSettings.smartRoutePaused(activity)) {
+                ui.toast("线路已暂停，请先手动恢复连接");
+                return;
+            }
+            try {
+                if (new SecureSession(activity, "easytier").load() == null) {
+                    ui.toast("请先配置 EasyTier 网络");
+                    return;
+                }
+                if (!EasyTierVpnService.running && NetworkSettings.availableForVpn(activity, true, false)
+                        && VpnService.prepare(activity) != null) {
+                    ui.toast("请先手动连接 EasyTier 并授予 VPN 权限");
+                    return;
+                }
+            } catch (Exception unavailable) {
+                ui.toast("暂时无法读取 EasyTier 配置或授权");
+                return;
+            }
+            routeRequest++;
+            NetworkSettings.setSmartRoute(activity, true);
+            startSmartRoute();
+            ui.toast("已开启智能线路，手动选线后将固定线路");
+        });
+        card.addView(toggle, new LinearLayout.LayoutParams(-1, -2));
     }
 
     private void addRoute(LinearLayout card, String name, String mode, String current, Runnable settings) {
@@ -826,6 +899,7 @@ final class ConnectionController {
         });
         label.setOnClickListener(v -> {
             dismissPopups();
+            lockManualRoute();
             connectSavedRoute(mode);
         });
     }
@@ -941,38 +1015,27 @@ final class ConnectionController {
     }
 
     private void connectLan(RemoteApi original, List<String> targets, int request) {
-        java.util.Set<String> tried = new java.util.HashSet<>();
-        for (int pass = 0; pass < 2; pass++) {
-            if (pass == 1) {
-                targets.clear();
-                try {
-                    for (JSONObject row : LanDiscovery.find(activity, original.fingerprint)) targets.add(row.getString("address"));
-                } catch (Exception ignored) {}
-            }
-            for (String address : targets) {
-                if (request != routeRequest || Thread.currentThread().isInterrupted()) return;
-                if (pass == 0 && tried.size() >= 3) break;
-                if (!tried.add(address) || EasyTierVpnService.ownsAddress(address) || NatPierceVpnService.ownsAddress(address)) continue;
-                try {
-                    RemoteApi candidate = new RemoteApi(address, original.fingerprint, original.token);
-                    candidate.probe("/v1/info", 1500);
-                    JSONObject verified = DirectConnection.verifyLan(candidate);
-                    activity.runOnUiThread(() -> {
-                        if (!currentRequest(original, request)) return;
-                        try {
-                            NetworkSettings.saveVerified(activity, original, candidate, "lan");
-                            EasyTierVpnService.disconnect(activity);
-                            NatPierceVpnService.disconnect(activity);
-                            original.cancel();
-                            host.onConnectionSwitched(candidate, verified.put("online", true), "lan");
-                        } catch (Exception error) { ui.toast(ui.error(error)); }
-                    });
-                    return;
-                } catch (Exception unavailable) { /* Try the next address of this computer. */ }
-            }
+        RemoteApi candidate;
+        try {
+            candidate = LanRecovery.find(activity, original, targets.subList(0, Math.min(3,targets.size())), null,
+                () -> request == routeRequest && !original.hasActiveUploads() && !PairingCoordinator.busy());
+        } catch (InterruptedException cancelled) {
+            Thread.currentThread().interrupt();
+            return;
         }
         activity.runOnUiThread(() -> {
-            if (currentRequest(original, request)) ui.toast("未找到已配对的电脑，请检查 Wi-Fi 或点右侧箭头选择电脑");
+            if (!currentRequest(original, request)) return;
+            if (candidate == null || !LanRecovery.outsideTunnel(candidate.address)) {
+                ui.toast("未找到已配对的电脑，请检查 Wi-Fi 或点右侧箭头选择电脑");
+                return;
+            }
+            try {
+                NetworkSettings.saveVerified(activity, original, candidate, "lan");
+                EasyTierVpnService.disconnect(activity);
+                NatPierceVpnService.disconnect(activity);
+                original.cancel();
+                host.onConnectionSwitched(candidate, MobileState.offline(host.currentState()), "lan");
+            } catch (Exception error) { ui.toast(ui.error(error)); }
         });
     }
 
@@ -1177,6 +1240,7 @@ final class ConnectionController {
                 final String mode = ConnectionModeSelection.selectedMode(
                     modes.getCheckedRadioButtonId(), lan.getId(), et.getId(), nat.getId()
                 );
+                lockManualRoute();
                 if (ConnectionModeSelection.usesNatPierceSettings(mode)) {
                     dialog.dismiss();
                     host.onOpenNatPierce();
@@ -1193,9 +1257,14 @@ final class ConnectionController {
                 feedback.setText("正在验证电脑身份和连接…");
                 worker.execute(() -> {
                     try {
-                        JSONObject verified = candidate.call("GET", "/v1/state", null, null);
+                        DirectConnection.verifySession(candidate::probe);
                         activity.runOnUiThread(() -> {
                             if (activity.isDestroyed() || host.api() != original || host.generation() != epoch || !dialog.isShowing()) return;
+                            if (host.isSending() || original.hasActiveUploads() || PairingCoordinator.busy()) {
+                                feedback.setText("请等发送、上传或配对结束后再切换");
+                                verify.setEnabled(true);
+                                return;
+                            }
                             try {
                                 NetworkSettings.saveVerified(activity, original, candidate, mode);
                                 if ("lan".equals(mode)) {
@@ -1203,8 +1272,7 @@ final class ConnectionController {
                                     NatPierceVpnService.disconnect(activity);
                                 }
                                 original.cancel();
-                                verified.put("online", true);
-                                host.onConnectionSwitched(candidate, verified, mode);
+                                host.onConnectionSwitched(candidate, MobileState.offline(host.currentState()), mode);
                                 dialog.dismiss();
                                 ui.toast("连接方式已切换");
                             } catch (Exception e) {
@@ -1448,6 +1516,7 @@ final class ConnectionController {
                         .put("peers", peers.getText().toString()));
                     boolean shouldConnect = view == connect;
                     if (shouldConnect) {
+                        lockManualRoute();
                         pending[0] = !target.isEmpty();
                         NetworkSettings.pauseVpn(activity, "natpierce");
                         if (NatPierceVpnService.running) NatPierceVpnService.disconnect(activity);
@@ -1469,7 +1538,7 @@ final class ConnectionController {
             connect.setOnClickListener(save);
             saveOnly.setOnClickListener(save);
             disconnect.setOnClickListener(view -> {
-                routeRequest++;
+                lockManualRoute();
                 NetworkSettings.pauseVpn(activity, "easytier");
                 if (EasyTierVpnService.running) EasyTierVpnService.disconnect(activity);
                 dialog.dismiss();

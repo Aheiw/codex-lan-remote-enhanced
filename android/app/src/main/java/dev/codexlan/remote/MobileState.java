@@ -24,17 +24,46 @@ final class MobileState {
     static String replacementSelection(JSONArray catalog,String missing){
         if(catalog!=null)for(int i=0;i<catalog.length();i++){JSONObject row=catalog.optJSONObject(i);if(row!=null&&!row.optString("id").isEmpty()&&!row.optString("id").equals(missing))return row.optString("id");}return "";
     }
-    static JSONObject pruneCatalog(JSONObject state,JSONArray catalog) throws Exception {
-        if(state==null||catalog==null)return state;
-        java.util.HashSet<String> allowed=new java.util.HashSet<>();
-        for(int i=0;i<catalog.length();i++){JSONObject row=catalog.optJSONObject(i);if(row!=null&&!row.optString("id").isEmpty())allowed.add(row.optString("id"));}
-        JSONObject result=copyFields(state);
-        JSONArray before=state.optJSONArray("threads"),kept=new JSONArray();
-        if(before!=null)for(int i=0;i<before.length();i++){JSONObject row=before.optJSONObject(i);if(row!=null&&allowed.contains(row.optString("id")))kept.put(row);}
-        result.put("threads",kept).put("catalog",catalog).put("catalogAuthoritative",true);
-        String selected=result.optString("selectedThreadId");
-        if(!selected.isEmpty()&&!allowed.contains(selected)){
-            result.put("selectedThreadId",replacementSelection(catalog,selected)).put("recoveredSelectionFrom",selected);
+    private static HashMap<String, Boolean> catalogMembership(JSONArray catalog, JSONArray threads, String selected) {
+        HashMap<String, Boolean> matches = new HashMap<>();
+        int count = threads == null ? 0 : threads.length();
+        if (catalog.length() <= 2 * (count + 1)) {
+            for (int i = 0; i < catalog.length(); i++) {
+                JSONObject row = catalog.optJSONObject(i);
+                if (row == null) continue;
+                String id = row.optString("id");
+                if (!id.isEmpty()) matches.put(id, true);
+            }
+            return matches;
+        }
+        // For sparse snapshots, index only the IDs this frame needs. A duplicate catalog
+        // entry must not count as a second match or end the scan early.
+        if (!selected.isEmpty()) matches.put(selected, false);
+        for (int i = 0; i < count; i++) {
+            JSONObject row = threads.optJSONObject(i);
+            if (row == null) continue;
+            String id = row.optString("id");
+            if (!id.isEmpty()) matches.put(id, false);
+        }
+        int remaining = matches.size();
+        for (int i = 0; i < catalog.length() && remaining > 0; i++) {
+            JSONObject row = catalog.optJSONObject(i);
+            if (row != null && Boolean.FALSE.equals(matches.replace(row.optString("id"), true))) remaining--;
+        }
+        return matches;
+    }
+    static JSONObject pruneCatalog(JSONObject state, JSONArray catalog) throws Exception {
+        if (state == null || catalog == null) return state;
+        JSONArray before = state.optJSONArray("threads"), kept = new JSONArray();
+        String selected = state.optString("selectedThreadId");
+        HashMap<String, Boolean> matches = catalogMembership(catalog, before, selected);
+        for (int i = 0; before != null && i < before.length(); i++) {
+            JSONObject row = before.optJSONObject(i);
+            if (row != null && Boolean.TRUE.equals(matches.get(row.optString("id")))) kept.put(row);
+        }
+        JSONObject result = copyFields(state).put("threads", kept).put("catalog", catalog).put("catalogAuthoritative", true);
+        if (!selected.isEmpty() && !Boolean.TRUE.equals(matches.get(selected))) {
+            result.put("selectedThreadId", replacementSelection(catalog, selected)).put("recoveredSelectionFrom", selected);
         }
         return result;
     }
@@ -371,7 +400,8 @@ final class MobileState {
         String prefix = text.substring(0, length);
         String digest = cached != null && cached.length == length && cached.get() == text ? cached.digest : Digests.sha256(prefix);
         if (!digest.equals(proof.opt("sha256"))) throw new SnapshotRequired("回复前缀已变化");
-        String body = prefix + suffix;
+        // Avoid growing a temporary StringBuilder around the full reply on every update.
+        String body = prefix.concat(suffix);
         verifiedReply = new VerifiedReply(body, length, digest);
         // The incoming frame and the previous snapshot may both still be in use.
         JSONArray restored = new JSONArray();
@@ -389,21 +419,123 @@ final class MobileState {
         turn.remove("repliesFromTimeline");
         turn.put("agentMessages", replies);
     }
+    private static JSONArray withLast(JSONArray rows, Object last) throws Exception {
+        JSONArray copy = new JSONArray();
+        for (int i=0; i<rows.length()-1; i++) copy.put(rows.get(i));
+        return copy.put(last);
+    }
+    private static boolean wholeText(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (!Character.isSurrogate(c)) continue;
+            if (++i == text.length() || !Character.isSurrogatePair(c, text.charAt(i))) return false;
+        }
+        return true;
+    }
+    private static JSONObject appendReply(JSONObject previous, JSONObject row) throws Exception {
+        String chat = row.optString("id");
+        JSONArray threads = previous.optJSONArray("threads");
+        JSONObject prior = null;
+        for (int i=0; threads!=null && i<threads.length(); i++) {
+            JSONObject candidate = threads.getJSONObject(i);
+            if (chat.equals(candidate.optString("id"))) { prior = candidate; break; }
+        }
+        JSONObject change = row.optJSONObject("replyAppend");
+        String selected = previous.optString("selectedThreadId");
+        if (prior == null || change == null || row.length() != 3 || chat.isEmpty() || !chat.equals(selected)
+                || !previous.optBoolean("online") || prior.optBoolean("metadataOnly") || !terminalStatusReady(prior)
+                || !prior.optBoolean("historyReady") || prior.optJSONArray("approvals") != null && prior.optJSONArray("approvals").length() > 0
+                || prior.optJSONArray("questions") != null && prior.optJSONArray("questions").length() > 0
+                || !(change.opt("base") instanceof Number base) || !base.equals(prior.opt("revision"))
+                || !(row.opt("revision") instanceof Number revision) || revision.longValue() <= base.longValue()
+                || !(revision instanceof Integer || revision instanceof Long) || !(base instanceof Integer || base instanceof Long) || base.longValue() < 0)
+            throw new SnapshotRequired("回复版本已变化");
+        JSONArray turns = prior.optJSONArray("turns");
+        JSONObject turn = turns == null ? null : turns.optJSONObject(turns.length()-1);
+        JSONArray timeline = turn == null ? null : turn.optJSONArray("timeline");
+        JSONArray replies = turn == null ? null : turn.optJSONArray("agentMessages");
+        JSONObject item = timeline == null ? null : timeline.optJSONObject(timeline.length()-1);
+        if (item == null || !"inProgress".equals(turn.optString("status")) || !"message".equals(item.optString("type"))
+                || !(turn.opt("id") instanceof String key) || key.isEmpty() || !key.equals(change.opt("turn")) || !key.equals(activeTurnId(prior))
+                || !(item.opt("id") instanceof String id) || id.isEmpty() || !id.equals(change.opt("id"))
+                || !(item.opt("text") instanceof String text) || text.isEmpty() || replies == null || !text.equals(replies.opt(replies.length()-1))
+                || !Integer.valueOf(text.length()).equals(change.opt("length"))
+                || !(change.opt("text") instanceof String suffix) || suffix.isEmpty() || suffix.length() > 4096
+                || text.length() + suffix.length() > 262144 || !wholeText(suffix) || !wholeText(text)
+                || !Digests.sha256(text).equals(change.opt("sha256"))) throw new SnapshotRequired("回复增量不匹配");
+        String body = text.concat(suffix);
+        JSONObject next = copyFields(turn).put("timeline", withLast(timeline, copyFields(item).put("text", body)))
+            .put("agentMessages", withLast(replies, body));
+        return copyFields(prior).put("turns", withLast(turns, next)).put("revision", revision);
+    }
+
+    // A recent window retains the cached prefix before its anchor. Check both parts:
+    // merging an update to an older turn can move it to the end of the map.
+    private static boolean matchesTurnOrder(LinkedHashMap<String, JSONObject> turns, JSONArray cached,
+                                            int prefix, JSONArray order) throws Exception {
+        if (turns.size() != prefix + order.length()) return false;
+        Iterator<String> keys = turns.keySet().iterator();
+        for (int i = 0; i < prefix; i++) {
+            if (!keys.next().equals(cached.getJSONObject(i).getString("id"))) return false;
+        }
+        for (int i = 0; i < order.length(); i++) {
+            if (!keys.next().equals(order.getString(i))) return false;
+        }
+        return true;
+    }
+
+    private static LinkedHashMap<String, JSONObject> applyTurnOrder(LinkedHashMap<String, JSONObject> turns,
+            JSONArray order, JSONObject old, boolean recent) throws Exception {
+        JSONArray cached = recent && old != null ? old.optJSONArray("turns") : null;
+        int prefix = cached == null ? 0 : Math.max(0, indexOfTurn(cached, order.optString(0)));
+        if (matchesTurnOrder(turns, cached, prefix, order)) return turns;
+
+        int count = Math.min(turns.size(), prefix + order.length());
+        LinkedHashMap<String, JSONObject> sorted = new LinkedHashMap<>(count + count / 3 + 1);
+        for (int i = 0; i < prefix; i++) {
+            String key = cached.getJSONObject(i).getString("id");
+            sorted.put(key, turns.get(key));
+        }
+        for (int i = 0; i < order.length(); i++) {
+            String key = order.getString(i);
+            JSONObject value = turns.get(key);
+            if (value == null) throw new SnapshotRequired(recent ? "近期消息缺失" : "聊天缓存缺失，需要完整同步");
+            // Only a recent window moves repeated IDs to their last position.
+            if (recent) sorted.remove(key);
+            sorted.put(key, value);
+        }
+        return sorted;
+    }
+
     static JSONObject merge(JSONObject previous, JSONObject incoming) throws Exception {
         boolean delta = incoming != null && "delta".equals(incoming.optString("sync"));
         if(delta&&(previous==null||incoming.optLong("baseVersion",-1)!=previous.optLong("version",-2)))throw new SnapshotRequired("增量同步基线已变化，需要完整同步");
+        JSONArray updates = delta && previous != incoming ? incoming.optJSONArray("threads") : null;
         LinkedHashMap<String, JSONObject> threads = new LinkedHashMap<>();
         for (JSONObject source : new JSONObject[] { previous, incoming }) {
             JSONArray values = source == null ? null : source.optJSONArray("threads");
             if (values == null) continue;
             for (int i = 0; i < values.length(); i++) {
-                JSONObject thread = copyFields(values.getJSONObject(i));
-                if (source == previous) thread.put("ready", false).put("approvals", new JSONArray()).put("questions", new JSONArray());
+                JSONObject thread = values.getJSONObject(i);
+                if (source == incoming && thread.has("replyAppend")) {
+                    if (!delta || i != 0) throw new SnapshotRequired("回复增量位置无效");
+                    JSONObject appended = appendReply(previous, thread);
+                    threads.put(appended.getString("id"), appended);
+                    continue;
+                }
                 String id = thread.getString("id"); JSONObject old = threads.get(id);
-                // A matching delta starts from the last bounded snapshot. Keep its
-                // read-only turn arrays until an incoming row actually touches them.
                 JSONArray incomingTurns = thread.optJSONArray("turns");
-                if (delta && source == previous && old == null && incomingTurns != null && incomingTurns.length() <= 50) {
+                boolean boundedCache = delta && source == previous && old == null && incomingTurns != null && incomingTurns.length() <= 50;
+                // An aligned update must replace this read-only history source before return.
+                // Any cached row that could survive the merge still needs its live state cleared.
+                JSONObject replacement = boundedCache && updates != null ? updates.optJSONObject(i) : null;
+                if (replacement != null && id.equals(replacement.opt("id"))) {
+                    threads.put(id, thread);
+                    continue;
+                }
+                thread = copyFields(thread);
+                if (source == previous) thread.put("ready", false).put("approvals", new JSONArray()).put("questions", new JSONArray());
+                if (boundedCache) {
                     threads.put(id, thread);
                     continue;
                 }
@@ -454,23 +586,7 @@ final class MobileState {
                     // The live window is authoritative. Older pages are fetched independently.
                     thread.remove("historyPending");
                     JSONArray tail=thread.optJSONArray("recentTurnOrder");
-                    if(tail!=null){
-                        LinkedHashMap<String,JSONObject> sorted=new LinkedHashMap<>();
-                        JSONArray cached=old==null?null:old.optJSONArray("turns");
-                        int overlap=indexOfTurn(cached,tail.optString(0));
-                        for(int j=0;j<overlap;j++){
-                            String key=cached.getJSONObject(j).getString("id");
-                            sorted.put(key,turns.get(key));
-                        }
-                        for(int j=0;j<tail.length();j++){
-                            String turnId=tail.getString(j);
-                            JSONObject turn=turns.get(turnId);
-                            if(turn==null)throw new SnapshotRequired("近期消息缺失");
-                            sorted.remove(turnId);
-                            sorted.put(turnId,turn);
-                        }
-                        turns=sorted;
-                    }
+                    if (tail != null) turns = applyTurnOrder(turns, tail, old, true);
                 }
                 if(source==incoming&&(unhydratedPlaceholder||partialLiveOverHistory||(partialHistory&&!thread.optBoolean("historyReady")&&(old==null||!old.optBoolean("historyReady"))))){
                     thread.put("historyPending", true);
@@ -479,7 +595,9 @@ final class MobileState {
                         thread.put("historyReady",true);
                         if(!thread.has("historyUpdatedAt")&&old.has("historyUpdatedAt"))thread.put("historyUpdatedAt",old.get("historyUpdatedAt"));
                     }
-                }else if(source==incoming&&order!=null){LinkedHashMap<String,JSONObject> ordered=new LinkedHashMap<>();for(int j=0;j<order.length();j++){String key=order.getString(j);JSONObject value=turns.get(key);if(value==null)throw new SnapshotRequired("聊天缓存缺失，需要完整同步");ordered.put(key,value);}turns=ordered;}
+                } else if (source == incoming && order != null) {
+                    turns = applyTurnOrder(turns, order, old, false);
+                }
                 while (turns.size() > 50) turns.remove(turns.keySet().iterator().next());
                 thread.put("turns", new JSONArray(turns.values())); threads.put(id, thread);
             }
@@ -531,26 +649,44 @@ final class MobileState {
         boolean turnFinished;
     }
 
+    private static boolean onlyLatestTurnBodyChanged(JSONArray before, JSONArray after) throws Exception {
+        if (before == after || before.length() == 0 || before.length() != after.length()) return false;
+        int last = before.length() - 1;
+        for (int i = 0; i < last; i++) if (before.get(i) != after.get(i)) return false;
+        JSONObject oldLast = before.getJSONObject(last), newLast = after.getJSONObject(last);
+        return oldLast != newLast
+            && oldLast.optString("id").equals(newLast.optString("id"))
+            && oldLast.optString("status").equals(newLast.optString("status"));
+    }
+
     static Changes changes(JSONObject previous, JSONObject current) throws Exception {
         Changes result = new Changes();
         JSONArray threads = current.optJSONArray("threads");
         if (threads == null) return result;
-        HashMap<String, JSONObject> byId = new HashMap<>();
         JSONArray before = previous == null ? null : previous.optJSONArray("threads");
-        if (before != null) for (int i = 0; i < before.length(); i++) {
+        boolean aligned = before != null && before.length() == threads.length();
+        if (aligned) for (int i = 0; i < threads.length(); i++) {
+            if (!before.getJSONObject(i).getString("id").equals(threads.getJSONObject(i).getString("id"))) {
+                aligned = false;
+                break;
+            }
+        }
+        HashMap<String, JSONObject> byId = aligned || before == null ? null : new HashMap<>();
+        if (byId != null) for (int i = 0; i < before.length(); i++) {
             JSONObject thread = before.getJSONObject(i);
             byId.put(thread.getString("id"), thread);
         }
         for (int i = 0; i < threads.length(); i++) {
             JSONObject thread = threads.getJSONObject(i); String threadId = thread.getString("id");
-            JSONObject prior = byId.get(threadId);
+            JSONObject prior = before == null ? null : aligned ? before.getJSONObject(i) : byId.get(threadId);
             String active = activeTurnId(prior);
             if (!active.isEmpty() && !active.equals(activeTurnId(thread))) result.turnFinished = true;
             if (!terminalStatusReady(thread)) continue;
             JSONArray oldTurns = prior == null ? null : prior.optJSONArray("turns");
             JSONArray turns = thread.optJSONArray("turns");
             // A shared turn array cannot contain a transition, but approvals can still change.
-            if (oldTurns != null && turns != null && turns != oldTurns) {
+            if (oldTurns != null && turns != null && turns != oldTurns
+                    && !onlyLatestTurnBodyChanged(oldTurns, turns)) {
                 boolean live = previous.optBoolean("online") && terminalStatusReady(prior) && prior.optBoolean("historyReady");
                 HashMap<String, String> statuses = new HashMap<>();
                 long latest = 0;

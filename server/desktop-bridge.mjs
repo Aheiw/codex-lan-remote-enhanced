@@ -96,9 +96,10 @@ export class DesktopBridge extends EventEmitter {
         this.setLiveSyncStage(entry, '');
         clearTimeout(entry.retryTimer);
         entry.retryTimer = null;
-        this.emit('changed', urgent);
         const latest = getTurns(entry.store.state).at(-1);
         const status = latest?.status || '';
+        const replying = status === 'inProgress' && latest.items?.at(-1)?.type === 'agentMessage';
+        this.emit('changed', urgent, replying ? conversationId : undefined);
         const completedTransition = entry.lastMetricsTurnId !== latest?.turnId || entry.lastMetricsStatus !== status;
         const selection = entry.store.state?.latestThreadSettings?.model;
         const switched = !!selection && !!entry.lastSelection && entry.lastSelection !== selection;

@@ -56,6 +56,7 @@ public final class NatPierceVpnService extends VpnService {
         }
         boolean auto = "restore".equals(intent.getAction());
         if (auto && (!NetworkSettings.canRestore(this,"natpierce") || PairingCoordinator.busy()
+                || EasyTierVpnService.running || EasyTierVpnService.releasing()
                 || !NetworkSettings.availableForVpn(this, true, false))) {
             if (!started) stopSelf(id);
             return START_NOT_STICKY;

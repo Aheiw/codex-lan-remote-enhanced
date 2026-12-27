@@ -384,6 +384,7 @@ public final class MainActivity extends Activity {
                     processChoices.clear();
                     revealed.clear();
                 }
+                Diagnostics.resetConnectionQuality();
                 api = client;
                 selectedThreadId = getPreferences(MODE_PRIVATE).getString("selected:" + api.fingerprint, "");
                 currentState = null;
@@ -391,16 +392,32 @@ public final class MainActivity extends Activity {
                 if (visible) beginPolling();
             }
             @Override public void onConnectionSwitched(RemoteApi candidate, JSONObject verified, String mode) throws Exception {
+                switchConnection(candidate, verified, mode, false);
+            }
+            @Override public SmartRoutePolicy.Link smartRouteLink() {
+                if (api == null || !pendingVpnMode.isEmpty() || !commandChannels.isEmpty() || !modelChanges.isEmpty()
+                        || !SessionService.archives.label(api.fingerprint).isEmpty()
+                        || attachments != null && attachments.transferring() || chatFiles.transferring())
+                    return SmartRoutePolicy.Link.BLOCKED;
+                return SessionService.smartRouteLink(api);
+            }
+            @Override public void onSmartRouteSwitched(RemoteApi candidate, JSONObject verified, String mode) throws Exception {
+                switchConnection(candidate, verified, mode, true);
+            }
+            private void switchConnection(RemoteApi candidate, JSONObject verified, String mode, boolean automatic) throws Exception {
                 if (settingsDialogs != null) settingsDialogs.close();
-                if (attachments != null && api != null) attachments.cancelUploadsForComputer(api.fingerprint);
+                if (!automatic && attachments != null && api != null) attachments.cancelUploadsForComputer(api.fingerprint);
+                if (automatic && api != null) api.retireReadChannel();
+                Diagnostics.resetConnectionQuality();
                 api = candidate;
                 generation++;
-                render(verified);
                 Intent intent = new Intent(MainActivity.this, SessionService.class)
                     .setAction("switch-address")
+                    .putExtra("automatic", automatic)
                     .putExtra("networkMode", mode);
                 if (!selectedThreadId.isEmpty()) intent.putExtra("threadId", selectedThreadId);
                 startForegroundService(intent);
+                render(verified);
             }
             @Override public void onLeaveGuide() { leaveConnectionGuide(); }
             @Override public void onOpenConnectionGuide() { connectionPage(); }
@@ -460,6 +477,8 @@ public final class MainActivity extends Activity {
                 }).show();
             }
             @Override public void onClearPairing() {
+                connection.lockManualRoute();
+                Diagnostics.resetConnectionQuality();
                 generation++;
                 if (api != null) {
                     if (attachments != null) attachments.cancelUploadsForComputer(api.fingerprint);
@@ -555,6 +574,7 @@ public final class MainActivity extends Activity {
     }
 
     private void openNatPierce() {
+        connection.lockManualRoute();
         startActivity(new Intent(this, NatPierceActivity.class));
     }
 
@@ -930,7 +950,8 @@ public final class MainActivity extends Activity {
     }
 
     private void restoreSavedNetwork() {
-        if (api == null || !pendingVpnMode.isEmpty() || networkRestoreAttempted || PairingCoordinator.busy()) return;
+        if (api == null || !pendingVpnMode.isEmpty() || networkRestoreAttempted || PairingCoordinator.busy()
+                || SessionService.automaticRecoveryBlocked()) return;
         String mode = NetworkSettings.preferences(this).getString("networkMode", "lan");
         if (!NetworkSettings.canRestore(this, mode)) return;
         boolean nat = "natpierce".equals(mode);
@@ -942,6 +963,7 @@ public final class MainActivity extends Activity {
             networkRestoreAttempted = true;
             Intent permission = VpnService.prepare(this);
             if (permission != null) {
+                if (NetworkSettings.smartRouteEnabled(this)) return;
                 pendingVpnMode = mode;
                 startActivityForResult(permission, 206);
             } else if (!(nat ? NatPierceVpnService.releasing() : EasyTierVpnService.releasing())) {
@@ -1253,12 +1275,13 @@ public final class MainActivity extends Activity {
         setButtons(false);
         RemoteApi channel = client.readChannel();
         commandChannels.put(id, channel);
-        worker.execute(() -> {
+        InteractionPriority.signal(payload.optString("op"));
+        submissions.execute(() -> {
             try {
                 JSONObject response;
                 try {
                     response = channel.call("POST", "/v1/command", payload, id);
-                } catch (java.net.ConnectException unavailable) {
+                } catch (RemoteApi.NotSent unavailable) {
                     // Only retry a message when the connection failed before sending the request.
                     if (!clearComposer || epoch != generation) throw unavailable;
                     Thread.sleep(ReconnectPolicy.lanDelay(1));
@@ -1291,7 +1314,11 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (epoch == generation && client == api) {
                         if (failed != null) failed.run();
-                        ui.toast("提交未确认，请检查聊天状态后再操作：" + ui.error(e));
+                        if (ConnectionFailure.commandUnconfirmed(e)) {
+                            if (visible && chat.equals(selectedThreadId)) beginPolling(true);
+                            ui.toast(clearComposer ? "暂未收到电脑确认，草稿已保留。请先查看聊天，避免重复发送。"
+                                : "暂未收到电脑确认，请先查看聊天状态。");
+                        } else ui.toast(e instanceof RemoteApi.ApiException ? ui.error(e) : ConnectionFailure.describe(e));
                     }
                 });
             } finally {
@@ -1360,7 +1387,7 @@ public final class MainActivity extends Activity {
             send.setCompoundDrawables(image, null, null, null);
         }
 
-        send.setContentDescription(
+        UiKit.setDescription(send,
             dictating && empty ? "正在语音输入，点击结束"
                 : isSending() ? "正在提交"
                 : stop ? (voiceReady ? "停止当前回复，长按语音输入" : "停止当前回复")
@@ -1374,8 +1401,9 @@ public final class MainActivity extends Activity {
         JSONArray queued = currentThread == null ? null : currentThread.optJSONArray("queuedMessages");
         if (queueChip != null) {
             int count = queued == null ? 0 : queued.length();
-            queueChip.setVisibility(planPromptActive || count == 0 ? View.GONE : View.VISIBLE);
-            queueChip.setText(
+            boolean visible = !planPromptActive && count > 0;
+            queueChip.setVisibility(visible ? View.VISIBLE : View.GONE);
+            if (visible) UiKit.setPlainText(queueChip,
                 (!active && currentThread != null && currentThread.optBoolean("queueResumeSupported") ? "队列待继续 " : "已排队 ")
                     + count + " 条 · " + (!active ? "点击继续或查看" : "点击查看")
             );
@@ -1388,6 +1416,8 @@ public final class MainActivity extends Activity {
                 sendStatus.setStatusText("正在创建新会话…");
             } else if (modelChanges.containsKey(selectedThreadId)) {
                 sendStatus.setStatusText("正在更新模型设置…");
+            } else if (isSending()) {
+                sendStatus.setStatusText("正在等待电脑确认…");
             } else if (bridgeUnavailable(currentThread)) {
                 sendStatus.setStatusText("拓展离线 · 重试");
             } else if (!openingChat.isEmpty() && openingChat.equals(selectedThreadId)) {
@@ -1397,7 +1427,7 @@ public final class MainActivity extends Activity {
             } else {
                 sendStatus.setStatusText(
                     dictating && !voiceStatus.isEmpty() ? voiceStatus
-                        : isSending() ? reason : reason.isEmpty()
+                        : reason.isEmpty()
                         ? ("queue".equals(action) ? "消息将加入现有队列，按顺序发送" : "")
                         : reason + " · 点此重新同步"
                 );
@@ -1644,16 +1674,17 @@ public final class MainActivity extends Activity {
     }
 
     private void updateNetworkPathIndicator(JSONObject state) {
+        String summary = connectionStatusText(state, currentThread);
+        if (currentThread != null && !SessionService.cacheFailure.isEmpty()) summary += " · " + SessionService.message;
         String mode = NetworkSettings.preferences(this).getString("networkMode", "lan");
         boolean online = state != null && state.optBoolean("online") &&
             SessionService.phase != SessionService.ConnectionPhase.CONNECTING &&
             SessionService.phase != SessionService.ConnectionPhase.WAITING &&
             SessionService.phase != SessionService.ConnectionPhase.PAUSED &&
             SessionService.phase != SessionService.ConnectionPhase.ERROR;
-        String label = NetworkSettings.connectionLabel(status.getText().toString(), mode, online,
+        String label = NetworkSettings.connectionLabel(summary, mode, online,
             state == null ? null : state.optJSONObject("networkPath"));
-        status.setText(label);
-        status.setContentDescription(label + "，切换连接方式");
+        if (UiKit.setPlainText(status, label)) status.setContentDescription(label + "，切换连接方式");
     }
 
     private boolean bridgeUnavailable(JSONObject thread) {
@@ -1668,6 +1699,10 @@ public final class MainActivity extends Activity {
         }
         boolean backOnline = state.optBoolean("online") && (currentState == null || !currentState.optBoolean("online"));
         currentState = state;
+        if (backOnline && api != null && api.fingerprint.equals(state.optString("computer"))) {
+            if (attachments != null) attachments.connected(api.fingerprint);
+            chatFiles.connected(api);
+        }
         if (!selectedThreadId.isEmpty() && selectedThreadId.equals(state.optString("recoveredSelectionFrom"))) {
             drafts.put(selectedThreadId, composer == null ? "" : composer.getText().toString());
             selectedThreadId = state.optString("selectedThreadId");
@@ -1689,6 +1724,7 @@ public final class MainActivity extends Activity {
             selectedThreadId = threads.getJSONObject(0).getString("id");
         }
 
+        JSONObject lastDisplayedThread = currentThread;
         currentThread = null;
         for (int i = 0; i < threads.length(); i++) {
             if (threads.getJSONObject(i).getString("id").equals(selectedThreadId)) {
@@ -1748,15 +1784,14 @@ public final class MainActivity extends Activity {
         updateUsageIndicator();
         updateQuestionCards();
         if (taskPanel != null) taskPanel.bind(api == null ? "" : api.fingerprint, selectedThreadId, currentThread, state.optBoolean("online"));
+        updateNetworkPathIndicator(state);
 
         if (currentThread == null) {
             rowHistory = null;
-            status.setText(connectionStatusText(state, null));
-            updateNetworkPathIndicator(state);
             setButtons(false);
             updateUsageStrip();
             ChatRows.Row pending = ChatRows.awaitingThread(state, selectedThreadId);
-            selectChat.setText(pending.data.optString("name", "Codex"));
+            UiKit.setPlainText(selectChat, pending.data.optString("name", "Codex"));
             ((PowerLabel) modelChoice).showModel("", "", false);
             renderRevision++;
             renderHandler.removeCallbacks(prepareRows);
@@ -1777,10 +1812,7 @@ public final class MainActivity extends Activity {
             return;
         }
 
-        selectChat.setText(currentThread.optString("name", "Codex"));
-        status.setText(connectionStatusText(state, currentThread));
-        if (!SessionService.cacheFailure.isEmpty()) status.append(" · " + SessionService.message);
-        updateNetworkPathIndicator(state);
+        UiKit.setPlainText(selectChat, currentThread.optString("name", "Codex"));
 
         setButtons(currentThread.optBoolean("ready"));
         if (backOnline && selectedThreadId.equals(displayedChat)) {
@@ -1797,7 +1829,8 @@ public final class MainActivity extends Activity {
             deferredRows = null;
             renderHandler.removeCallbacks(prepareRows);
             renderHandler.post(prepareRows);
-        } else if ("正在执行工具…".equals(currentThread.optJSONObject("activity") == null ? "" : currentThread.optJSONObject("activity").optString("label"))) {
+        } else if (RenderGate.replyChanged(lastDisplayedThread, currentThread)
+                || "正在执行工具…".equals(currentThread.optJSONObject("activity") == null ? "" : currentThread.optJSONObject("activity").optString("label"))) {
             renderHandler.removeCallbacks(prepareRows);
             scheduleRows();
         } else if (!renderHandler.hasCallbacks(prepareRows)) {
@@ -1898,10 +1931,10 @@ public final class MainActivity extends Activity {
         String stats=UsagePresentation.composerStatusText(usage);
         if((usage==null||usage.isNull("contextPercent"))&&Double.isFinite(taskPanel.percent()))
             stats+=(stats.isEmpty()?"":" · ")+"上下文 "+UsagePresentation.percentText(taskPanel.percent());
-        usageStrip.setText(stats);
+        UiKit.setPlainText(usageStrip, stats);
         usageStrip.setVisibility(planPromptActive ? View.GONE : (stats.isEmpty()?View.INVISIBLE:View.VISIBLE));
         String permission=currentThread==null?"":currentThread.optString("accessMode");
-        access.setText(switch(permission){
+        UiKit.setPlainText(access, switch(permission){
             case "dangerFullAccess" -> "完全访问";
             case "workspaceWrite" -> "工作区";
             case "readOnly" -> "只读";
@@ -1988,8 +2021,8 @@ public final class MainActivity extends Activity {
         }
         boolean online = currentState != null && currentState.optBoolean("online");
         if (usageBadge != null) {
-            usageBadge.setText(UsagePresentation.balanceBadgeText(value));
-            usageBadge.setContentDescription((provider.isEmpty() ? "查看余额" : "查看" + provider + "余额") + "与 Token 消耗统计");
+            UiKit.setPlainText(usageBadge, UsagePresentation.balanceBadgeText(value));
+            UiKit.setDescription(usageBadge, (provider.isEmpty() ? "查看余额" : "查看" + provider + "余额") + "与 Token 消耗统计");
             usageBadge.setAlpha(!online || value == null || value.optBoolean("stale") ? 0.65f : 1f);
         }
         if (usageSummary != null && usagePopup != null && usagePopup.isShowing()) fillUsageDetails(value, online);
@@ -3776,6 +3809,7 @@ public final class MainActivity extends Activity {
             if (pendingSelectionCheck) checkSelectionAfterCreate();
         }
         renderHandler.post(themeClock);
+        connection.startSmartRoute();
     }
 
     private float drawerStartX, drawerStartY;
@@ -3826,6 +3860,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onStop() {
+        connection.stopSmartRoute();
         cancelVoice();
         renderHandler.removeCallbacks(themeClock);
         if (pendingVpnMode.isEmpty()) networkRestoreAttempted = false;

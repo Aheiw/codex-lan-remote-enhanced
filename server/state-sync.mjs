@@ -74,6 +74,37 @@ function encodeTurn(turn, timelineReplies) {
   return result;
 }
 
+// This proof belongs to one open stream. A reconnect starts with a normal v2 frame.
+// Exclude only the new revision and the live body. Any other change (including
+// attachments, an edit of a tool row or a new approval) needs the ordinary delta.
+export function compactLiveReply(thread, payload, prior) {
+  const turn = thread?.turns?.at(-1);
+  const item = turn?.timeline?.at(-1);
+  if (!thread?.ready || !thread.historyReady || thread.metadataOnly || thread.ownerPending || thread.historyPending
+      || thread.approvals?.length || thread.questions?.length || !Number.isSafeInteger(thread.revision)
+      || !turn?.id || turn.status !== 'inProgress' || thread.activeTurnId !== turn.id
+      || item?.type !== 'message' || typeof item.id !== 'string' || !item.id || typeof item.text !== 'string'
+      || !item.text || item.text.length > 262144 || !item.text.isWellFormed()) return;
+  const row = payload.threads[0];
+  const live = row.turns.at(-1);
+  if (live?.id !== turn.id || !live.repliesFromTimeline) return;
+  const timeline = live.timeline.slice();
+  timeline[timeline.length - 1] = { ...item, text:undefined };
+  const shape = hash('sha256', JSON.stringify([
+    { ...thread, revision:undefined, turns:thread.turns.map(t => t.id), tasks:thread.tasks?.version ?? thread.tasks },
+    { ...live, replyPrefix:undefined, timeline },
+  ]), 'hex');
+  const text = item.text;
+  if (prior?.shape === shape && payload.sync === 'delta' && row.turns.length === 1
+      && thread.revision > prior.revision && text.length > prior.length && text.length - prior.length <= 4096
+      && hash('sha256', text.slice(0, prior.length), 'hex') === prior.sha256) {
+    payload.threads[0] = { id:thread.id, revision:thread.revision, replyAppend:{
+      base:prior.revision, turn:turn.id, id:item.id, length:prior.length, sha256:prior.sha256, text:text.slice(prior.length),
+    } };
+  }
+  return {shape, revision:thread.revision, length:text.length, sha256:hash('sha256', text, 'hex')};
+}
+
 // Keep only digests per authorized session, never copies of chat bodies.
 export function mobileStateWindow(threads, previous, version, after, timelineReplies = false, prefixMin = 0) {
   if (prefixMin === true) prefixMin = 8192;

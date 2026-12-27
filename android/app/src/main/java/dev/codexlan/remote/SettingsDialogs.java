@@ -120,6 +120,8 @@ final class SettingsDialogs {
         LinearLayout items = page(dialog, "设置");
         section(items, "常用");
         connectionLabel = ui.settingRow(items, "连接", connectionSummary(), () -> showDetail("连接", this::connections));
+        ui.settingRow(items, "连接质量", "同步状态、操作时延、传输速度和重连原因",
+            () -> showDetail("连接质量", this::connectionQuality));
         ui.settingRow(items, "通知与后台运行", "消息提醒、系统权限与省电设置",
             () -> showDetail("通知与后台运行", this::notificationSettings));
         ui.settingRow(items, "外观", displayModeLabel(), this::displaySettings);
@@ -180,6 +182,62 @@ final class SettingsDialogs {
             }
         });
         dialog.show();
+    }
+
+    private void connectionQuality(LinearLayout items) {
+        SessionService.ConnectionPhase phase = SessionService.phase;
+        ConnectionQuality.Snapshot quality = Diagnostics.connectionQuality(phase == SessionService.ConnectionPhase.CONNECTED);
+        LinearLayout header = new LinearLayout(activity);
+        header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        String time = java.text.DateFormat.getTimeInstance(java.text.DateFormat.MEDIUM).format(new java.util.Date());
+        TextView stamp = ui.text("本机快照 · " + time, 14, ui.muted);
+        stamp.setTextIsSelectable(false);
+        header.addView(stamp, new LinearLayout.LayoutParams(0, -2, 1));
+        View refresh = ui.icon("reset", "刷新本机快照", false);
+        refresh.setTooltipText(refresh.getContentDescription());
+        refresh.setOnClickListener(v -> {
+            if (refreshDetail != null) refreshDetail.run();
+        });
+        header.addView(refresh, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
+        items.addView(header);
+
+        String stage = switch (phase) {
+            case IDLE -> "同步服务未运行";
+            case PAUSED -> "已暂停";
+            case WAITING -> "等待连接";
+            case ERROR -> "连接异常";
+            default -> quality.sync();
+        };
+        qualityRow(items, "连接方式", quality.mode());
+        qualityRow(items, "网络 RTT", quality.rtt());
+        qualityRow(items, "同步阶段", stage);
+        qualityRow(items, "上次响应", quality.signal());
+        qualityRow(items, "上次更新", quality.frame());
+
+        section(items, "操作时延 · 上次成功请求，含电脑处理时间");
+        qualityRow(items, "发送指令", quality.command());
+        qualityRow(items, "选择聊天", quality.select());
+        qualityRow(items, "新建聊天", quality.create());
+
+        section(items, "文件吞吐 · 上次成功传输的新增字节 / 总耗时");
+        qualityRow(items, "上传", quality.upload());
+        qualityRow(items, "下载", quality.download());
+
+        section(items, "同步恢复");
+        qualityRow(items, "最近重连原因", quality.reconnect());
+        qualityRow(items, "最近同步异常", quality.failure());
+    }
+
+    private void qualityRow(LinearLayout items, String title, String value) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setPadding(ui.dp(4), 0, ui.dp(4), 0);
+        TextView label = ui.text(title, 14, ui.muted);
+        label.setTextIsSelectable(false);
+        row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView result = ui.text(value, 15, ui.foreground);
+        result.setGravity(android.view.Gravity.END);
+        row.addView(result, new LinearLayout.LayoutParams(0, -2, 2));
+        items.addView(row);
     }
 
     private void checkSync(){

@@ -3,6 +3,7 @@ import { gzipSync } from 'node:zlib';
 // Each ordered frame has a big-endian compressed length. Zero is a heartbeat.
 export function streamState(response, snapshot, authorized, cleanup, heartbeatMs = 10000) {
   let baseline, stalled, pending = false, closed = false;
+  let backoffUntil = 0;
   function stop() {
     if (closed) return;
     closed = true;
@@ -31,10 +32,13 @@ export function streamState(response, snapshot, authorized, cleanup, heartbeatMs
       }
       if (!response.write(frame)) {
         // Coalesce changes while the socket drains, keeping the last sent baseline.
+        const blockedAt = performance.now();
         stalled = setTimeout(stop, 30000);
         response.once('drain', () => {
           clearTimeout(stalled);
           stalled = undefined;
+          const now = performance.now();
+          if (now - blockedAt >= 80) backoffUntil = now + 3000;
           if (pending) { pending = false; send(); }
         });
       }
@@ -45,5 +49,5 @@ export function streamState(response, snapshot, authorized, cleanup, heartbeatMs
   response.once('error', stop);
   response.writeHead(200, { 'content-type': 'application/x-codex-state-v1', 'cache-control': 'no-store, no-transform',
     'x-accel-buffering': 'no', 'connection': 'close' });
-  return { send, stop };
+  return { send, stop, get backlogged() { return !!stalled || performance.now() < backoffUntil; } };
 }

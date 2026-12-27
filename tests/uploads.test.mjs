@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,readFile,writeFile} from 'node:fs/promises';
+import {mkdir,mkdtemp,rm,rmdir,readFile,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {PassThrough,Readable} from 'node:stream';
@@ -13,6 +13,91 @@ import {ModernDesktopClient} from '../server/modern-desktop.mjs';
 async function fixture(t,options={}){const root=await mkdtemp(path.join(tmpdir(),'codex-upload-'));t.after(()=>rm(root,{recursive:true,force:true}));const store=new UploadStore(root,options);await store.ready;return{root,store};}
 const options={session:'device-a',threadId:'chat-a',name:'sample.unknown-format',mime:'application/octet-stream',key:'test-upload-operation-001'};
 const content=Buffer.from([0,255,1,2,10,128,32]);
+const MiB=1024*1024;
+function batch(bytes,offset=0,length=bytes.length-offset) {
+  return {...options,batch:true,digest:createHash('sha256').update(bytes).digest('hex'),total:bytes.length,offset,length};
+}
+test('an interrupted batch only publishes full checkpoints, including after a restart',async t=>{
+  const {root,store}=await fixture(t);
+  const bytes=Buffer.concat([Buffer.alloc(MiB,1),Buffer.alloc(2*MiB,2),content]);
+  const first=await store.chunk(Readable.from([bytes.subarray(0,MiB)]),batch(bytes,0,MiB));
+  assert.equal(first.offset,MiB);
+  async function* interrupt(){
+    yield bytes.subarray(MiB,MiB+123);
+    yield bytes.subarray(MiB+123,2*MiB+50);
+    assert.equal((await store.chunk(null,options)).offset,2*MiB);
+    assert.equal(store.activeUploads,1);
+    throw Error('lost connection');
+  }
+  await assert.rejects(store.chunk(interrupt(),batch(bytes,MiB)),/lost connection/);
+  assert.equal(store.activeUploads,0);
+  assert.equal(store.inflight.size,0);
+  assert.equal(store.records.size,0);
+  const next=new UploadStore(root);
+  const resumed=await next.chunk(null,options);
+  assert.equal(resumed.offset,2*MiB);
+  assert.equal(resumed.digest,batch(bytes).digest);
+  assert.equal((await next.chunk(null,{...options,session:'other'})).offset,0);
+  await assert.rejects(next.chunk(Readable.from([]),batch(bytes,MiB)),{status:409,reason:'UPLOAD_OFFSET_CHANGED'});
+  const result=await next.chunk(Readable.from([bytes.subarray(resumed.offset)]),batch(bytes,resumed.offset));
+  assert.equal(result.done,true);
+  assert.deepEqual(await readFile(next.records.get(result.file.id).path),bytes);
+  assert.deepEqual(await next.chunk(Readable.from([bytes]),batch(bytes)),result);
+  assert.equal(next.used,bytes.length);
+});
+test('a failed checkpoint keeps the last saved offset and releases the batch for retry',async t=>{
+  const {root,store}=await fixture(t);
+  const bytes=Buffer.concat([Buffer.alloc(MiB,1),Buffer.alloc(MiB,2),Buffer.alloc(MiB,3),content]);
+  let blocked;
+  async function* upload(){
+    yield bytes.subarray(0,MiB);
+    assert.equal((await store.chunk(null,options)).offset,MiB);
+    // Block only the next metadata write, leaving the content file writable.
+    const [id]=store.inflight;
+    blocked=path.join(root,id,'metadata.json.tmp');
+    await mkdir(blocked);
+    yield bytes.subarray(MiB);
+  }
+  await assert.rejects(store.chunk(upload(),batch(bytes)),error=>['EISDIR','EPERM','EACCES'].includes(error.code));
+  assert.equal(store.activeUploads,0);
+  assert.equal(store.inflight.size,0);
+  assert.equal(store.records.size,0);
+  assert.equal((await store.chunk(null,options)).offset,MiB);
+  await rmdir(blocked);
+  const {file}=await store.chunk(Readable.from([bytes.subarray(MiB)]),batch(bytes,MiB));
+  assert.deepEqual(await readFile(store.records.get(file.id).path),bytes);
+});
+test('batch bounds, empty file, incomplete body, revocation and legacy holes',async t=>{
+  const {store}=await fixture(t);
+  const bytes=Buffer.alloc(2*MiB,9), args=batch(bytes);
+  const send=(data,options)=>store.chunk(Readable.from([data]),options);
+  await assert.rejects(send(bytes,{...args,batch:false}),{status:400});
+  await assert.rejects(send(bytes,{...args,total:33*MiB,length:32*MiB+1}),{status:400});
+  await assert.rejects(send(content,args),{status:400});
+  assert.equal((await store.chunk(null,options)).offset,0);
+  let allowed=true;
+  async function* revoke(wait){
+    yield bytes.subarray(0,MiB);
+    if(wait)assert.equal((await store.chunk(null,options)).offset,MiB);
+    allowed=false;
+    yield bytes.subarray(MiB);
+  }
+  for(const wait of [false,true]){
+    allowed=true;
+    await assert.rejects(store.chunk(revoke(wait),{...args,authorized:()=>allowed}),{status:401});
+    assert.equal((await store.chunk(null,options)).offset,wait?MiB:0);
+  }
+  assert.equal(store.records.size,0);
+  const other={...args,key:'batch-legacy-hole-01'};
+  await send(bytes.subarray(MiB),{...other,offset:MiB,length:MiB,batch:false});
+  assert.equal((await store.chunk(null,other)).batchBytes,MiB);
+  await assert.rejects(send(bytes,other),{status:409,reason:'UPLOAD_OFFSET_CHANGED'});
+  assert.equal((await send(bytes.subarray(0,MiB),{...other,batch:false,length:MiB})).done,true);
+  const empty=Buffer.alloc(0);
+  assert.equal((await send(empty,{...batch(empty),key:'batch-empty-file-01'})).file.size,0);
+  assert.equal(store.activeUploads,0);
+  assert.equal(store.inflight.size,0);
+});
 test('invalid final digest resets a partial transfer and a replay cannot erase the finished upload',async t=>{
  const {store}=await fixture(t);
  const digest=createHash('sha256').update(content).digest('hex');

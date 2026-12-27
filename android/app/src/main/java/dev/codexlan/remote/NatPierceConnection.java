@@ -36,9 +36,8 @@ final class NatPierceConnection {
                     : new RemoteApi(address, before.getString("fingerprint"), before.getString("token"));
                 if (!active.getAsBoolean()) return null;
                 // The sync worker will fetch history after selecting a chat. Never reset its delta baseline here.
-                JSONObject response = candidate.probe(before == null ? "/v1/info" : "/v1/threads", remainingMs(deadline));
-                if (before != null) response.getJSONArray("threads");
-                return response;
+                if (before == null) return candidate.probe("/v1/info", remainingMs(deadline));
+                return verifySession(deadline,active);
             } catch (Exception failure) {
                 cancel();
                 candidate = null;
@@ -50,6 +49,13 @@ final class NatPierceConnection {
             }
         }
         return null;
+    }
+
+    private JSONObject verifySession(long deadline, BooleanSupplier active) throws Exception {
+        return DirectConnection.verifySession((path, timeout) -> {
+            if (!active.getAsBoolean()) throw new java.io.InterruptedIOException();
+            return candidate.probe(path, Math.min(timeout,remainingMs(deadline)));
+        });
     }
 
     boolean connect(Context context,String server,int port,JSONObject config,boolean restoring,BooleanSupplier active,
@@ -72,7 +78,7 @@ final class NatPierceConnection {
                     JSONObject issued = candidate.call("POST", "/v1/lan-connect", new JSONObject().put("name", android.os.Build.MODEL), null, 3000, 8000);
                     pending = PairingHandshake.Pending.issued(candidate, issued);
                     if (!active.getAsBoolean()) return false;
-                    candidate.probe("/v1/threads", 8000).getJSONArray("threads");
+                    verifySession(System.nanoTime()+TimeUnit.SECONDS.toNanos(8),active);
                 } catch (Exception failure) {
                     throw new Exception(pending==null ? ConnectionFailure.pairing(failure) : ConnectionFailure.describe(failure), failure);
                 }

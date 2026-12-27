@@ -4,9 +4,9 @@
 
 基于 [fabulouszcc/codex-lan-remote v0.5.0](https://github.com/fabulouszcc/codex-lan-remote) 的非官方增强版本，保留原项目出处与历史。Android 与 Windows 必须配套使用本增强版；新版桌面还需要 Codex++ 实时聊天兼容桥。
 
-**[当前公开版 render.25](https://github.com/Aheiw/codex-lan-remote-enhanced/releases/tag/v0.5.0-render.25)** · [完整安装与配置](docs/CONFIGURATION.md) · [自行编译](docs/BUILD.md) · [版本与接手说明](docs/HANDOFF.md) · [来源与组件声明](NOTICE.md)
+**[公开预发布版 render.77](https://github.com/Aheiw/codex-lan-remote-enhanced/releases/tag/v0.5.0-render.77)** · [完整安装与配置](docs/CONFIGURATION.md) · [自行编译](docs/BUILD.md) · [版本与接手说明](docs/HANDOFF.md) · [来源与组件声明](NOTICE.md)
 
-> 当前分支的桌面插件和 Android 测试版均为 `0.5.0-render.76`，不等同于上面的公开版。两端升级后可减少流式长回复的重复传输，兼容旧版长轮询。见[同步性能实测及范围](docs/SYNC-BENCHMARK.md)和[接手说明](docs/HANDOFF.md)。
+> 桌面插件和 Android 测试版均为 `0.5.0-render.77`。手机端新增智能线路和连接质量面板，优化断线恢复、长回复显示与操作记录分组。两端升级后支持 HTTPS 批量上传，仍兼容旧端。见[回复与界面基准](docs/LIVE-BENCHMARK.md)、[附件传输基准](docs/TRANSFER-BENCHMARK.md)和[接手说明](docs/HANDOFF.md)。
 
 在聊天顶部点线路名称直接连接，点右侧箭头进入设置。两端通过原有 HTTPS 连接持续推送会话增量，断流后自动补读。侧栏工作状态查询需要桌面端至少为 render.42。蓝色脉冲圆点表示工作中，绿色静态圆点表示有未读回复。
 
@@ -14,8 +14,8 @@
 
 | 文件 | 安装位置与用途 |
 | --- | --- |
-| `Codex-LAN-Enhanced-0.5.0-render.25-arm64.apk` | Android 9+ ARM64 测试版；公开轻量包首次使用皎月连时从官网下载内核 |
-| `codex-lan-desktop-0.5.0-render.25.zip` | Windows x64，内含手机连接插件、Node / EasyTier 运行组件、安装器、实时聊天兼容桥和中文指南 |
+| `Codex-LAN-Enhanced-0.5.0-render.77-arm64.apk` | Android 9+ ARM64 测试版；公开轻量包首次使用皎月连时从官网下载内核 |
+| `codex-lan-desktop-0.5.0-render.77.zip` | Windows x64，内含手机连接插件、Node / EasyTier 运行组件、安装器、实时聊天兼容桥和中文指南 |
 | `SHA256SUMS.txt` | 下载文件的 SHA256 校验值 |
 
 源码可直接克隆本仓库或下载 GitHub 自动生成的 Source code。包内没有可直接连接某个人电脑的默认参数，需要使用者配置自己的电脑地址和聊天权限。
@@ -31,7 +31,7 @@
 
 3. 新版 Codex 如果没有旧 IPC，需按 [Codex++ 官方说明](https://github.com/BigPizzaV3/CodexPlusPlus) 单独安装并启用 Codex++。本包安装器会复制独立兼容桥；等待任务结束后完全退出并重开 Codex，使扩展加载。
 4. 打开电脑桌面 / 开始菜单的「手机连接设置」。选择本机网卡、默认端口 `9443`，设置允许访问的会话，**保存并启用**。
-5. 安装 render.25 后，点击聊天左上角连接状态，选择局域网直连、皎月连网络或 EasyTier 网络。EasyTier 支持扫码导入，也可填写网络名称和密钥后一键连接。电脑可同时监听三条线路，免扫码与节点配置见[增强版配置指南](docs/CONFIGURATION.md)。
+5. 安装 render.77 后，点击聊天左上角连接状态，选择局域网直连、皎月连网络或 EasyTier 网络。EasyTier 支持扫码导入，也可填写网络名称和密钥后一键连接。电脑可同时监听三条线路，免扫码与节点配置见[增强版配置指南](docs/CONFIGURATION.md)。
 
 也可在手机连接引导或「设置 → 连接 → 皎月连」（旧版为「设置 → 皎月连」）中直接登录皎月连账号、选择电脑并点击「一键连接并进入聊天」。电脑端仍需运行皎月连、开启虚拟组网，并让插件监听电脑虚拟 IP。完整步骤见 [应用内皎月连](docs/NATPIERCE.md)。
 
@@ -75,9 +75,8 @@
 - 免扫码默认关闭。开启后，所选同一子网的设备可自行取得访问凭据，访问当前授权的会话；只对自己信任的网络启用。
 - 电脑配置、证书、授权和上传附件保存在 `%LOCALAPPDATA%\CodexLAN`；不要把该目录放进仓库。自定义数据目录需同步兼容桥设置。
 - 不限制上传扩展名、数量或容量；实际传输受手机和电脑可用存储、网络、系统与桌面协议能力影响，模型能否解析取决于模型和电脑可用工具。大文件可下载后交给其他应用打开，内置预览仍按格式控制解析资源。
-- Android 包名 `dev.codexlan.remote.render`，与原版同时安装；同签名版本 可覆盖升级。第三方自行签名构建不能直接覆盖本发行签名。
-- 这是已签名 debug APK，尚未做新版安卓 UI 真机验证。电脑端上传、连接和字节完整性已实际验证，未为了附件测试向真实模型发送消息。
-- render.25 已通过 126 项 Android 单元测试和 167 项电脑端测试，并在 Android 模拟器验证覆盖安装。
+- Android 包名 `dev.codexlan.remote.render`，可与原版同时安装。**本版与 GitHub 上 render.25、render.46 的同包名 APK 签名不同，不能直接覆盖。** 卸载会清除手机端应用数据，请先备份必要文件并确认能够重新配对。
+- 这是已签名的 debug 测试包。render.77 已通过 399 项 Android 单元测试和 301 项电脑端测试，未做本版模拟器或真机安装验证。
 - 与 OpenAI 官方无隶属关系，私有桌面接口变化可能需要更新兼容桥。第三方依赖与上游授权说明见 [NOTICE](NOTICE.md)。
 
 ## 开发

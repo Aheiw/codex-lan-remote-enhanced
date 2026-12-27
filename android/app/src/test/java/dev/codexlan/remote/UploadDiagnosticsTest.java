@@ -33,7 +33,7 @@ public class UploadDiagnosticsTest {
         RemoteApi owner = new RemoteApi("https://192.168.101.1:9443", "a".repeat(64), "device-token");
         RemoteApi poll = owner.readChannel();
         TestConnection old = new TestConnection();
-        poll.registerUploadConnection(old, poll.cancellationToken());
+        poll.registerConnection(old, poll.cancellationToken());
         java.util.List<Runnable> pending = new java.util.ArrayList<>();
         poll.retireReadChannel(pending::add);
         poll.retireReadChannel(pending::add);
@@ -41,7 +41,7 @@ public class UploadDiagnosticsTest {
         assertEquals(1, pending.size());
         RemoteApi next = owner.readChannel();
         TestConnection fresh = new TestConnection();
-        next.registerUploadConnection(fresh, next.cancellationToken());
+        next.registerConnection(fresh, next.cancellationToken());
         pending.get(0).run();
         assertTrue(old.disconnected);
         assertFalse(fresh.disconnected);
@@ -55,7 +55,7 @@ public class UploadDiagnosticsTest {
         beforeRegistration.cancel();
         TestConnection rejected = new TestConnection();
         try {
-            beforeRegistration.registerUploadConnection(rejected, oldToken);
+            beforeRegistration.registerConnection(rejected, oldToken);
             fail("A cancelled request must not enter the active connection set");
         } catch (java.io.InterruptedIOException expected) {
             assertFalse(rejected.disconnected);
@@ -63,9 +63,33 @@ public class UploadDiagnosticsTest {
 
         RemoteApi afterRegistration = new RemoteApi("https://192.168.101.1:9443", "a".repeat(64), "device-token").readChannel();
         TestConnection active = new TestConnection();
-        afterRegistration.registerUploadConnection(active, afterRegistration.cancellationToken());
+        afterRegistration.registerConnection(active, afterRegistration.cancellationToken());
         afterRegistration.cancel();
         assertTrue(active.disconnected);
+    }
+
+    @Test public void reconnectionWakesOnlyTheCurrentRetryForTheOriginalComputer() {
+        var retry=new TransferActions.Retry();
+        var attempts=new java.util.concurrent.atomic.AtomicInteger();
+        Runnable timer=retry.schedule(attempts::incrementAndGet);
+        retry.connected("original","other");
+        assertEquals(0,attempts.get());
+        retry.connected("original","original");
+        retry.connected("original","original");
+        timer.run();
+        assertEquals(1,attempts.get());
+        Runnable replaced=retry.schedule(attempts::incrementAndGet);
+        Runnable latest=retry.schedule(attempts::incrementAndGet);
+        replaced.run();
+        assertEquals(1,attempts.get());
+        latest.run();
+        retry.connected("original","original");
+        assertEquals(2,attempts.get());
+        Runnable paused=retry.schedule(attempts::incrementAndGet);
+        retry.clear();
+        retry.connected("original","original");
+        paused.run();
+        assertEquals(2,attempts.get());
     }
 
     @Test public void switchingComputersCancelsOnlyTheirUploadChannelsAndKeepsLocalDrafts() throws Exception {

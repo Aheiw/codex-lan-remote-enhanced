@@ -3,7 +3,9 @@ package dev.codexlan.remote;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.VpnService;
 import org.json.JSONObject;
 
 /** One network preference store shared by the Activity and background services. */
@@ -67,6 +69,58 @@ final class NetworkSettings {
         return mode.equals(prefs.getString("networkMode", "lan")) && !prefs.getBoolean("paused." + mode, false)
             && shouldRestoreVpn(mode, prefs.getString("pausedVpn", ""));
     }
+    static boolean smartRouteEnabled(Context context) {
+        SharedPreferences prefs = preferences(context);
+        return prefs.getBoolean("smartRoute", false) && SmartRoutePolicy.supported(prefs.getString("networkMode", ""));
+    }
+    static synchronized void setSmartRoute(Context context, boolean enabled) {
+        SharedPreferences prefs = preferences(context);
+        prefs.edit().putBoolean("smartRoute", enabled && SmartRoutePolicy.supported(prefs.getString("networkMode", ""))).apply();
+    }
+    static boolean smartRoutePaused(Context context) {
+        SharedPreferences prefs = preferences(context);
+        return prefs.getBoolean("paused.lan", false) || prefs.getBoolean("paused.easytier", false)
+            || SmartRoutePolicy.supported(prefs.getString("pausedVpn", ""));
+    }
+
+    // A physical network handle is used only in memory, to invalidate observations across handovers.
+    static long smartNetwork(Context context, SmartRoutePolicy.Target target) {
+        if (target == SmartRoutePolicy.Target.NONE || EasyTierVpnService.releasing()) return 0;
+        try {
+            ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+            Network active = manager.getActiveNetwork();
+            if (active == null) return 0;
+            Network local = null, physical = null;
+            boolean sawActive = false, sawVpn = false, otherVpn = false;
+            for (Network network : manager.getAllNetworks()) {
+                NetworkCapabilities caps = manager.getNetworkCapabilities(network);
+                if (caps == null) return 0;
+                boolean current = network.equals(active);
+                sawActive |= current;
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    // Also check split tunnels that aren't the default. Older Android releases
+                    // expose VPN consent, but not the owning UID.
+                    otherVpn |= sawVpn || !EasyTierVpnService.isReady() || android.os.Build.VERSION.SDK_INT >= 30
+                        && caps.getOwnerUid() != android.os.Process.myUid();
+                    sawVpn = true;
+                } else if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                        if (current || local == null) local = network;
+                    }
+                    if (current || physical == null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        physical = network;
+                    }
+                }
+            }
+            if (local != null && (target == SmartRoutePolicy.Target.LAN || !active.equals(physical))) physical = local;
+            boolean nat = NatPierceVpnService.running || NatPierceVpnService.releasing();
+            boolean authorized = sawActive && !nat && !otherVpn && physical != null
+                && (target != SmartRoutePolicy.Target.LAN || local != null) && VpnService.prepare(context) == null;
+            if (!SmartRoutePolicy.networkAllowed(target, sawActive && physical != null, local != null, nat, otherVpn, authorized)) return 0;
+            return physical.getNetworkHandle();
+        } catch (RuntimeException unavailable) { return 0; }
+    }
     static boolean availableForVpn(Context context, boolean visible, boolean syncDemand) {
         try {
             ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
@@ -81,8 +135,10 @@ final class NetworkSettings {
             return true;
         } catch (RuntimeException unavailable) { return false; }
     }
-    static void pauseVpn(Context context, String mode) {
-        preferences(context).edit().putBoolean("paused." + mode, true).apply();
+    static synchronized void pauseVpn(Context context, String mode) {
+        SharedPreferences.Editor editor = preferences(context).edit().putBoolean("paused." + mode, true);
+        if (SmartRoutePolicy.supported(mode)) editor.putBoolean("smartRoute", false);
+        editor.apply();
     }
     static void resumeVpn(Context context, String mode) {
         SharedPreferences prefs = preferences(context);
@@ -98,19 +154,34 @@ final class NetworkSettings {
         saved.put("address", address).put("addresses", profiles).put("lastMode", mode);
         return ConnectionHistory.remember(saved, address, mode);
     }
-    static synchronized void saveVerified(Context context, RemoteApi original, RemoteApi candidate, String mode) throws Exception {
+    static void saveVerified(Context context, RemoteApi original, RemoteApi candidate, String mode) throws Exception {
+        saveVerified(context, original, candidate, mode, false);
+    }
+    static void saveSmartRoute(Context context, RemoteApi original, RemoteApi candidate, String mode) throws Exception {
+        if (original == null || original.hasActiveUploads() || candidate.hasActiveUploads()) throw new Exception("智能线路已取消");
+        saveVerified(context, original, candidate, mode, true);
+    }
+    private static synchronized void saveVerified(Context context, RemoteApi original, RemoteApi candidate, String mode, boolean smart) throws Exception {
         SecureSession storage = new SecureSession(context);
         JSONObject current = storage.load();
         if (original == null ? current != null : !ConnectionProfile.matches(current, original.address, original.fingerprint, original.token)) {
             throw new Exception("连接已变化，请重新选择电脑");
         }
+        SharedPreferences prefs = preferences(context);
+        String previous = prefs.getString("networkMode", "lan");
+        if (smart && (!smartRouteEnabled(context) || smartRoutePaused(context)
+                || original == null || original.token == null || original.token.isEmpty()
+                || !original.fingerprint.equals(candidate.fingerprint) || !original.token.equals(candidate.token)
+                || !SmartRoutePolicy.canSwitch(previous, current.optString("lastMode", previous), mode) || PairingCoordinator.busy()
+                || NatPierceVpnService.running || NatPierceVpnService.releasing())) {
+            throw new Exception("智能线路已取消");
+        }
         if (original == null || !original.fingerprint.equals(candidate.fingerprint)) {
             current = new JSONObject().put("fingerprint", candidate.fingerprint).put("token", candidate.token);
         }
-        SharedPreferences prefs = preferences(context);
-        storage.save(verifiedProfile(current, prefs.getString("networkMode", "lan"), mode, candidate.address));
+        storage.save(verifiedProfile(current, previous, mode, candidate.address));
         prefs.edit().putString("networkMode", mode).apply();
-        resumeVpn(context, mode);
+        if (!smart) resumeVpn(context, mode);
     }
     private static boolean valid(String mode){return "lan".equals(mode)||"natpierce".equals(mode)||"easytier".equals(mode);}
 }

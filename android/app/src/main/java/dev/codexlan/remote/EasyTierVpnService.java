@@ -54,20 +54,29 @@ public final class EasyTierVpnService extends VpnService {
             if (intent != null) NetworkSettings.pauseVpn(this, "easytier");
             stopNetwork(Status.DISCONNECTED, "已断开"); return START_NOT_STICKY;
         }
-        if ("restore".equals(intent.getAction()) && (!NetworkSettings.canRestore(this,"easytier")
+        boolean smart = SmartRouteController.ACTION_START.equals(intent.getAction());
+        boolean restore = "restore".equals(intent.getAction());
+        if (smart && !SmartRouteController.allowStart(this, intent)) {
+            if (!running) stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        if (restore && (!NetworkSettings.canRestore(this,"easytier") || PairingCoordinator.busy()
+                || NatPierceVpnService.running || NatPierceVpnService.releasing()
                 || !NetworkSettings.availableForVpn(this, true, false))) {
             if (!running) stopSelf(startId);
             return START_NOT_STICKY;
         }
-        NetworkSettings.resumeVpn(this, "easytier");
+        if (!smart && !restore) NetworkSettings.resumeVpn(this, "easytier");
         if(stopping){
             if(!cleanupComplete)return START_NOT_STICKY;
             // The system may retain its VPN binding after disconnection.
             worker=Executors.newSingleThreadScheduledExecutor();stopping=false;cleanupComplete=false;
         }
         if (running) return START_NOT_STICKY;
-        NetworkSettings.pauseVpn(this,"natpierce");
-        NatPierceVpnService.disconnect(this);
+        if (!smart && !restore) {
+            NetworkSettings.pauseVpn(this,"natpierce");
+            NatPierceVpnService.disconnect(this);
+        }
         running = true; status = Status.CONNECTING; state = "正在启动 EasyTier…";
         NotificationManager notifications = getSystemService(NotificationManager.class);
         NotificationChannel channel = new NotificationChannel("easytier", "EasyTier 运行提示（可关闭）", NotificationManager.IMPORTANCE_LOW);

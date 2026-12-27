@@ -42,15 +42,24 @@ final class ChatRows {
         }
         return text.isEmpty()?"已同步页面上下文":displayText(text);
     }
+    // Match String.trim()'s whitespace boundary without copying a streaming reply.
+    private static int firstContent(String text) {
+        int i = 0;
+        while (i < text.length() && text.charAt(i) <= ' ') i++;
+        return i;
+    }
+    private static String stripVisualDirectives(String value) {
+        if (!value.contains("\uE200visualize")) return value;
+        String clean = VISUAL_DIRECTIVE.matcher(value).replaceAll("");
+        return TRAILING_VISUAL_DIRECTIVE.matcher(clean).replaceAll("");
+    }
     static String displayText(String value){
         String clean=value.contains(":codex-file-citation{") ? FILE_CITATION.matcher(value).replaceAll("") : value;
-        if(clean.contains("\uE200visualize")){
-            clean=VISUAL_DIRECTIVE.matcher(clean).replaceAll("");
-            clean=TRAILING_VISUAL_DIRECTIVE.matcher(clean).replaceAll("");
-        }
+        clean = stripVisualDirectives(clean);
         if(!clean.equals(value))value=EXCESS_NEWLINES.matcher(clean).replaceAll("\n\n").trim();
+        if (!value.startsWith("<send_user_message_question_reply>", firstContent(value))) return value;
         String trimmed=value.trim();
-        if(!trimmed.startsWith("<send_user_message_question_reply>")||!trimmed.endsWith("</send_user_message_question_reply>"))return value;
+        if(!trimmed.endsWith("</send_user_message_question_reply>"))return value;
         try{
             Object parsed=new org.json.JSONTokener(trimmed.substring(34,trimmed.length()-35)).nextValue();
             JSONArray replies=parsed instanceof JSONArray?(JSONArray)parsed:new JSONArray().put(parsed);StringBuilder result=new StringBuilder();
@@ -65,11 +74,28 @@ final class ChatRows {
             for(int i=0;i<replies.length();i++){String answer=replies.getJSONObject(i).optString("answer");if(!answer.isEmpty()){if(answers.length()>0)answers.append("；");answers.append(answer);}}
             if(answers.length()>0)value=answers.toString();
         }catch(Exception ignored){}
-        int contextEnd=value.indexOf("</in-app-browser-context>");if(value.startsWith("<in-app-browser-context")&&contextEnd>=0)value=value.substring(contextEnd+25).trim();
-        value=VISUAL_DIRECTIVE.matcher(value).replaceAll("");
-        value=TRAILING_VISUAL_DIRECTIVE.matcher(value).replaceAll("");
-        value=NAV_MY_REQUEST.matcher(value).replaceFirst("").replace('\n',' ').replaceAll(" {2,}"," ").trim();
-        return value.substring(0,Math.min(120,value.length()));
+        if (value.startsWith("<in-app-browser-context")) {
+            String close = "</in-app-browser-context>";
+            int end = value.indexOf(close);
+            if (end >= 0) value = value.substring(end + close.length()).trim();
+        }
+        value = stripVisualDirectives(value);
+        if (value.startsWith("#")) value = NAV_MY_REQUEST.matcher(value).replaceFirst("");
+        return navigationLabel(value.trim());
+    }
+    private static String navigationLabel(String text) {
+        final int limit = 120;
+        if (text.length() <= limit && text.indexOf('\n') < 0 && !text.contains("  ")) return text;
+        // Fold only LF and ASCII spaces, stopping at the old post-fold substring boundary.
+        StringBuilder label = new StringBuilder(Math.min(limit, text.length()));
+        boolean space = false;
+        for (int i = 0; i < text.length() && label.length() < limit; i++) {
+            char c = text.charAt(i);
+            if (c == '\n') c = ' ';
+            if (c != ' ' || !space) label.append(c);
+            space = c == ' ';
+        }
+        return label.toString();
     }
     static JSONArray linkFiles(JSONObject row) {
         JSONArray links = row.optJSONArray("linkFiles");
@@ -141,14 +167,25 @@ final class ChatRows {
 
     record Signature(String type, String fields, String body) {}
 
-    static final class Row {
+    static class Row {
         final String key, type;
         final Signature signature;
         final JSONObject data;
         // Render-worker memo only. Neither derived row references adjacent turns.
-        Row processHeader, preparedSummary;
+        ProcessRows.Header processHeader;
+        ProcessRows.Summary preparedSummary;
         Row(String key, String type, JSONObject data) {
-            this.key=key; this.type=type; this.data=data; signature=new Signature(type,data.toString(),null);
+            this(key, type, data, data.toString());
+        }
+        private Row(String key, String type, JSONObject data, String fields) {
+            this.key = key;
+            this.type = type;
+            this.data = data;
+            signature = new Signature(type, fields, null);
+        }
+        Row processEnd() {
+            // The footer shares the header's snapshot; don't serialize it again on the UI thread.
+            return new Row(key + ":end", "processEnd", data, signature.fields());
         }
         // Keep the original immutable body, not another escaped copy of a long reply.
         private Row(String key, JSONObject display, String body) throws Exception {
@@ -219,7 +256,25 @@ final class ChatRows {
     // same-ID edits and file updates. Never reuse rows by ID or position alone.
     static final class History {
         private String chat = "";
+        private int capacityHint;
         private IdentityHashMap<JSONObject, List<Row>> turns = new IdentityHashMap<>();
+        private IdentityHashMap<JSONObject, List<Row>> spare;
+
+        private IdentityHashMap<JSONObject, List<Row>> begin() {
+            // Detach before filling: an exception in the turn loop must discard partial entries.
+            IdentityHashMap<JSONObject, List<Row>> next = spare;
+            spare = null;
+            return next == null ? new IdentityHashMap<>() : next;
+        }
+
+        private void publish(String chat, IdentityHashMap<JSONObject, List<Row>> next, int rowCount) {
+            turns.clear();
+            spare = turns;
+            turns = next;
+            this.chat = chat;
+            // Limit speculative reservation if a long timeline shrinks on the next frame.
+            capacityHint = Math.min(rowCount, 8192);
+        }
     }
 
     static List<Row> build(JSONObject thread) throws Exception {
@@ -227,7 +282,7 @@ final class ChatRows {
     }
 
     static List<Row> build(JSONObject thread, History history) throws Exception {
-        List<Row> rows=new ArrayList<>();
+        ArrayList<Row> rows=new ArrayList<>();
         String chat=thread.optString("id");
         boolean terminalStatusReady=MobileState.terminalStatusReady(thread);
         boolean working=ConversationStatus.working(thread);
@@ -245,7 +300,7 @@ final class ChatRows {
             history.turns.clear();
             history = null;
         }
-        IdentityHashMap<JSONObject, List<Row>> next = history == null ? null : new IdentityHashMap<>();
+        IdentityHashMap<JSONObject, List<Row>> next = history == null ? null : history.begin();
         for(int i=0;!empty && i<turns.length();i++) {
             JSONObject turn=turns.getJSONObject(i);
             String status=turn.optString("status"), failure=turn.optString("failureReason");
@@ -256,7 +311,14 @@ final class ChatRows {
             if (stable && chat.equals(history.chat)) {
                 List<Row> cached = history.turns.get(turn);
                 if (cached != null) {
-                    rows.addAll(cached);
+                    if (i == 0) rows.ensureCapacity(history.capacityHint);
+                    // ArrayList.addAll copies each short history hit into a temporary array.
+                    int count = cached.size();
+                    if (count <= 4) {
+                        for (int j = 0; j < count; j++) rows.add(cached.get(j));
+                    } else {
+                        rows.addAll(cached);
+                    }
                     next.put(turn, cached);
                     continue;
                 }
@@ -274,7 +336,8 @@ final class ChatRows {
                 JSONObject item=timeline.getJSONObject(j);
                 String type = item.optString("type");
                 if ("message".equals(type)) {
-                    if (!item.optString("text").trim().isEmpty()) lastMessage = j;
+                    String text = item.optString("text");
+                    if (firstContent(text) < text.length()) lastMessage = j;
                     else if (item.optJSONArray("files") == null || item.optJSONArray("files").length() == 0) continue;
                 }
                 if ("reasoningSummary".equals(type) && item.optString("text").trim().isEmpty()) continue;
@@ -342,7 +405,7 @@ final class ChatRows {
                         boolean liveReply = streaming && j == lastVisible && j == lastMessage;
                         display.put("streaming",liveReply);
                         JSONArray visibleFiles=display.optJSONArray("files");
-                        if(visibleText.trim().isEmpty()&&(visibleFiles==null||visibleFiles.length()==0))continue;
+                        if(firstContent(visibleText)==visibleText.length()&&(visibleFiles==null||visibleFiles.length()==0))continue;
                         if (active && j == lastVisible && (thinking || "正在回复…".equals(label))) showActivity = false;
                         rows.add(new Row(key,display,visibleText));
                     }
@@ -376,10 +439,7 @@ final class ChatRows {
             // A subList alone would retain the whole transcript, including the live reply.
             if (stable) next.put(turn, new ArrayList<>(rows.subList(start, rows.size())));
         }
-        if (history != null) {
-            history.chat = chat;
-            history.turns = next;
-        }
+        if (history != null) history.publish(chat, next, rows.size());
         if(!working&&!lastHasNotice&&"systemError".equals(thread.optString("runtimeStatus"))){
             if(!terminalStatusReady)terminalStatusPending=true;
             else{

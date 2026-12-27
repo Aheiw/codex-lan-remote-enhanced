@@ -26,11 +26,9 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class RemoteApiUploadIntegrationTest {
-    @Test public void invalidFirstFrameDoesNotPreventResumingAndReadingTwoFramesOnOneConnection() throws Exception {
-        Path root=Files.createTempDirectory("remote-state-");
-        ExecutorService worker=Executors.newSingleThreadExecutor();
-        Path keyPath=root.resolve("test.p12");
-        try {
+    private record TestServer(SSLServerSocket socket, String pin) implements AutoCloseable {
+        static TestServer open(Path root) throws Exception {
+            Path keyPath=root.resolve("test.p12");
             createKeyStore(keyPath);
             KeyStore keys=KeyStore.getInstance("PKCS12");
             char[] password="upload-test-password".toCharArray();
@@ -40,14 +38,211 @@ public class RemoteApiUploadIntegrationTest {
             SSLContext tls=SSLContext.getInstance("TLS");
             tls.init(manager.getKeyManagers(),null,null);
             String pin=hex(MessageDigest.getInstance("SHA-256").digest(keys.getCertificate("upload-test").getEncoded()));
-            try(SSLServerSocket server=(SSLServerSocket)tls.getServerSocketFactory()
-                    .createServerSocket(0,4,java.net.InetAddress.getByName("127.0.0.1"))){
-                RemoteApi api=new RemoteApi("https://127.0.0.1:"+server.getLocalPort(),pin,"test");
+            var socket=(SSLServerSocket)tls.getServerSocketFactory().createServerSocket(0,4,java.net.InetAddress.getByName("127.0.0.1"));
+            socket.setSoTimeout(10000);
+            return new TestServer(socket,pin);
+        }
+        RemoteApi client() throws Exception {return new RemoteApi("https://127.0.0.1:"+socket.getLocalPort(),pin,"test");}
+        @Override public void close() throws java.io.IOException {socket.close();}
+    }
+
+    private static java.util.Map<String,String> headers(InputStream input) throws Exception {
+        var headers=new java.util.TreeMap<String,String>(String.CASE_INSENSITIVE_ORDER);
+        for(String line;!(line=readHttpLine(input)).isEmpty();){
+            int cut=line.indexOf(':');
+            headers.put(line.substring(0,cut),line.substring(cut+1).trim());
+        }
+        return headers;
+    }
+    private static void reply(SSLSocket socket, int code, String result) throws Exception {
+        byte[] bytes=result.getBytes(StandardCharsets.UTF_8);
+        OutputStream output=socket.getOutputStream();
+        output.write(("HTTP/1.1 "+code+" Result\r\nContent-Length: "+bytes.length+
+            "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+        output.write(bytes);
+        output.flush();
+    }
+
+    @Test public void recoveredLanRoutesCheckOnlyThePinnedSessionUnlessUnsupported() throws Exception {
+        Path root=Files.createTempDirectory("remote-route-");
+        var worker=Executors.newSingleThreadExecutor();
+        try(var server=TestServer.open(root)) {
+            var api=server.client();
+            Future<?> requests=worker.submit(()->{
+                int[] codes={200,404,200,401};
+                String[] results={"{\"authenticated\":true}","{}","{\"threads\":[]}","{}"};
+                for(int i=0;i<codes.length;i++)try(SSLSocket s=(SSLSocket)server.socket.accept()) {
+                    s.setSoTimeout(5000);
+                    InputStream in=s.getInputStream();
+                    assertTrue(readHttpLine(in).startsWith("GET /v1/"+(i==2?"threads":"session")+" HTTP/"));
+                    assertEquals("Bearer test",headers(in).get("Authorization"));
+                    reply(s,codes[i],results[i]);
+                }
+                return null;
+            });
+            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(12);
+            LanRecovery.verify(api,deadline);
+            LanRecovery.verify(api,deadline);
+            assertEquals(401,assertThrows(RemoteApi.ApiException.class,()->LanRecovery.verify(api,deadline)).status);
+            assertThrows(java.net.SocketTimeoutException.class,()->LanRecovery.verify(api,System.nanoTime()));
+            requests.get(5,TimeUnit.SECONDS);
+        }finally{
+            worker.shutdownNow();
+            Files.deleteIfExists(root.resolve("test.p12"));
+            Files.deleteIfExists(root);
+        }
+    }
+
+    @Test public void lostCommandsOnlyReadTheirOwnReceiptAndNeverRepeatWrites() throws Exception {
+        Path root=Files.createTempDirectory("remote-receipt-");
+        var worker=Executors.newSingleThreadExecutor();
+        try(var server=TestServer.open(root)) {
+            RemoteApi api=server.client();
+            var body=new JSONObject().put("op","start").put("text","test").put("threadId","chat+one");
+            String key="integration-receipt-";
+            Future<?> requests=worker.submit(()->{
+                for(int i=0;i<5;i++) {
+                    try(SSLSocket s=(SSLSocket)server.socket.accept()) {
+                        s.setSoTimeout(5000);
+                        InputStream in=s.getInputStream();
+                        assertTrue(readHttpLine(in).startsWith("POST /v1/command HTTP/"));
+                        var fields=headers(in);
+                        assertEquals(key+i,fields.get("Idempotency-Key"));
+                        assertEquals(body.toString(),new String(in.readNBytes(Integer.parseInt(fields.get("Content-Length"))),StandardCharsets.UTF_8));
+                        if(i==0)s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 30\r\nConnection: close\r\n\r\n{}".getBytes(StandardCharsets.US_ASCII));
+                        if(i==4)api.cancel();
+                    }
+                    if(i==4)break;
+                    for(int j=0;j<(i==0?4:1);j++)try(SSLSocket s=(SSLSocket)server.socket.accept()) {
+                        s.setSoTimeout(5000);
+                        InputStream in=s.getInputStream();
+                        assertTrue(readHttpLine(in).startsWith("GET /v1/command/receipt?threadId=chat%2Bone HTTP/"));
+                        var fields=headers(in);
+                        assertEquals(key+i,fields.get("Idempotency-Key"));
+                        assertEquals("Bearer test",fields.get("Authorization"));
+                        if(i==0&&j==0)reply(s,200,"{\"state\":\"comple");
+                        else if(i==0&&j<3)reply(s,200,j==1?"{\"state\":\"unknown\"}":"{\"state\":\"pending\"}");
+                        else if(i==2)reply(s,404,"{}");
+                        else if(i==3)reply(s,409,"{\"error\":\"rejected\"}");
+                        else reply(s,200,"{\"state\":\"complete\",\"id\":\""+key+"0\",\"result\":{\"ok\":true}}");
+                    }
+                }
+                server.socket.setSoTimeout(350);
+                assertThrows(java.net.SocketTimeoutException.class,server.socket::accept);
+                return null;
+            });
+            assertTrue(api.call("POST","/v1/command",body,key+0).getBoolean("ok"));
+            assertThrows(java.io.IOException.class,()->api.call("POST","/v1/command",body,key+1));
+            assertThrows(java.io.IOException.class,()->api.call("POST","/v1/command",body,key+2));
+            var error=assertThrows(RemoteApi.ApiException.class,()->api.call("POST","/v1/command",body,key+3));
+            assertEquals(409,error.status);
+            assertThrows(java.io.IOException.class,()->api.call("POST","/v1/command",body,key+4));
+            requests.get(5,TimeUnit.SECONDS);
+        }finally{
+            worker.shutdownNow();
+            Files.deleteIfExists(root.resolve("test.p12"));
+            Files.deleteIfExists(root);
+        }
+    }
+
+    @Test public void negotiatedUploadRechecksOnlyChangedOffsetsAndFallsBackOnlyOnMissingEndpoint() throws Exception {
+        Path root=Files.createTempDirectory("remote-batch-");
+        var worker=Executors.newSingleThreadExecutor();
+        int block=1048576;
+        byte[] original=new byte[2*block+73];
+        new java.util.Random(43).nextBytes(original);
+        File file=Files.write(root.resolve("input.bin"),original).toFile();
+        try(var server=TestServer.open(root)) {
+            RemoteApi api=server.client();
+            String done="{\"done\":true,\"file\":{\"id\":\"ok\"}}";
+            String start="{\"offset\":0,\"batchBytes\":2097152}";
+            int[] codes={200,409,200,200,200,409,404,200,403};
+            String[] replies={start,"{\"reason\":\"UPLOAD_OFFSET_CHANGED\"}","{\"offset\":1048576,\"batchBytes\":2097152}",done,
+                start,"{}","{}",done,"{}"};
+            Future<?> requests=worker.submit(()->{
+                for(int i=0;i<codes.length;i++)try(SSLSocket s=(SSLSocket)server.socket.accept()){
+                    s.setSoTimeout(5000);
+                    InputStream in=s.getInputStream();
+                    String request=readHttpLine(in);
+                    var fields=headers(in);
+                    if(i==1||i==3||i==5||i==7){
+                        int offset=i==3?block:0;
+                        int size=Integer.parseInt(fields.get("Content-Length"));
+                        if(i==7){
+                            assertTrue(request.startsWith("POST /v1/upload?"));
+                            assertNull(fields.get("Upload-Batch"));
+                            assertEquals(original.length,size);
+                        }else{
+                            assertTrue(request.startsWith("POST /v1/upload/chunk?"));
+                            assertEquals("1",fields.get("Upload-Batch"));
+                            assertEquals(String.valueOf(offset),fields.get("Upload-Offset"));
+                            assertEquals(Math.min(2*block,original.length-offset),size);
+                        }
+                        assertArrayEquals(java.util.Arrays.copyOfRange(original,offset,offset+size),in.readNBytes(size));
+                    }else assertTrue(request.startsWith("GET /v1/upload/chunk?"));
+                    reply(s,codes[i],replies[i]);
+                }
+                return null;
+            });
+            for(int expected:new int[]{200,409,200,403}){
+                String id=java.util.UUID.randomUUID().toString();
+                java.util.concurrent.Callable<JSONObject> submit=()->api.uploadResumable(file,"chat","input.bin","application/octet-stream",
+                    id,"",api.cancellationToken(),(bytes,retries)->assertTrue(bytes>=0 && bytes<=original.length));
+                if(expected==200)assertEquals("ok",submit.call().getString("id"));
+                else assertEquals(expected,assertThrows(RemoteApi.ApiException.class,submit::call).status);
+                assertFalse(api.hasActiveUploads());
+            }
+            requests.get(5,TimeUnit.SECONDS);
+        }finally{
+            worker.shutdownNow();
+            Files.deleteIfExists(file.toPath());
+            Files.deleteIfExists(root.resolve("test.p12"));
+            Files.deleteIfExists(root);
+        }
+    }
+
+    @Test public void mismatchedDownloadEndNeverAppendsToPartialFile() throws Exception {
+        Path root=Files.createTempDirectory("remote-range-");
+        Path file=Files.write(root.resolve("download.part"),"abc".getBytes(StandardCharsets.US_ASCII));
+        Path tag=Files.write(root.resolve("download.part.etag"),"\"tag\"".getBytes(StandardCharsets.US_ASCII));
+        var worker=Executors.newSingleThreadExecutor();
+        try(var server=TestServer.open(root)) {
+            Future<?> request=worker.submit(()->{
+                try(SSLSocket socket=(SSLSocket)server.socket.accept()) {
+                    socket.setSoTimeout(5000);
+                    InputStream in=socket.getInputStream();
+                    assertTrue(readHttpLine(in).startsWith("GET /v1/file?"));
+                    assertEquals("bytes=3-",headers(in).get("Range"));
+                    socket.getOutputStream().write(("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/9\r\n"+
+                        "ETag: \"tag\"\r\nContent-Length: 3\r\nConnection: close\r\n\r\ndef").getBytes(StandardCharsets.US_ASCII));
+                }
+                return null;
+            });
+            assertThrows(java.io.IOException.class,()->server.client().downloadTo(file.toFile(),"chat","sample"));
+            request.get(5,TimeUnit.SECONDS);
+            assertArrayEquals("abc".getBytes(StandardCharsets.US_ASCII),Files.readAllBytes(file));
+            assertFalse(Files.exists(tag));
+        } finally {
+            worker.shutdownNow();
+            Files.deleteIfExists(file);
+            Files.deleteIfExists(tag);
+            Files.deleteIfExists(root.resolve("test.p12"));
+            Files.deleteIfExists(root);
+        }
+    }
+
+    @Test public void invalidFirstFrameDoesNotPreventResumingAndReadingTwoFramesOnOneConnection() throws Exception {
+        Path root=Files.createTempDirectory("remote-state-");
+        ExecutorService worker=Executors.newSingleThreadExecutor();
+        Path keyPath=root.resolve("test.p12");
+        try(var fixture=TestServer.open(root)) {
+                SSLServerSocket server=fixture.socket;
+                RemoteApi api=fixture.client();
                 Future<?> request=worker.submit(()->{
                     for (int attempt=0;attempt<2;attempt++) try(SSLSocket socket=(SSLSocket)server.accept()){
                         socket.setSoTimeout(5000);
                         InputStream input=socket.getInputStream();
-                        assertTrue(readHttpLine(input).startsWith("GET /v1/state?delta=1&timelineReplies=1&stream=1&replyPrefixes=2&after=0 HTTP/"));
+                        assertTrue(readHttpLine(input).startsWith("GET /v1/state?delta=1&timelineReplies=1&stream=1&replyPrefixes=2&replyAppend=1&after=0 HTTP/"));
                         while(!readHttpLine(input).isEmpty()){}
                         var output=new java.io.DataOutputStream(socket.getOutputStream());
                         output.writeBytes("HTTP/1.1 200 OK\r\nContent-Type: application/x-codex-state-v1\r\nConnection: close\r\n\r\n");
@@ -77,7 +272,6 @@ public class RemoteApiUploadIntegrationTest {
                     assertEquals(2,api.readState("1",false).getInt("version"));
                 }finally{api.cancel();}
                 request.get(5,TimeUnit.SECONDS);
-            }
         }finally{
             worker.shutdownNow();
             Files.deleteIfExists(keyPath);
@@ -87,19 +281,9 @@ public class RemoteApiUploadIntegrationTest {
 
     @Test public void cancellingUnusedPairingReleasesOnlyTheNewSessionOverPinnedTls() throws Exception {
         Path root=Files.createTempDirectory("remote-pairing-");
-        try {
-            Path keyPath=root.resolve("test.p12");
-            createKeyStore(keyPath);
-            KeyStore keys=KeyStore.getInstance("PKCS12");
-            char[] password="upload-test-password".toCharArray();
-            try(InputStream input=Files.newInputStream(keyPath)){keys.load(input,password);}
-            KeyManagerFactory manager=KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-            manager.init(keys,password);
-            SSLContext tls=SSLContext.getInstance("TLS");
-            tls.init(manager.getKeyManagers(),null,null);
-            String pin=hex(MessageDigest.getInstance("SHA-256").digest(keys.getCertificate("upload-test").getEncoded()));
-            try(SSLServerSocket server=(SSLServerSocket)tls.getServerSocketFactory()
-                    .createServerSocket(0,4,java.net.InetAddress.getByName("127.0.0.1"))){
+        try(var fixture=TestServer.open(root)) {
+                SSLServerSocket server=fixture.socket;
+                String pin=fixture.pin;
                 String address="https://127.0.0.1:"+server.getLocalPort();
                 RemoteApi candidate=new RemoteApi(address,pin,null);
                 RemoteApi saved=new RemoteApi(address,pin,null);
@@ -131,7 +315,6 @@ public class RemoteApiUploadIntegrationTest {
                 }
                 server.setSoTimeout(400);
                 assertThrows(java.net.SocketTimeoutException.class,server::accept);
-            }
         }finally{
             try(var files=Files.walk(root)){for(Path file:files.sorted(Comparator.reverseOrder()).toArray(Path[]::new))Files.deleteIfExists(file);}
         }
@@ -144,20 +327,9 @@ public class RemoteApiUploadIntegrationTest {
         storeField.setAccessible(true);
         Object previous=storeField.get(null);
         DiagnosticLogStore log=new DiagnosticLogStore(root.resolve("diagnostics.log").toFile());
-        try {
-            Path keyPath=root.resolve("test.p12");
-            createKeyStore(keyPath);
-            KeyStore keys=KeyStore.getInstance("PKCS12");
-            char[] password="upload-test-password".toCharArray();
-            try(InputStream input=Files.newInputStream(keyPath)){keys.load(input,password);}
-            KeyManagerFactory manager=KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-            manager.init(keys,password);
-            SSLContext tls=SSLContext.getInstance("TLS");
-            tls.init(manager.getKeyManagers(),null,null);
-            String pin=hex(MessageDigest.getInstance("SHA-256").digest(keys.getCertificate("upload-test").getEncoded()));
+        try(var fixture=TestServer.open(root)) {
             File source=Files.write(root.resolve("source.bin"),new byte[4096]).toFile();
-            try(SSLServerSocket server=(SSLServerSocket)tls.getServerSocketFactory()
-                    .createServerSocket(0,4,java.net.InetAddress.getByName("127.0.0.1"))){
+                SSLServerSocket server=fixture.socket;
                 String done="{\"done\":true,\"file\":{\"id\":\"ok\"}}";
                 String[] replies={done,"{\"offset\":0}",null,"{\"offset\":1024}",null,done,
                     "{\"offset\":1024}",done,"{\"offset\":4096}",done};
@@ -167,28 +339,18 @@ public class RemoteApiUploadIntegrationTest {
                         socket.setSoTimeout(10000);
                         InputStream input=socket.getInputStream();
                         String request=readHttpLine(input);
-                        var headers=new java.util.TreeMap<String,String>(String.CASE_INSENSITIVE_ORDER);
-                        for(String line;!(line=readHttpLine(input)).isEmpty();){
-                            int cut=line.indexOf(':');
-                            headers.put(line.substring(0,cut),line.substring(cut+1).trim());
-                        }
+                        var headers=headers(input);
                         if(postOffsets[i]<0)assertTrue(request.startsWith("GET "));
                         else{
                             assertTrue(request.startsWith("POST "));
                             assertEquals(String.valueOf(postOffsets[i]),headers.get("Upload-Offset"));
                             assertEquals(4096-postOffsets[i],input.readNBytes(Integer.parseInt(headers.get("Content-Length"))).length);
                         }
-                        byte[] body=(replies[i]==null?"{}":replies[i]).getBytes(StandardCharsets.UTF_8);
-                        int code=replies[i]==null?503:200;
-                        OutputStream output=socket.getOutputStream();
-                        output.write(("HTTP/1.1 "+code+" Result\r\nContent-Length: "+body.length+
-                            "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
-                        output.write(body);
-                        output.flush();
+                        reply(socket,replies[i]==null?503:200,replies[i]==null?"{}":replies[i]);
                     }
                     return null;
                 });
-                RemoteApi api=new RemoteApi("https://127.0.0.1:"+server.getLocalPort(),pin,"test");
+                RemoteApi api=fixture.client();
                 storeField.set(null,log);
                 int[] expectedCounts={0,1,2,2};
                 for(int i=0;i<expectedCounts.length;i++){
@@ -209,7 +371,6 @@ public class RemoteApiUploadIntegrationTest {
                     if(i==2)assertTrue(samples.get(1).matches("(?s).*bytes=3072 .*retries=0 resumed=true.*"));
                 }
                 requests.get(5,TimeUnit.SECONDS);
-            }
         }finally{
             worker.shutdownNow();
             var writer=Diagnostics.class.getDeclaredField("WRITER");

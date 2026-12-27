@@ -4,6 +4,8 @@ import org.json.JSONObject;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /** Only Codex LAN discovery beacons. Broadcasts never contain pairing data. */
 final class LanDiscovery {
@@ -24,10 +26,15 @@ final class LanDiscovery {
             return false;
         }
     }
-    static List<JSONObject> find(android.content.Context context, String expectedFingerprint) throws Exception {
+    static List<JSONObject> find(android.content.Context context) throws Exception {
+        List<JSONObject> results=new ArrayList<>();
+        listen(context, null, results::add);
+        return results;
+    }
+    static void listen(android.content.Context context, String expectedFingerprint, Consumer<JSONObject> onFound) throws Exception {
         String nonce=UUID.randomUUID().toString().replace("-", "");
         byte[] query=new JSONObject().put("type","codex-lan-discover").put("nonce",nonce).toString().getBytes(StandardCharsets.UTF_8);
-        Map<String,JSONObject> found=new LinkedHashMap<>();
+        Set<String> found=new HashSet<>();
         try(DatagramSocket socket=new DatagramSocket()) {
             // Prefer the physical network even when an in-app tunnel is still up.
             android.net.ConnectivityManager manager=context.getSystemService(android.net.ConnectivityManager.class);
@@ -38,28 +45,34 @@ final class LanDiscovery {
                     try {network.bindSocket(socket);break;} catch(java.io.IOException unavailable) { /* network changed */ }
                 }
             }
-            socket.setBroadcast(true); socket.setSoTimeout(400);
+            socket.setBroadcast(true);
             Set<InetAddress> targets=new HashSet<>(); targets.add(InetAddress.getByName("255.255.255.255"));
             Enumeration<NetworkInterface> interfaces=NetworkInterface.getNetworkInterfaces();
             while(interfaces!=null && interfaces.hasMoreElements()) {
                 NetworkInterface network=interfaces.nextElement(); if(!network.isUp() || network.isLoopback())continue;
                 for(InterfaceAddress row:network.getInterfaceAddresses()) if(row.getBroadcast()!=null && privateIp(row.getAddress().getHostAddress()))targets.add(row.getBroadcast());
             }
-            long end=System.currentTimeMillis()+3500, nextSend=0;
-            while(System.currentTimeMillis()<end && !Thread.currentThread().isInterrupted()) {
-                if(System.currentTimeMillis()>=nextSend){for(InetAddress target:targets)try{socket.send(new DatagramPacket(query,query.length,target,19443));}catch(Exception ignored){}nextSend=System.currentTimeMillis()+1000;}
-                DatagramPacket packet=new DatagramPacket(new byte[2048],2048);
+            DatagramPacket packet=new DatagramPacket(new byte[2048],2048);
+            long start=System.nanoTime(), nextSend=0;
+            while(!Thread.currentThread().isInterrupted()) {
+                long elapsed=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-start);
+                if(elapsed>=3500)break;
+                if(elapsed>=nextSend){
+                    for(InetAddress target:targets)try{socket.send(new DatagramPacket(query,query.length,target,19443));}catch(Exception ignored){}
+                    nextSend=elapsed+1000;
+                }
+                socket.setSoTimeout((int)Math.min(400,Math.min(3500,nextSend)-elapsed));
+                packet.setLength(packet.getData().length);
                 try{socket.receive(packet);}catch(SocketTimeoutException timeout){continue;}
                 try {
                     JSONObject value=new JSONObject(new String(packet.getData(),0,packet.getLength(),StandardCharsets.UTF_8));
                     if(!validReply(value,nonce,packet.getAddress().getHostAddress()))continue;
                     if(expectedFingerprint!=null && !expectedFingerprint.equals(value.optString("fingerprint")))continue;
-                    found.put(value.getString("address"),value);
+                    if(found.add(value.getString("address")))onFound.accept(value);
                     if(found.size()>=32)break;
                 } catch(Exception ignored){}
             }
         }
-        return new ArrayList<>(found.values());
     }
     static RemoteApi candidate(String value) throws Exception {
         return candidate(value, 5000);

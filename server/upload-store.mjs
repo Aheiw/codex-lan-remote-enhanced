@@ -7,6 +7,33 @@ import { verifyComputerFolder } from './computer-files.mjs';
 const fail=(status,message)=>Object.assign(Error(message),{status});
 const MAX_ACTIVE_UPLOADS=2;
 const MAX_WAITING_UPLOADS=8;
+const CHUNK = 1024 * 1024, MAX_BATCH = 32 * CHUNK;
+
+async function metadataAt(file) {
+  try { return JSON.parse(await readFile(file, 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+
+// A batch uses one buffer. Never publish its last block until the HTTP body ends cleanly.
+async function readBlocks(stream, length, authorized, checkpoint) {
+  const block = Buffer.allocUnsafe(Math.min(CHUNK, length));
+  let received = 0, used = 0;
+  for await (const bytes of stream) {
+    if (!authorized()) throw fail(401,'设备授权已撤销');
+    if (received + bytes.length > length) throw fail(413, '分片过大');
+    for (let pos = 0; pos < bytes.length;) {
+      const n = Math.min(bytes.length - pos, block.length - used);
+      block.set(bytes.subarray(pos, pos + n), used);
+      used += n; pos += n; received += n;
+      if (used === block.length && received < length) {
+        await checkpoint(block);
+        used = 0;
+      }
+    }
+  }
+  if (received !== length) throw fail(400, '分片不完整');
+  return block.subarray(0, used);
+}
 async function fileKind(name,partial){
   const prefix=await open(partial,'r');
   let magic=Buffer.alloc(16);
@@ -24,6 +51,7 @@ export function safeFilename(value){
   return !name||/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(name)||/^(?:metadata\.json(?:\.tmp)?|content\.partial)$/i.test(name)?'file_'+name:name;
 }
 export class UploadStore {
+  #checkpoints = new Map();
   constructor(root){this.root=path.resolve(root);this.records=new Map();this.inflight=new Set();this.activeUploads=0;this.uploadWaiters=[];this.used=0;this.ready=this.load();}
   async load(){
     await mkdir(this.root,{recursive:true,mode:0o700});
@@ -154,52 +182,54 @@ export class UploadStore {
       finally{operation.release();stream.removeListener?.('aborted',onAborted);stream.removeListener?.('close',onClose);}
     }
   }
-  async chunk(stream,{session,threadId,name,mime,key,total,digest,offset,length,authorized=()=>true}){
+  async chunk(stream,{session,threadId,name,mime,key,total,digest,offset,length,batch=false,authorized=()=>true}){
     await this.ready;
     if(!/^[a-zA-Z0-9-]{16,80}$/.test(key||''))throw fail(400,'缺少有效上传编号');
     if(!authorized())throw fail(401,'设备授权已撤销');
     name=safeFilename(name); mime=String(mime||'application/octet-stream').slice(0,160);
     if (!stream) {
       const id=createHash('sha256').update(JSON.stringify([session,threadId,key])).digest('hex');
+      if (this.#checkpoints.has(id)) await this.#checkpoints.get(id);
+      const metadata=this.records.has(id) ? null : await metadataAt(path.join(this.root,id,'metadata.json'));
+      if(!authorized())throw fail(401,'设备授权已撤销');
       const value=this.records.get(id);
       if (value) return {done:true,offset:value.size,digest:value.digest,file:this.public(value)};
-      const metadata=JSON.parse(await readFile(path.join(this.root,id,'metadata.json'),'utf8').catch(()=>null)||'null');
-      return {done:false,offset:Number(metadata?.received||0),digest:metadata?.digest,file:null};
+      return {done:false,offset:Number(metadata?.received||0),digest:metadata?.digest,file:null,
+        batchBytes:metadata?.ranges?.length ? CHUNK : MAX_BATCH};
     }
     if (!Number.isSafeInteger(total) || total < 0) throw fail(400,'上传总大小无效');
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > total) throw fail(400,'上传偏移无效');
     if (!/^[a-f0-9]{64}$/i.test(digest)) throw fail(400,'上传校验值无效');
-    if(!Number.isSafeInteger(length)||length<0||length>1048576||offset+length>total||(!length&&total))throw fail(400,'分片长度无效');
-    // Receive bounded chunks in parallel. Serialize only the per-file commit.
+    if(!Number.isSafeInteger(length)||length<0||length>(batch?MAX_BATCH:CHUNK)||length>total-offset||(!length&&total))throw fail(400,'分片长度无效');
+    // Legacy chunks can arrive out of order. Sequential batches hold a single slot including checkpoints.
     const aborted=new AbortController(), onAborted=()=>aborted.abort();
     stream.once?.('aborted',onAborted);
     if(stream.aborted)onAborted();
-    let release;
-    const data=Buffer.alloc(length);
+    let operation, data;
     try{
-      release=await this.#acquireUploadSlot(aborted.signal);
-      let count=0;
-      for await(const chunk of stream){
-        if(count+chunk.length>length)throw fail(413,'分片过大');
-        data.set(chunk,count);count+=chunk.length;
+      if (!batch) {
+        const release=await this.#acquireUploadSlot(aborted.signal);
+        try { data=await readBlocks(stream,length,authorized); } finally { release(); }
       }
-      if(count!==length)throw fail(400,'分片不完整');
-    }finally{release?.();stream.removeListener?.('aborted',onAborted);}
-    const operation=await this.#begin(session,threadId,key,aborted.signal);
+      operation=await this.#begin(session,threadId,key,aborted.signal);
+    }finally{stream.removeListener?.('aborted',onAborted);}
     const {id}=operation, directory=path.join(this.root,id), partial=path.join(directory,'content.partial'), metadataPath=path.join(directory,'metadata.json');
-    let handle;
+    let handle, uncheckpointed=false;
     try {
       if (!authorized()) throw fail(401,'设备授权已撤销');
       await mkdir(directory,{recursive:true,mode:0o700});
       const prior=this.records.get(id);
       if (prior) {
         if (prior.name!==name||prior.mime!==mime||prior.size!==total||prior.digest!==digest) throw fail(409,'上传编号已被另一文件使用');
+        if (batch) for await (const _ of stream) if (!authorized()) throw fail(401,'设备授权已撤销');
         return {done:true,offset:prior.size,file:this.public(prior)};
       }
-      const old=JSON.parse(await readFile(metadataPath,'utf8').catch(()=>null)||'null');
+      const old=await metadataAt(metadataPath);
       if (old && (old.name!==name||old.mime!==mime||old.total!==total||old.digest!==(digest||''))) throw fail(409,'上传编号已被另一文件使用');
       let received=old?.received||0;
-      if(offset>received+4*1048576)throw fail(409,'分片距离过远');
+      if(batch && (offset!==received || old?.ranges?.length))
+        throw Object.assign(fail(409,'上传断点已变化，请重新查询'),{reason:'UPLOAD_OFFSET_CHANGED'});
+      if(offset>received+4*CHUNK)throw fail(409,'分片距离过远');
       const ranges=[...(old?.ranges||[]),[offset,offset+length]].sort((a,b)=>a[0]-b[0]);
       const pending=[];
       for(const [start,end] of ranges){
@@ -209,17 +239,47 @@ export class UploadStore {
       }
       if(pending.length>16)throw fail(409,'分片过多，请从断点继续');
       handle=await open(partial, old ? 'r+' : 'w', 0o600);
-      let pos=0;
-      while(pos<length)pos+=(await handle.write(data,pos,length-pos,offset+pos)).bytesWritten;
+      uncheckpointed=!old;
+      const createdAt=old?.createdAt||Date.now();
+      const save = async (received, ranges) => {
+        await writeFile(metadataPath+'.tmp',JSON.stringify({id,session,threadId,name,mime,total,digest,received,ranges,updatedAt:Date.now(),createdAt,committed:false}),{mode:0o600});
+        if(!authorized())throw fail(401,'设备授权已撤销');
+        await rename(metadataPath+'.tmp',metadataPath);
+        uncheckpointed=false;
+      };
+      let position = offset;
+      const write = async block => {
+        for(let pos=0;pos<block.length;) {
+          const {bytesWritten}=await handle.write(block,pos,block.length-pos,position);
+          if (!bytesWritten) throw fail(507, '电脑无法继续写入');
+          pos+=bytesWritten; position+=bytesWritten;
+        }
+      };
+      if (batch) {
+        // The file write owns the buffer. Metadata uses only the offset, so receive the next
+        // block while its predecessor's atomic rename completes. Never queue more than one.
+        let checkpoint;
+        try {
+          data=await readBlocks(stream,length,authorized,async block => {
+            await write(block);
+            await checkpoint;
+            checkpoint=save(position, []);
+            checkpoint.catch(()=>{}); // Observed by the next block or the final drain below.
+            this.#checkpoints.set(id,checkpoint);
+          });
+        } finally {
+          try { await checkpoint; } finally { this.#checkpoints.delete(id); }
+        }
+      }
+      await write(data);
       await handle.close();handle=null;
       if(!authorized())throw fail(401,'设备授权已撤销');
       if (received<total) {
-        await writeFile(metadataPath+'.tmp',JSON.stringify({id,session,threadId,name,mime,total,digest,received,ranges:pending,updatedAt:Date.now(),createdAt:old?.createdAt||Date.now(),committed:false}),{mode:0o600});
-        await rename(metadataPath+'.tmp',metadataPath);
+        await save(received,pending);
         return {done:false,offset:received,file:null};
       }
       const hash=createHash('sha256'), input=await open(partial,'r');
-      try { for await (const data of input.createReadStream()) hash.update(data); } finally { await input.close(); }
+      try { for await (const data of input.createReadStream({highWaterMark:256*1024})) hash.update(data); } finally { await input.close(); }
       const actual=hash.digest('hex');
       if (actual!==digest.toLowerCase()) {
         await rm(directory,{recursive:true,force:true});
@@ -228,16 +288,21 @@ export class UploadStore {
       if(!authorized())throw fail(401,'设备授权已撤销');
       const value={id,name,size:total,mime,digest:actual,session,threadId,kind:await fileKind(name,partial),createdAt:Date.now(),committed:false,path:path.join(directory,name)};
       await writeFile(metadataPath+'.tmp',JSON.stringify(value),{mode:0o600});
+      if(!authorized())throw fail(401,'设备授权已撤销');
       await rename(partial,value.path);
       try{await rename(metadataPath+'.tmp',metadataPath);}
       catch(error){await rename(value.path,partial);throw error;}
+      uncheckpointed=false;
       this.records.set(id,value); this.used+=total; registerUploadedFile(value);
       return {done:true,offset:total,file:this.public(value)};
     } catch(error){
       if(error.code==='ENOSPC'||error.code==='EDQUOT')throw fail(507,'电脑磁盘空间不足，请释放空间后重试');
       throw error;
     } finally {
-      try { if(handle) await handle.close(); }
+      try {
+        if(handle) await handle.close();
+        if(uncheckpointed) await rm(directory,{recursive:true,force:true});
+      }
       finally { operation.release(); }
     }
   }

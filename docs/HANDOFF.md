@@ -4,7 +4,9 @@
 
 ## 版本对账
 
-`fix/upload-connections-resumable` 分支的 Android 与桌面插件均为 `0.5.0-render.76`。Android 包名仍为 `dev.codexlan.remote.render`，versionCode `107`。本次包含此前的预览、历史附件与模型目录修复，以及会话快照、增量传输和手机端缓存优化。新协议按客户端请求协商，旧端仍可接收完整回复。见[基准和限制](SYNC-BENCHMARK.md)。分支推送不发布 GitHub Release，个人完整版不随源码上传。
+`v0.5.0-render.77` 公开预发布仅提供 ARM64 轻量 APK、Windows x64 插件 ZIP 和 `SHA256SUMS.txt`。轻量包不内置皎月连 APK 或个人 LiveSync 指纹。本版与 GitHub 现有 render.25、render.46 标准 APK 的签名均不同，不能直接覆盖这两个公开包。历史记录中的校验值不代表当前下载资产。
+
+`fix/upload-connections-resumable` 分支的 Android 与桌面插件均为 `0.5.0-render.77`。Android 包名仍为 `dev.codexlan.remote.render`，versionCode `108`。智能线路优先局域网、备用 EasyTier，皎月连仍为手动。新增连接质量面板，优化断流恢复、增量回复、历史缓存和操作记录分组。HTTPS 批量附件上传保留旧端回退。见[同步基准](SYNC-BENCHMARK.md)、[回复与界面基准](LIVE-BENCHMARK.md)和[附件传输基准](TRANSFER-BENCHMARK.md)。分支推送不发布 GitHub Release，个人完整版不随源码上传。
 
 ### 以往版本
 

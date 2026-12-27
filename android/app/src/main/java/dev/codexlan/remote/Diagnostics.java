@@ -35,6 +35,7 @@ final class Diagnostics {
     private static final Object STATE_LOCK = new Object();
     private static final Map<String, String> LAST_STATES = new HashMap<>();
     private static final DiagnosticPhaseSampler PHASE_SAMPLER = new DiagnosticPhaseSampler();
+    private static final ConnectionQuality QUALITY = new ConnectionQuality(android.os.SystemClock::elapsedRealtime);
     private static final AtomicLong writeFailures = new AtomicLong();
     private static volatile DiagnosticLogStore store;
     private static boolean installed;
@@ -87,6 +88,7 @@ final class Diagnostics {
     }
 
     static void recordEvent(String event) {
+        if ("sync.stream_resume".equals(event)) recordReconnect();
         DiagnosticLogStore current = store;
         if (current != null) enqueueRecord(current.noteEvent(event));
     }
@@ -96,6 +98,7 @@ final class Diagnostics {
         if (current == null) return;
         String record;
         synchronized (STATE_LOCK) {
+            if ("sync".equals(domain) || "network".equals(domain)) QUALITY.state(domain, state);
             if (state != null && state.equals(LAST_STATES.get(domain))) return;
             record = current.noteState(domain, state);
             if (record == null) return;
@@ -114,13 +117,48 @@ final class Diagnostics {
     static void recordRequest(String method, String path, String stage, int status, String outcome, long durationMillis) {
         DiagnosticLogStore current = store;
         if (current == null) return;
-        enqueueRecord(current.noteRequest(method,path,stage,status,outcome,durationMillis));
+        String route = DiagnosticLogStore.safeRequestPath(path);
+        if (route == null) return;
+        // Observe fast successful operations too, without adding them to the disk log.
+        if ("POST".equals(method)) QUALITY.request(method, route, stage, status, outcome, durationMillis);
+        enqueueRecord(current.noteRequest(method, route, stage, status, outcome, durationMillis));
     }
 
     static void recordUpload(long total, long initialOffset, long elapsedNanos, int retries) {
+        QUALITY.transfer(true, total, initialOffset, elapsedNanos, retries);
         DiagnosticLogStore current = store;
         if (current != null) enqueueRecord(current.noteUpload(total, initialOffset,
             TimeUnit.NANOSECONDS.toMillis(elapsedNanos), retries));
+    }
+
+    static void recordDownload(long total, long initialOffset, long elapsedNanos) {
+        QUALITY.transfer(false, total, initialOffset, elapsedNanos, 0);
+    }
+
+    static void recordSyncHeartbeat() { QUALITY.heartbeat(); }
+
+    static void recordSyncFrame(boolean streaming, String kind) { QUALITY.frame(streaming, kind); }
+
+    static void recordSyncFailure(Exception error) {
+        ConnectionQuality.Failure reason;
+        if (error instanceof RemoteApi.ApiException http) reason = ConnectionQuality.Failure.http(http.status);
+        else if (error instanceof MobileState.SnapshotRequired) reason = ConnectionQuality.Failure.SNAPSHOT;
+        else if (error instanceof org.json.JSONException) reason = ConnectionQuality.Failure.FORMAT;
+        else reason = ConnectionQuality.Failure.transport(error);
+        QUALITY.failed(reason);
+    }
+
+    static void recordReconnect() { QUALITY.reconnect(); }
+
+    static ConnectionQuality.Snapshot connectionQuality(boolean connected) { return QUALITY.snapshot(connected); }
+
+    static void resetConnectionQuality() {
+        synchronized (STATE_LOCK) {
+            QUALITY.reset();
+            LAST_STATES.remove("network");
+            LAST_STATES.remove("tunnel");
+            LAST_STATES.remove("sync");
+        }
     }
 
     static String summary(Context context){
@@ -129,7 +167,7 @@ final class Diagnostics {
         String state;
         synchronized(STATE_LOCK){state=LAST_STATES.toString();}
         return "Codex LAN "+version+" · Android "+Build.VERSION.RELEASE+"\n"+
-            NetworkSettings.preferences(context).getString("networkMode","lan")+" "+state+"\n"+
+            state+"\n"+
             "Obsidian "+LiveSyncBridge.summary()+"\n"+(store==null?"":store.recentTransferSummary());
     }
     static void share(Activity activity,ChatFiles files){

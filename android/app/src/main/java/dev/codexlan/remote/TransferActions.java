@@ -11,6 +11,23 @@ import org.json.JSONArray;
 public final class TransferActions extends BroadcastReceiver {
     private static final String CHANNEL="file-transfers";
     private static final Map<String,Task> tasks=new ConcurrentHashMap<>();
+    // Main thread only. A delayed retry and a confirmed reconnect share one attempt.
+    static final class Retry {
+        private Runnable pending;
+        Runnable schedule(Runnable action) {
+            return pending = new Runnable() {
+                @Override public void run() {
+                    if (pending != this) return;
+                    pending = null;
+                    action.run();
+                }
+            };
+        }
+        void clear() { pending = null; }
+        void connected(String expected, String computer) {
+            if (pending != null && computer.equals(expected)) pending.run();
+        }
+    }
     static void clearStale(Context context){
         NotificationManager manager=context.getSystemService(NotificationManager.class);
         for(var entry:manager.getActiveNotifications()){
@@ -50,7 +67,7 @@ public final class TransferActions extends BroadcastReceiver {
         }
         synchronized boolean progress(long bytes,long total,int retries){
             long now=SystemClock.elapsedRealtime();
-            if(paused||now-last<300&&bytes!=total)return false;
+            if(paused||!InteractionPriority.progressDue(now-last,bytes==total))return false;
             if(started==0||bytes<baseline){started=now;baseline=bytes;}
             last=now;
             long speed=(bytes-baseline)*1000/Math.max(1,now-started);

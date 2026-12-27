@@ -1,7 +1,7 @@
 import https from 'node:https';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
-import { mobileStateWindow,prioritizeThreads } from './state-sync.mjs';
+import { compactLiveReply, mobileStateWindow, prioritizeThreads } from './state-sync.mjs';
 import { chatFiles, fileReference, findChatFile, openChatFile, htmlAsset } from './chat-files.mjs';
 import { ComputerFiles } from './computer-files.mjs';
 import { pipeline } from 'node:stream/promises';
@@ -95,13 +95,17 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       }
     }
   };
-  const runIdempotent = (key, payloadHash, execute) => {
-    const current = now();
-    let operation = idempotency.get(key);
+  const lookupOperation = (key, current) => {
+    const operation = idempotency.get(key);
     if (operation && operation.settled && current - operation.settledAt >= idempotencyTtlMs) {
       idempotency.delete(key);
-      operation = undefined;
+      return undefined;
     }
+    return operation;
+  };
+  const runIdempotent = (key, payloadHash, execute, commandThread) => {
+    const current = now();
+    const operation = lookupOperation(key, current);
     if (operation) {
       if (operation.payloadHash !== payloadHash) throw fail(409, '操作编号已被其他请求使用');
       idempotency.delete(key);
@@ -110,7 +114,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
     }
     pruneIdempotency(current);
     if (idempotency.size >= maxIdempotencyEntries) throw fail(429, '并发操作过多，请稍后重试');
-    const entry = { payloadHash, settled: false, settledAt: 0, promise: null };
+    const entry = { payloadHash, commandThread, settled: false, settledAt: 0, promise: null };
     let pending;
     try { pending = Promise.resolve(execute()); }
     catch (error) { pending = Promise.reject(error); }
@@ -133,18 +137,46 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
   };
   let version = 0, fileReads = 0, historyReads = 0;
   const waiters = new Set();
-  let publishTimer, pendingUrgent = false;
-  // Full mobile snapshots are coalesced; never resend the last 50 turns per token.
-  const changed = (urgent = false) => {
-    if (publishTimer && (pendingUrgent || urgent !== true)) return;
-    if (publishTimer) clearTimeout(publishTimer);
-    pendingUrgent = urgent === true;
-    publishTimer = setTimeout(() => {
-      publishTimer = null; pendingUrgent = false; version++;
+  let publishTimer, replyTimer, lastReplyAt = -Infinity, dirty = false, pendingUrgent = false;
+  const replying = new Set();
+  // Fast readers can advance before the next regular batch. Other streams and long
+  // polls catch up from their own baseline, without repeating the same version.
+  function publish(fast = false) {
+    clearTimeout(replyTimer);
+    replyTimer = null;
+    if (dirty) version++;
+    dirty = false;
+    if (!fast) {
+      publishTimer = null;
+      pendingUrgent = false;
       for (const wake of [...waiters]) wake();
-      for (const stream of streams.values()) stream.send();
-    }, urgent === true ? 0 : 250);
-    publishTimer.unref();
+    }
+    if (replying.size) lastReplyAt = performance.now();
+    for (const stream of streams.values()) {
+      if (stream.version === version) continue;
+      if (fast && (!stream.fastReplies || stream.backlogged || !replying.has(stream.threadId))) continue;
+      stream.send();
+    }
+    replying.clear();
+  }
+  const changed = (urgent = false, replyThread) => {
+    dirty = true;
+    if (pendingUrgent) return;
+    if (urgent === true) {
+      pendingUrgent = true;
+      clearTimeout(publishTimer);
+      clearTimeout(replyTimer);
+      publishTimer = setTimeout(publish, 0).unref();
+      return;
+    }
+    publishTimer ??= setTimeout(publish, 250).unref();
+    if (!replyThread) return;
+    for (const stream of streams.values()) {
+      if (!stream.fastReplies || stream.threadId !== replyThread || stream.backlogged) continue;
+      replying.add(replyThread);
+      replyTimer ??= setTimeout(publish, Math.max(0, lastReplyAt + 95 - performance.now()), true).unref();
+      break;
+    }
   };
   bridge.on('changed', changed);
   const server = https.createServer(listenerOptions, async (request, response) => {
@@ -227,7 +259,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         if (chunked) {
           const result = await uploadStore.chunk(request.method==='GET'?null:request, {...options, total:Number(request.headers['upload-length']),
             digest:request.headers['upload-sha256'], offset:request.method==='POST'?Number(request.headers['upload-offset']):null,
-            length:Number(request.headers['content-length'])});
+            batch:request.headers['upload-batch']==='1', length:Number(request.headers['content-length'])});
           reply(response,200,result);
         } else reply(response,200,{file:await uploadStore.receive(request,options)});
         return;
@@ -291,7 +323,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
             response.writeHead(resume?206:200,{'content-type':'application/octet-stream','cache-control':'no-store','x-content-type-options':'nosniff','content-length':size-start,
               etag,'accept-ranges':'bytes',...(resume?{'content-range':`bytes ${start}-${size-1}/${size}`}:{})});
             if(size===0)response.end();
-            else await pipeline(handle.createReadStream({autoClose:false,start,end:size-1}),response);
+            else await pipeline(handle.createReadStream({autoClose:false,start,end:size-1,highWaterMark:Math.min(size-start,256*1024)}),response);
             return;
           }finally{await handle.close();}
         }finally{fileReads--;}
@@ -481,16 +513,32 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         if (url.searchParams.get('stream') === '1' && url.searchParams.get('delta') === '1') {
           const replyPrefixes = url.searchParams.get('replyPrefixes');
           const prefixMin = replyPrefixes === '2' ? 4096 : replyPrefixes === '1' ? 8192 : 0;
+          const fastReplies = timelineReplies && replyPrefixes === '2' && url.searchParams.get('replyAppend') === '1';
+          let appendBase, metadataDigest;
           streams.get(sessionHash)?.stop();
           const requestedAfter = url.searchParams.get('after') || '';
-          const cached = syncWindows.get(sessionHash);
-          const seeded = cached && String(cached.version) === requestedAfter ? cached : undefined;
           const stream = streamState(response, previous => {
             const threads = prioritizeThreads(bridge.snapshot(), selections.get(sessionHash));
-            const baseline = previous || seeded;
-            const result = mobileStateWindow(threads, baseline, version, String(baseline?.version), timelineReplies, prefixMin);
-            syncWindows.set(sessionHash, result.baseline);
-            return { baseline: result.baseline, payload: { version, desktopVersion, deviceId, connectionAddresses, networkPath: networkPathProvider() || {}, ...result.payload } };
+            const threadId = threads[0]?.id;
+            stream.threadId = threadId;
+            stream.version = version;
+            const cached = syncWindows.get(sessionHash);
+            const sameWindow = cached && cached.threadId === threadId && cached.timelineReplies === timelineReplies
+              && cached.prefixMin === prefixMin;
+            // A write can be cut mid-frame. Keep just the preceding stream digest, never
+            // a chain of snapshots. Only the phone knows which version it actually merged.
+            const after = previous ? String(previous.version) : requestedAfter;
+            const baseline = previous || (sameWindow && cached.prior && String(cached.prior.version) === after
+              ? cached.prior : cached?.latest);
+            const result = mobileStateWindow(threads, baseline, version, after, timelineReplies, prefixMin);
+            if (fastReplies) appendBase = compactLiveReply(threads[0], result.payload, appendBase);
+            const prior = sameWindow && previous === cached.latest ? previous : undefined;
+            syncWindows.set(sessionHash, {latest:result.baseline, prior, threadId, timelineReplies, prefixMin});
+            const metadata = {desktopVersion, deviceId, connectionAddresses, networkPath: networkPathProvider() || {}};
+            const digest = fastReplies ? hash(JSON.stringify(metadata)) : undefined;
+            const unchanged = result.payload.threads[0]?.replyAppend && metadataDigest === digest;
+            metadataDigest = digest;
+            return { baseline: result.baseline, payload: { version, ...(!unchanged && metadata), ...result.payload } };
           }, () => {
             const device = sessions.get(sessionHash);
             if (!device) return false;
@@ -498,6 +546,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
             return true;
           }, () => streams.delete(sessionHash));
           stream.listener = request.socket.server;
+          stream.fastReplies = fastReplies;
           streams.set(sessionHash, stream);
           stream.send();
           return;
@@ -511,10 +560,26 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         }
         if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
         if (url.searchParams.get('delta') === '1') {
-          const result = mobileStateWindow(prioritizeThreads(bridge.snapshot(),selections.get(sessionHash)), syncWindows.get(sessionHash), version, url.searchParams.get('after'), timelineReplies);
-          syncWindows.set(sessionHash, result.baseline);
+          const result = mobileStateWindow(prioritizeThreads(bridge.snapshot(),selections.get(sessionHash)), syncWindows.get(sessionHash)?.latest, version, url.searchParams.get('after'), timelineReplies);
+          syncWindows.set(sessionHash, {latest:result.baseline});
           reply(response, 200, { version, desktopVersion, deviceId, connectionAddresses, networkPath: networkPathProvider() || {}, ...result.payload });
         } else reply(response, 200, { version, desktopVersion, deviceId, connectionAddresses, networkPath: networkPathProvider() || {}, threads: prioritizeThreads(bridge.snapshot(),selections.get(sessionHash)) });
+        return;
+      }
+      // A lost response is not permission to run a command again, even after a restart or eviction.
+      if (request.method === 'GET' && url.pathname === '/v1/command/receipt') {
+        const id = request.headers['idempotency-key'];
+        const threadId = url.searchParams.get('threadId');
+        if (!/^[a-zA-Z0-9-]{16,80}$/.test(id || '') || !threadId) throw fail(400, '缺少操作编号或聊天');
+        if (!hasThread(threadId)) throw fail(403, '聊天不在授权范围内');
+        const entry = lookupOperation(`${sessionHash}:${id}`, now());
+        if (entry?.commandThread !== threadId) { reply(response, 200, { state: 'unknown' }); return; }
+        if (!entry.settled) { reply(response, 200, { state: 'pending' }); return; }
+        let result;
+        try { result = await entry.promise; }
+        catch (error) { throw fail(error.status || 409, error.message); }
+        if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
+        reply(response, 200, { state: 'complete', id, result });
         return;
       }
       if (request.method === 'POST' && url.pathname === '/v1/command') {
@@ -560,7 +625,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
             });
             locks.set(input.threadId, queued);
             return queued;
-          });
+          }, input.threadId);
           reply(response, 200, result);
         }
         catch (error) { throw fail(error.status || 409, error.message); }
@@ -569,11 +634,13 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       throw fail(404, '接口不存在');
     } catch (error) {
       if(request.url.startsWith('/v1/upload')) server.emit('uploadFailure',{at:new Date().toISOString(),stage:request.method==='GET'?'resume':request.url.startsWith('/v1/upload/chunk')?'chunk':'upload',status:error.status||500});
-      if(response.headersSent){response.destroy(error);return;}reply(response, error.status || 500, { error: error.status ? error.message : '服务请求失败' });
+      if(response.headersSent){response.destroy(error);return;}
+      reply(response, error.status || 500, { error: error.status ? error.message : '服务请求失败',
+        ...(error.reason==='UPLOAD_OFFSET_CHANGED' ? {reason:error.reason} : {}) });
     }
   });
   manageStreams(server);
-  server.on('close', () => { clearTimeout(publishTimer); bridge.off('changed', changed); for (const wake of [...waiters]) wake(); });
+  server.on('close', () => { clearTimeout(publishTimer); clearTimeout(replyTimer); bridge.off('changed', changed); for (const wake of [...waiters]) wake(); });
   return {
     createListener() { return manageStreams(https.createServer(listenerOptions, server.listeners('request')[0])); },
     server,

@@ -146,6 +146,28 @@ test('only negotiated snapshots omit exactly duplicated timeline replies', async
   assert.deepEqual(await read(''), turns);
 });
 
+async function openStateStream(listener, path, headers) {
+  const req = https.get({hostname:'127.0.0.1',port:listener.address().port,path,ca:certificate.toString(),headers});
+  const [res] = await once(req,'response');
+  assert.equal(res.headers['content-type'],'application/x-codex-state-v1');
+  const input = res[Symbol.asyncIterator]();
+  let buffer = Buffer.alloc(0);
+  async function read() {
+    for (;;) {
+      while (buffer.length < 4 || buffer.length < buffer.readUInt32BE()+4) {
+        const next = await input.next();
+        assert.ok(!next.done, 'incomplete state frame');
+        buffer = Buffer.concat([buffer,next.value]);
+      }
+      const end = 4 + buffer.readUInt32BE();
+      const data = buffer.subarray(4,end);
+      buffer = buffer.subarray(end);
+      if (data.length) return JSON.parse(gunzipSync(data));
+    }
+  }
+  return {read, res};
+}
+
 test('paired stream on secondary listener sends ordered updates and closes on revocation', {timeout:5000}, async t => {
   const f = await fixture(t);
   const path = '/v1/state?delta=1&timelineReplies=1&stream=1&replyPrefixes=1';
@@ -154,21 +176,7 @@ test('paired stream on secondary listener sends ordered updates and closes on re
   listener.listen(0,'127.0.0.1');
   await once(listener,'listening');
   t.after(() => { listener.closeAllConnections(); listener.close(); });
-  const req = https.get({hostname:'127.0.0.1',port:listener.address().port,path,ca:certificate.toString(),
-    headers:{authorization:'Bearer '+await f.pair()}});
-  const [res] = await once(req,'response');
-  assert.equal(res.headers['content-type'],'application/x-codex-state-v1');
-  const input = res[Symbol.asyncIterator]();
-  let buffer = Buffer.alloc(0);
-  async function read() {
-    while (buffer.length < 4 || buffer.length < buffer.readUInt32BE()+4) {
-      buffer = Buffer.concat([buffer,(await input.next()).value]);
-    }
-    const end = 4 + buffer.readUInt32BE();
-    const value = JSON.parse(gunzipSync(buffer.subarray(4,end)));
-    buffer = buffer.subarray(end);
-    return value;
-  }
+  const {read,res} = await openStateStream(listener,path,{authorization:'Bearer '+await f.pair()});
   const first = await read();
   assert.equal(first.sync,'full');
   let text = 'a'.repeat(8192) + 'reply';
@@ -191,6 +199,99 @@ test('paired stream on secondary listener sends ordered updates and closes on re
   await closed;
 });
 
+test('live appends require opt-in, stable metadata and a verified prefix on the same connection', {timeout:10000}, async t => {
+  const f = await fixture(t);
+  const headers = {authorization:'Bearer '+await f.pair()};
+  const path = '/v1/state?delta=1&stream=1&timelineReplies=1&replyPrefixes=2';
+  let revision = 0, text = '甲'.repeat(4095), file = [], writable = true;
+  f.bridge.snapshot = () => [{id:'allowed-chat',ready:true,historyReady:true,revision,writable,activeTurnId:'t',turns:[
+    {id:'t',status:'inProgress',agentMessages:[text],timeline:[{type:'message',id:'m',text,files:file}]},
+  ]}];
+  for (const fast of [false,true]) {
+    const url = path + (fast ? '&replyAppend=1' : '');
+    const {read,res} = await openStateStream(f.gateway.server,url,headers);
+    let base = await read();
+    assert.ok(base.threads[0].turns);
+    async function update(next) {
+      text = next;
+      revision++;
+      f.bridge.emit('changed',true,'allowed-chat');
+      const frame = await read();
+      assert.equal(frame.baseVersion,base.version);
+      base = frame;
+      return frame.threads[0];
+    }
+    const prefix = text;
+    const first = await update(text+'\u{20000}');
+    if (fast) {
+      assert.deepEqual(first.replyAppend,{turn:'t',id:'m',base:revision-1,length:prefix.length,
+        sha256:createHash('sha256').update(prefix).digest('hex'),text:'\u{20000}'});
+      assert.equal(first.turns,undefined);
+      assert.equal(base.connectionAddresses,undefined);
+    } else assert.ok(first.turns);
+    writable = !writable;
+    assert.equal((await update(text+'w')).writable,writable);
+    file = [{id:String(revision)}];
+    assert.deepEqual((await update(text+'f')).turns[0].timeline[0].files,file);
+    assert.ok((await update('changed'+text)).turns);
+    assert.ok((await update(text+'z'.repeat(4097))).turns);
+    const last = await update(text+'end');
+    assert.equal(!!last.replyAppend,fast);
+    res.destroy();
+    text += 'missed';
+    revision++;
+    const retry = await openStateStream(f.gateway.server,url+'&after='+base.version,headers);
+    const resumed = await retry.read();
+    assert.ok(resumed.threads[0].turns);
+    retry.res.destroy();
+    text = '乙'.repeat(4095);
+  }
+});
+
+test('only the same stream format, device and chat can repair one lost update', {timeout:10000}, async t => {
+  const f = await fixture(t);
+  const headers = {authorization:'Bearer '+await f.pair()};
+  const other = {authorization:'Bearer '+await f.pair()};
+  const path = '/v1/state?delta=1&stream=1&timelineReplies=1&replyPrefixes=2';
+  let chat = 'allowed-chat', text = 'initial';
+  f.bridge.snapshot = () => [{id:chat, tasks:{version:'plan'}, turns:[{id:'history',input:'stable'},{id:'latest',input:text}]}];
+  for (const scenario of ['missed','older','format','chat']) {
+    const stream = await openStateStream(f.gateway.server,path,headers);
+    const base = await stream.read();
+    assert.equal(base.sync,'full');
+    // The phone has applied only `base`, even though the gateway has already sent more.
+    for (let i=0;i<(scenario==='older'?2:1);i++) {
+      text = `${scenario}-${i}`;
+      f.bridge.emit('changed',true);
+      assert.equal((await stream.read()).threads[0].turns[0].input,text);
+    }
+    stream.res.destroy();
+    const resumed = path + `&after=${base.version}`;
+    if (scenario==='missed') {
+      const separate = await openStateStream(f.gateway.server,resumed,other);
+      assert.equal((await separate.read()).sync,'full');
+      separate.res.destroy();
+    }
+    if (scenario==='chat') chat='replacement';
+    const retry = await openStateStream(f.gateway.server,scenario==='format' ? resumed.replace('replyPrefixes=2','replyPrefixes=1') : resumed,headers);
+    const result = await retry.read();
+    retry.res.destroy();
+    const row = result.threads[0];
+    assert.equal(row.id,chat);
+    assert.equal(row.turns.at(-1).input,text);
+    if (scenario==='missed') {
+      assert.equal(result.sync,'delta');
+      assert.equal(result.baseVersion,base.version);
+      assert.deepEqual(row.turns,[{id:'latest',input:text}]);
+      assert.equal(row.tasksUnchanged,true);
+    } else {
+      assert.equal(result.sync,'full');
+      assert.equal(row.turns.length,2);
+      assert.equal(row.tasks.version,'plan');
+    }
+  }
+});
+
 test('reconnecting at version zero resumes tasks and a stale version gets a full repair',async t=>{
   const f=await fixture(t);
   let text;
@@ -201,19 +302,8 @@ test('reconnecting at version zero resumes tasks and a stale version gets a full
   assert.equal(first.data.version,0);
   async function resume(after,option=''){
     const closed = new Promise(resolve => f.gateway.server.once('request', (_,response) => response.once('close',resolve)));
-    const req=https.get({hostname:'127.0.0.1',port:f.gateway.server.address().port,
-      path:`/v1/state?delta=1&stream=1&after=${after}${option}`,ca:certificate.toString(),headers});
-    const [res]=await once(req,'response');
-    let buffer=Buffer.alloc(0);
-    try {
-      for await(const chunk of res){
-        buffer=Buffer.concat([buffer,chunk]);
-        if(buffer.length>=4&&buffer.length>=4+buffer.readUInt32BE()){
-          return JSON.parse(gunzipSync(buffer.subarray(4,4+buffer.readUInt32BE())));
-        }
-      }
-      assert.fail('no reconnect frame');
-    } finally { res.destroy(); await closed; }
+    const {read,res}=await openStateStream(f.gateway.server,`/v1/state?delta=1&stream=1&after=${after}${option}`,headers);
+    try { return await read(); } finally { res.destroy(); await closed; }
   }
   const resumed=await resume(first.data.version);
   assert.equal(resumed.sync,'delta');
@@ -237,6 +327,43 @@ test('reconnecting at version zero resumes tasks and a stale version gets a full
   }
 });
 
+test('fast replies only advance the watching phone; other readers catch up once', t => {
+  const bridge = new FakeBridge();
+  const tokens = ['a','b','c'].map(c => c.repeat(64));
+  const devices = tokens.map(token => ({tokenHash:createHash('sha256').update(token).digest('hex')}));
+  const {server} = createGateway({bridge,devices});
+  t.after(() => server.close());
+  t.mock.timers.enable({apis:['setTimeout']});
+  const [fast,legacy,slow] = tokens.map((token,index) => {
+    const response = new EventEmitter(), frames = [];
+    response.writeHead = status => assert.equal(status,200);
+    response.destroy = () => {};
+    response.write = frame => { frames.push(JSON.parse(gunzipSync(frame.subarray(4)))); return index!==2 || frames.length>1; };
+    t.after(() => response.emit('close'));
+    server.emit('request',{method:'GET',socket:{server,setTimeout(){}},headers:{authorization:'Bearer '+token},
+      url:'/v1/state?delta=1&stream=1&timelineReplies=1&replyPrefixes=2'+(index===1?'':'&replyAppend=1')},response);
+    return {frames,response};
+  });
+  const counts = () => [fast,legacy,slow].map(x => x.frames.length);
+  assert.deepEqual(counts(),[1,1,1]);
+  bridge.emit('changed',false,'allowed-chat');
+  t.mock.timers.tick(1);
+  assert.deepEqual(counts(),[2,1,1]);
+  slow.response.emit('drain');
+  assert.deepEqual(counts(),[2,1,1]);
+  t.mock.timers.tick(250);
+  assert.deepEqual(counts(),[2,2,2]);
+  assert.equal(legacy.frames[1].version,fast.frames[1].version);
+  bridge.emit('changed',false,'other-chat');
+  t.mock.timers.tick(100);
+  assert.deepEqual(counts(),[2,2,2]);
+  bridge.emit('changed',true);
+  t.mock.timers.tick(1);
+  assert.deepEqual(counts(),[3,3,3]);
+  t.mock.timers.tick(250);
+  assert.deepEqual(counts(),[3,3,3]);
+});
+
 test('a slow reader receives a single catch-up frame and idle heartbeat', {timeout:2000}, async t => {
   const res = new EventEmitter(), frames = [];
   res.writeHead = res.destroy = () => {};
@@ -246,6 +373,7 @@ test('a slow reader receives a single catch-up frame and idle heartbeat', {timeo
   t.after(stream.stop);
   for (;version<=20; version++) stream.send();
   assert.equal(frames.length,1);
+  assert.equal(stream.backlogged,true);
   res.emit('drain');
   assert.deepEqual(JSON.parse(gunzipSync(frames[1].subarray(4))),{base:1,version:21});
   await once(res,'written');
@@ -348,6 +476,26 @@ test('account quota is available only to paired clients',async t=>{
   const token=await f.pair();const response=await f.request('GET','/v1/usage',undefined,{authorization:'Bearer '+token});
   assert.equal(response.status,200);assert.equal(response.data.primary.remainingPercent,60);
 });
+test('an authenticated idle connection can be reused but must pass authorization on every request',async t=>{
+  const f=await fixture(t), token=await f.pair();
+  const agent=new https.Agent({keepAlive:true,maxSockets:1,ca:certificate.toString()});
+  t.after(()=>agent.destroy());
+  const get=async path=>{
+    const req=https.get({hostname:'127.0.0.1',port:f.gateway.server.address().port,path,agent,
+      headers:{authorization:'Bearer '+token}});
+    const [res]=await once(req,'response');
+    res.resume();
+    await once(res,'end');
+    return {status:res.statusCode,headers:res.headers,reused:req.reusedSocket};
+  };
+  const first=await get('/v1/session');
+  assert.equal(first.status,200);
+  assert.equal((await get('/v1/session')).reused,true);
+  await f.gateway.revokeDevice(f.gateway.listDevices()[0].id);
+  const denied=await get('/v1/session');
+  assert.equal(denied.reused,true);
+  assert.equal(denied.status,401);
+});
 async function fixture(t, options = {}) {
   const bridge = new FakeBridge(); const saved = [];
   const gateway = createGateway({ tls, bridge, deviceId: 'test-device', pairingCode: 'test-pairing-code', saveDevices: async value => saved.push(structuredClone(value)), ...options });
@@ -372,11 +520,11 @@ async function fixture(t, options = {}) {
   return { bridge, saved, gateway, request, pair };
 }
 
-function openUploadStream(f, key, size) {
+function openUploadStream(f, key, size, path='/v1/upload?threadId=allowed-chat&name=stream.bin', headers={}) {
   const request = https.request({
     hostname: '127.0.0.1',
     port: f.gateway.server.address().port,
-    path: '/v1/upload?threadId=allowed-chat&name=stream.bin',
+    path,
     method: 'POST',
     checkServerIdentity: () => undefined,
     ca: certificate.toString(),
@@ -385,6 +533,7 @@ function openUploadStream(f, key, size) {
       'content-type': 'application/octet-stream',
       'content-length': size,
       'idempotency-key': key.id,
+      ...headers,
     },
   });
   const response = new Promise((resolve, reject) => {
@@ -449,6 +598,34 @@ test('chunk status, retry after restart, out of order delivery and completion re
   assert.deepEqual((await send(0)).data.file,result.data.file);
   assert.deepEqual((await status()).file,result.data.file);
   assert.deepEqual(await readFile(join(root,result.data.file.id,'chunks.bin')),payload);
+});
+test('negotiated batch recovers an actual dropped TLS body from its durable offset',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'gateway-batch-'));t.after(()=>rm(root,{recursive:true,force:true}));
+  const store=new UploadStore(root), f=await fixture(t,{uploadStore:store});
+  const token=await f.pair(), id='batch-connection-00001', size=1048576;
+  const route='/v1/upload/chunk?threadId=allowed-chat&name=large.bin&key='+id;
+  const payload=Buffer.concat([Buffer.alloc(size,42),Buffer.alloc(size+61,87)]);
+  const headers={authorization:'Bearer '+token,'content-type':'application/octet-stream','upload-length':payload.length,
+    'upload-sha256':createHash('sha256').update(payload).digest('hex'),'upload-offset':0};
+  const status=async()=> (await f.request('GET',route,undefined,headers)).data;
+  assert.equal((await status()).batchBytes,32*size);
+  assert.equal((await f.request('POST',route,payload,headers)).status,400);
+  headers['upload-batch']='1';
+  const lost=openUploadStream(f,{token,id},payload.length,route,headers);
+  const stopped=assert.rejects(lost.response);
+  lost.request.write(payload.subarray(0,size+73));
+  try {
+    for(let i=0;i<100 && (await status()).offset!==size;i++)await delay(10);
+    assert.equal((await status()).offset,size);
+  } finally {lost.request.destroy();await stopped;}
+  await waitForUploadState(store,()=>!store.activeUploads && !store.inflight.size);
+  const stale=await f.request('POST',route,payload.subarray(0,32),headers);
+  assert.equal(stale.status,409);
+  assert.equal(stale.data.reason,'UPLOAD_OFFSET_CHANGED');
+  const sent=await f.request('POST',route,payload.subarray(size),{...headers,'upload-offset':size});
+  assert.equal(sent.data.done,true);
+  assert.deepEqual(await readFile(join(root,sent.data.file.id,'large.bin')),payload);
+  assert.equal(store.records.size,1);
 });
 test('uploads require session and chat authorization and resolve server-owned paths before commands',async t=>{
   const root=await mkdtemp(join(tmpdir(),'gateway-uploads-'));t.after(()=>rm(root,{recursive:true,force:true}));
@@ -766,6 +943,36 @@ test('duplicate and concurrent command retries execute once; changed payload can
   assert.equal(f.bridge.count, 1);
 });
 
+test('receipt lookup is read-only, scoped, and distinguishes pending, complete and expired actions', async t => {
+  let clock = 1000;
+  const f = await fixture(t, { idempotencyTtlMs: 5000, now: () => clock });
+  const key = 'receipt-key-00000001';
+  const headers = { authorization: 'Bearer ' + await f.pair(), 'idempotency-key': key };
+  const other = { ...headers, authorization: 'Bearer ' + await f.pair() };
+  const receipt = (auth = headers, thread = 'allowed-chat') =>
+    f.request('GET', '/v1/command/receipt?threadId=' + thread, undefined, auth);
+  assert.equal((await receipt({})).status, 401);
+  assert.equal((await receipt({authorization:headers.authorization})).status, 400);
+  assert.equal((await receipt()).data.state, 'unknown');
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  f.bridge.command = () => { f.bridge.count++; started.resolve(); return finish.promise; };
+  const post = f.request('POST', '/v1/command', {threadId:'allowed-chat',op:'steer',text:'test'}, headers);
+  await started.promise;
+  try { assert.equal((await receipt()).data.state, 'pending'); }
+  finally { finish.resolve({ accepted: true, messageId: 'expected' }); }
+  const actual = await post;
+  assert.deepEqual((await receipt()).data, {state:'complete',id:key,result:actual.data});
+  assert.deepEqual((await receipt(other)).data, {state:'unknown'});
+  assert.equal((await receipt(headers, 'not-authorized')).status, 403);
+  f.bridge.hasThread = () => true;
+  assert.deepEqual((await receipt(headers, 'different')).data, {state:'unknown'});
+  clock += 5000;
+  assert.deepEqual((await receipt()).data, {state:'unknown'});
+  await f.request('DELETE', '/v1/session', undefined, headers);
+  assert.equal((await receipt()).status, 401);
+  assert.equal(f.bridge.count, 1);
+});
+
 test('uncertain failures are cached and never replayed automatically', async t => {
   const f = await fixture(t); const token = await f.pair();
   f.bridge.command = async () => { f.bridge.count++; throw new Error('uncertain transport timeout'); };
@@ -773,6 +980,7 @@ test('uncertain failures are cached and never replayed automatically', async t =
   const command = { threadId: 'allowed-chat', op: 'start', text: 'hello' };
   assert.equal((await f.request('POST', '/v1/command', command, headers)).status, 409);
   assert.equal((await f.request('POST', '/v1/command', command, headers)).status, 409);
+  assert.equal((await f.request('GET', '/v1/command/receipt?threadId=allowed-chat', undefined, headers)).status, 409);
   assert.equal(f.bridge.count, 1);
 });
 

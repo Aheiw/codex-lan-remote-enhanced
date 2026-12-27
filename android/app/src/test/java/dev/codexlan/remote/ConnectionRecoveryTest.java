@@ -187,6 +187,27 @@ public class ConnectionRecoveryTest {
         assertFalse(ReconnectPolicy.confirmSilently(new javax.net.ssl.SSLPeerUnverifiedException("wrong host"), 1, true));
     }
 
+    @Test public void commandTransportErrorsAreUncertainButRefusalAndValidationAreNot() {
+        assertTrue(ConnectionFailure.commandUnconfirmed(new java.io.IOException("unexpected end of stream")));
+        assertTrue(ConnectionFailure.commandUnconfirmed(new RemoteApi.ApiException(409,"unexpected end of stream")));
+        assertTrue(ConnectionFailure.commandUnconfirmed(new RemoteApi.ApiException(504,"timeout")));
+        assertFalse(ConnectionFailure.commandUnconfirmed(new RemoteApi.NotSent(new java.net.ConnectException())));
+        assertFalse(ConnectionFailure.commandUnconfirmed(new RemoteApi.ApiException(409,"invalid message")));
+        assertFalse(ConnectionFailure.commandUnconfirmed(new RemoteApi.ApiException(403,"denied")));
+        assertFalse(ConnectionFailure.commandUnconfirmed(new javax.net.ssl.SSLPeerUnverifiedException("wrong host")));
+    }
+
+    @Test public void resumeOnlyAnEstablishedTransportLossOutsideCooldown() {
+        assertTrue(ReconnectPolicy.resumeStream(new java.io.EOFException(),100,0));
+        assertTrue(ReconnectPolicy.resumeStream(new java.io.IOException("unexpected end of stream"),100,100));
+        assertTrue(ReconnectPolicy.resumeStream(new java.net.SocketTimeoutException(),101,100));
+        assertFalse(ReconnectPolicy.resumeStream(new java.net.SocketException(),99,100));
+        assertFalse(ReconnectPolicy.resumeStream(new java.io.IOException("invalid frame"),100,0));
+        assertFalse(ReconnectPolicy.resumeStream(new RemoteApi.ApiException(401,"denied"),100,0));
+        assertFalse(ReconnectPolicy.resumeStream(new javax.net.ssl.SSLPeerUnverifiedException("wrong certificate"),100,0));
+        assertFalse(ReconnectPolicy.resumeStream(new MobileState.SnapshotRequired("stale"),100,0));
+    }
+
     @Test public void foregroundRetryIsImmediateThenBacksOffAndHonorsRateLimits() {
         long[] delays = {0, 1000, 3000, 8000, 15000, 30000, 30000};
         for (int i = 0; i < delays.length; i++) {
@@ -200,6 +221,15 @@ public class ConnectionRecoveryTest {
         assertFalse(ReconnectPolicy.shouldWakePoll(false, 3999, 1000));
         assertTrue(ReconnectPolicy.shouldWakePoll(false, 4000, 1000));
         assertTrue(ReconnectPolicy.shouldWakePoll(true, 1001, 1000));
+    }
+
+    @Test public void longOutageAllowsThrottledLanRecoveryOnlyWhileVisible() {
+        assertFalse(ReconnectPolicy.shouldFindLan(1,true,40000,0));
+        assertTrue(ReconnectPolicy.shouldFindLan(2,false,40000,0));
+        assertFalse(ReconnectPolicy.shouldFindLan(3,true,40001,40000));
+        assertFalse(ReconnectPolicy.shouldFindLan(9,false,70000,40000));
+        assertFalse(ReconnectPolicy.shouldFindLan(9,true,69999,40000));
+        assertTrue(ReconnectPolicy.shouldFindLan(9,true,70000,40000));
     }
 
     @Test public void tunnelRequiresTwoFailuresOnTheSameRoute() {
@@ -235,6 +265,11 @@ public class ConnectionRecoveryTest {
     }
 
     @Test public void onlyTransientFailuresRetryWithoutUserIntervention() {
+        assertTrue(ReconnectPolicy.retryUpload(new java.io.EOFException()));
+        assertTrue(ReconnectPolicy.retryUpload(new RemoteApi.ApiException(429,"busy")));
+        assertFalse(ReconnectPolicy.retryUpload(new RemoteApi.ApiException(507,"disk full")));
+        assertFalse(ReconnectPolicy.retryUpload(new java.io.FileNotFoundException()));
+        assertFalse(ReconnectPolicy.retryUpload(new javax.net.ssl.SSLHandshakeException("invalid certificate")));
         assertTrue(ReconnectPolicy.retryAfterCooldown(new java.net.ConnectException()));
         assertTrue(ReconnectPolicy.retryAfterCooldown(new RemoteApi.ApiException(503, "offline")));
         assertTrue(ReconnectPolicy.retryAfterCooldown(new RemoteApi.ApiException(429, "busy")));

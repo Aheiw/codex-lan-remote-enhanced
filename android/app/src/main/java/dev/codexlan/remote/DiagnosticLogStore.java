@@ -35,6 +35,7 @@ final class DiagnosticLogStore {
         "sync.foreground",
         "sync.confirm",
         "sync.stream_open",
+        "sync.stream_resume",
         "sync.stream_fallback",
         "sync.snapshot_required",
         "sync.tunnel_kept",
@@ -98,6 +99,7 @@ final class DiagnosticLogStore {
         "/v1/threads/archive",
         "/v1/threads/delete",
         "/v1/command",
+        "/v1/command/receipt",
         "/v1/usage",
         "/v1/file",
         "/v1/upload",
@@ -482,7 +484,7 @@ final class DiagnosticLogStore {
                 return Arrays.asList(
                     "waiting_catalog", "waiting_chat", "locating_chat", "subscribing",
                     "waiting_snapshot", "syncing_history", "waiting_live", "retrying", "bridge_retry",
-                    "disconnected", "ready", "offline", "failed"
+                    "disconnected", "ready", "ready_history_pending", "offline", "failed"
                 ).contains(state);
             case "task":
                 return Arrays.asList(

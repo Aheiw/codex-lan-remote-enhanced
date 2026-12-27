@@ -515,7 +515,7 @@ export class ModernDesktopClient extends EventEmitter {
     if(this.closed)return;
     try{
       const batch=await this.http('/events?after='+this.cursor);this.cursor=batch.cursor;
-      const transitions = new Set();
+      const transitions = new Set(), replies = new Set();
       for(const event of batch.events||[]){
         // The bridge assigns a monotonic sequence to every native event. A
         // repeated page (or a duplicated row in a recovered batch) must not
@@ -534,10 +534,18 @@ export class ModernDesktopClient extends EventEmitter {
         }
         if(this.applyWatchedEvent(id,state,event)){
           const type = event.params.item?.type;
-          if ((event.method === 'item/started' || event.method === 'item/completed') &&
+          if (event.method === 'item/agentMessage/delta') replies.add(id);
+          if (event.method === 'turn/completed' || (event.method === 'item/completed' && type === 'agentMessage') ||
+              (event.method === 'item/started' || event.method === 'item/completed') &&
               ['commandExecution','fileChange','imageView','contextCompaction'].includes(type)) transitions.add(id);
           this.dirty.add(id);
         }
+      }
+      // A native poll already batches tokens. Leave the final pacing to the phone stream.
+      for (const id of replies) {
+        if (transitions.has(id)) continue;
+        this.dirty.delete(id);
+        this.publish(id);
       }
       for (const id of transitions) {
         this.dirty.delete(id);

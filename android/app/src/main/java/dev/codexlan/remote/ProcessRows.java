@@ -7,48 +7,82 @@ import org.json.JSONObject;
 
 /** Group adjacent work between visible messages, keeping individual rows virtualized. */
 final class ProcessRows {
-    private static boolean step(ChatRows.Row row) {
-        return "summaries".equals(row.type) || "tool".equals(row.type) || "contextCompaction".equals(row.type);
+    // Manual choices for an in-progress block expire once the next body arrives.
+    private static String suffix(boolean current) {
+        return current ? ":current" : ":past";
+    }
+
+    // Keep the reuse criteria on the derived rows, without retaining the block's steps.
+    static final class Header extends ChatRows.Row {
+        final int count, tools, failed;
+        final boolean current, thinking;
+
+        Header(String key, int count, boolean current, int tools, int failed, boolean thinking) throws Exception {
+            super(key + suffix(current), "process", new JSONObject().put("count", count).put("current", current)
+                .put("tools", tools).put("failed", failed).put("thinking", thinking));
+            this.count = count;
+            this.current = current;
+            this.tools = tools;
+            this.failed = failed;
+            this.thinking = thinking;
+        }
+    }
+
+    static final class Summary extends ChatRows.Row {
+        final boolean open, current;
+
+        Summary(ChatRows.Row source, boolean open, boolean current) throws Exception {
+            super(source.key, source.type, MobileState.copyFields(source.data)
+                .put("defaultOpen", open).put("choiceKey", source.key + suffix(current)));
+            this.open = open;
+            this.current = current;
+        }
+    }
+
+    private static boolean plainBody(ChatRows.Row row) {
+        return "user".equals(row.type) || "message".equals(row.type);
+    }
+
+    private static int findLastBody(List<ChatRows.Row> rows, int from) {
+        for (int i = rows.size() - 1; i >= from; i--) {
+            ChatRows.Row row = rows.get(i);
+            if ("message".equals(row.type) || "user".equals(row.type) && !row.data.has("queuedId")) return i;
+        }
+        return -1;
     }
 
     static List<ChatRows.Row> prepare(List<ChatRows.Row> rows) throws Exception {
-        List<ChatRows.Row> result = new ArrayList<>(rows.size());
+        int size = rows.size(), start = 0;
+        while (start < size && plainBody(rows.get(start))) start++;
+        if (start == size) return new ArrayList<>(rows);
+        List<ChatRows.Row> result = null;
         int lastBody = -1;
-        for (int i = rows.size() - 1; i >= 0; i--) {
-            String type = rows.get(i).type;
-            if ("message".equals(type) || "user".equals(type) && !rows.get(i).data.has("queuedId")) {
-                lastBody = i;
-                break;
-            }
-        }
-        for (int start = 0; start < rows.size();) {
-            ChatRows.Row first = rows.get(start);
-            if (!step(first)) {
-                if (!"question".equals(first.type)) result.add(first);
-                start++;
-                continue;
-            }
+        do {
             int end = start, tools = 0, failed = 0, lastSummary = -1;
-            while (end < rows.size() && step(rows.get(end))) {
+            while (end < size) {
                 ChatRows.Row row = rows.get(end);
                 if ("summaries".equals(row.type)) lastSummary = end;
                 else if ("tool".equals(row.type)) {
                     tools++;
                     if ("failed".equals(row.data.optString("status")) || row.data.optInt("exitCode") != 0) failed++;
-                }
+                } else if (!"contextCompaction".equals(row.type)) break;
                 end++;
             }
+            if (result == null) {
+                // After the first tool block, each extra header needs a separator and at least one step.
+                int headers = tools == 0 ? 0 : 1 + (size - end) / 2;
+                result = new ArrayList<>(size + Math.min(headers, Integer.MAX_VALUE - size));
+                for (int i = 0; i < start; i++) result.add(rows.get(i));
+                lastBody = findLastBody(rows, end);
+            }
             boolean current = start > lastBody;
-            // Manual choices for an in-progress block expire once the next body arrives.
-            String suffix = current ? ":current" : ":past";
             if (tools > 0) {
                 // A block can span turns; the first row alone does not identify its tail.
-                JSONObject old = first.processHeader == null ? null : first.processHeader.data;
-                if (old == null || old.optInt("count") != end - start || old.optBoolean("current") != current
-                    || old.optInt("tools") != tools || old.optInt("failed") != failed || old.optBoolean("thinking") != (lastSummary >= 0)) {
-                    JSONObject data = new JSONObject().put("count", end - start).put("current", current)
-                        .put("tools", tools).put("failed", failed).put("thinking", lastSummary >= 0);
-                    first.processHeader = new ChatRows.Row(first.key + suffix, "process", data);
+                ChatRows.Row first = rows.get(start);
+                Header old = first.processHeader;
+                if (old == null || old.count != end - start || old.current != current
+                    || old.tools != tools || old.failed != failed || old.thinking != (lastSummary >= 0)) {
+                    first.processHeader = new Header(first.key, end - start, current, tools, failed, lastSummary >= 0);
                 }
                 result.add(first.processHeader);
             }
@@ -56,22 +90,27 @@ final class ProcessRows {
                 ChatRows.Row row = rows.get(i);
                 if ("summaries".equals(row.type)) {
                     boolean open = i == lastSummary && (current || tools > 0);
-                    JSONObject old = row.preparedSummary == null ? null : row.preparedSummary.data;
-                    if (old == null || old.optBoolean("defaultOpen") != open || !old.optString("choiceKey").endsWith(suffix)) {
-                        JSONObject data = MobileState.copyFields(row.data).put("defaultOpen", open).put("choiceKey", row.key + suffix);
-                        row.preparedSummary = new ChatRows.Row(row.key, row.type, data);
+                    Summary old = row.preparedSummary;
+                    if (old == null || old.open != open || old.current != current) {
+                        row.preparedSummary = new Summary(row, open, current);
                     }
                     row = row.preparedSummary;
                 }
                 result.add(row);
             }
             start = end;
-        }
+            if (start < size) {
+                ChatRows.Row separator = rows.get(start++);
+                if (!"question".equals(separator.type)) result.add(separator);
+                while (start < size && plainBody(rows.get(start))) result.add(rows.get(start++));
+            }
+        } while (start < size);
         return result;
     }
 
     static boolean expanded(ChatRows.Row row, Map<String,Boolean> choices) {
-        return choices.getOrDefault(row.key, row.data.optBoolean("current"));
+        boolean current = row instanceof Header header ? header.current : row.data.optBoolean("current");
+        return choices.getOrDefault(row.key, current);
     }
 
     static List<ChatRows.Row> visible(List<ChatRows.Row> rows, Map<String,Boolean> choices) {
@@ -80,10 +119,15 @@ final class ProcessRows {
             ChatRows.Row row = rows.get(i);
             result.add(row);
             if (!"process".equals(row.type)) continue;
-            int count = row.data.optInt("count");
+            int count = row instanceof Header header ? header.count : row.data.optInt("count");
             if (expanded(row, choices)) {
-                result.addAll(rows.subList(i + 1, i + count + 1));
-                if (count >= 5) result.add(new ChatRows.Row(row.key + ":end", "processEnd", row.data));
+                if (count >= 5) {
+                    result.addAll(rows.subList(i + 1, i + count + 1));
+                    result.add(row.processEnd());
+                } else {
+                    // Avoid a temporary slice and copy for short groups on the UI thread.
+                    for (int j = 1; j <= count; j++) result.add(rows.get(i + j));
+                }
             }
             i += count;
         }

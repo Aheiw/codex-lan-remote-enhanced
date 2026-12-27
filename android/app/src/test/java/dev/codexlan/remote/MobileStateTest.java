@@ -135,6 +135,63 @@ public class MobileStateTest {
         assertEquals(50, MobileState.merge(previous, delta).getJSONArray("threads").getJSONObject(0).getJSONArray("turns").length());
     }
 
+    @Test public void mixedDeltaOnlyKeepsLiveFieldsFromArrivingRows() throws Exception {
+        JSONArray cached = new JSONArray(), updates = new JSONArray();
+        for (String id : new String[]{"aligned", "omitted", "moved"}) {
+            cached.put(new JSONObject().put("id", id).put("ready", true).put("writable", true)
+                .put("approvals", new JSONArray().put("old")).put("questions", new JSONArray().put("old"))
+                .put("tasks", new JSONObject().put("version", id))
+                .put("turns", new JSONArray().put(new JSONObject().put("id", "turn-" + id))));
+        }
+        for (String id : new String[]{"aligned", "moved"}) {
+            updates.put(new JSONObject().put("id", id).put("historyReady", true).put("metadataOnly", true)
+                .put("turns", new JSONArray()).put("questions", new JSONArray().put("new-" + id)));
+        }
+        JSONObject previous = new JSONObject().put("version", 1).put("threads", cached);
+        JSONObject delta = new JSONObject().put("sync", "delta").put("baseVersion", 1).put("version", 2).put("threads", updates);
+        String before = previous.toString(), wire = delta.toString();
+        JSONArray merged = MobileState.merge(previous, delta).getJSONArray("threads");
+        assertEquals(3, merged.length());
+        for (int i = 0; i < merged.length(); i++) {
+            JSONObject old = cached.getJSONObject(i), row = merged.getJSONObject(i);
+            String id = old.getString("id");
+            assertNotSame(old, row);
+            assertEquals(id, row.getString("id"));
+            assertSame(old.getJSONArray("turns"), row.getJSONArray("turns"));
+            assertEquals(id, row.getJSONObject("tasks").getString("version"));
+            if (id.equals("omitted")) {
+                assertFalse(row.getBoolean("ready"));
+                assertEquals(0, row.getJSONArray("approvals").length());
+                assertEquals(0, row.getJSONArray("questions").length());
+            } else {
+                assertFalse(row.has("ready"));
+                assertFalse(row.has("writable"));
+                assertFalse(row.has("approvals"));
+                assertEquals("new-" + id, row.getJSONArray("questions").getString(0));
+            }
+        }
+        assertEquals(before, previous.toString());
+        assertEquals(wire, delta.toString());
+    }
+
+    @Test public void alignedMetadataStillCombinesDuplicateCacheRowsAndBoundsHistory() throws Exception {
+        JSONArray turns = new JSONArray();
+        for (int i = 0; i < 51; i++) turns.put(new JSONObject().put("id", "t" + i));
+        JSONObject first = new JSONObject().put("id", "chat").put("turns", turns);
+        JSONObject last = new JSONObject().put("id", "chat").put("turns", new JSONArray().put(new JSONObject().put("id", "tail")));
+        JSONObject previous = new JSONObject().put("version", 1).put("threads", new JSONArray().put(first).put(last));
+        JSONObject row = new JSONObject().put("id", "chat").put("metadataOnly", true).put("historyReady", true).put("turns", new JSONArray());
+        JSONObject delta = new JSONObject().put("sync", "delta").put("baseVersion", 1).put("version", 2)
+            .put("threads", new JSONArray().put(row));
+        JSONArray merged = MobileState.merge(previous, delta).getJSONArray("threads");
+        assertEquals(1, merged.length());
+        JSONArray history = merged.getJSONObject(0).getJSONArray("turns");
+        assertEquals(50, history.length());
+        assertEquals("t2", history.getJSONObject(0).getString("id"));
+        assertEquals("tail", history.getJSONObject(49).getString("id"));
+        assertEquals(51, turns.length());
+    }
+
     @Test public void repeatedToolTypesKeepFifoAndLeftoversKeepGlobalOrder() throws Exception {
         JSONArray tools = new JSONArray();
         for (String kind : new String[]{"a","b","a","c","b","a"})
@@ -783,6 +840,24 @@ public class MobileStateTest {
         assertEquals("已经解锁",ChatRows.navigationText(item));
         assertEquals("hello",ChatRows.navigationText(new JSONObject().put("text","<in-app-browser-context>metadata</in-app-browser-context>\n## My request:\nhello")));
     }
+    @Test public void quickNavigationFoldsWhitespaceBeforeClippingTheLabel() throws Exception {
+        for (int length : new int[]{0, 1, 117, 118, 119, 120, 121}) {
+            for (String suffix : new String[]{"", "   \n  tail", "\r\n \t  tail", " \u00A0  tail", "\uD83D\uDE80", "  x\n".repeat(350)}) {
+                String raw = " \t" + "x".repeat(length) + suffix + " \n\t";
+                String folded = raw.replace('\n', ' ').replaceAll(" {2,}", " ").trim();
+                assertEquals(folded.substring(0, Math.min(120, folded.length())),
+                    ChatRows.navigationText(new JSONObject().put("text", raw)));
+            }
+        }
+    }
+    @Test public void quickNavigationStripsDirectivesBeforeTheRequestHeaderAndLimit() throws Exception {
+        String visual = "\uE200visualize\uE202" + "x".repeat(200) + "\uE201";
+        String raw = "<in-app-browser-context>page</in-app-browser-context>\n" + visual
+            + "## My request:\nfirst  " + visual + "\n second  \uE200visualize\uE202partial";
+        assertEquals("first second", ChatRows.navigationText(new JSONObject().put("text", raw)));
+        assertEquals("", ChatRows.navigationText(new JSONObject().put("text", visual)));
+        assertEquals("plain \uE200other", ChatRows.navigationText(new JSONObject().put("text", "plain \uE200other")));
+    }
     @Test public void liveThinkingAppearsAtBottomAndStaleOfflineHistoryDoesNotAnimate() throws Exception {
         JSONObject thread=new JSONObject().put("id","chat").put("ready",true).put("activeTurnId","t").put("turns",new JSONArray()).put("activity",new JSONObject().put("label","正在思考…").put("summary","Visible summary"));
         java.util.List<ChatRows.Row> rows=ChatRows.build(thread);
@@ -1168,6 +1243,47 @@ public class MobileStateTest {
         assertEquals("keep", removed.getString("recoveredSelectionFrom"));
         assertEquals(0, ChatCatalog.rows(removed).size());
     }
+    @Test public void sparseCatalogCountsDistinctMatchesAndPreservesCachedOrder() throws Exception {
+        JSONObject late = new JSONObject().put("id", "late");
+        JSONObject first = new JSONObject().put("id", "first");
+        JSONObject duplicate = new JSONObject().put("id", "first");
+        JSONArray threads = new JSONArray().put(late).put(first).put(duplicate).put(JSONObject.NULL).put(new JSONObject());
+        JSONObject state = new JSONObject().put("threads", threads).put("selectedThreadId", "not-loaded");
+        JSONArray catalog = new JSONArray().put(JSONObject.NULL).put(new JSONObject().put("id", ""));
+        for (int i = 0; i < 12; i++) catalog.put(new JSONObject().put("id", "first"));
+        catalog.put(new JSONObject().put("id", "late")).put(new JSONObject().put("id", "not-loaded"));
+        String before = state.toString(), directory = catalog.toString();
+
+        JSONObject pruned = MobileState.pruneCatalog(state, catalog);
+        JSONArray kept = pruned.getJSONArray("threads");
+        assertEquals(3, kept.length());
+        assertSame(late, kept.getJSONObject(0));
+        assertSame(first, kept.getJSONObject(1));
+        assertSame(duplicate, kept.getJSONObject(2));
+        assertEquals("not-loaded", pruned.getString("selectedThreadId"));
+        assertFalse(pruned.has("recoveredSelectionFrom"));
+        assertEquals(before, state.toString());
+        assertEquals(directory, catalog.toString());
+    }
+
+    @Test public void sparseCatalogRechecksRemovedIdsEvenWhenTheArrayIsReused() throws Exception {
+        JSONObject entry = new JSONObject().put("id", "old");
+        JSONArray catalog = new JSONArray().put(new JSONObject()).put(new JSONObject().put("id", "first"));
+        for (int i = 0; i < 8; i++) catalog.put(new JSONObject().put("id", "other" + i));
+        catalog.put(entry);
+        JSONObject state = new JSONObject().put("selectedThreadId", "old")
+            .put("threads", new JSONArray().put(new JSONObject().put("id", "old")));
+        JSONObject initial = MobileState.pruneCatalog(state, catalog);
+        assertEquals(1, initial.getJSONArray("threads").length());
+        entry.put("id", "replacement");
+        JSONObject refreshed = MobileState.pruneCatalog(initial, catalog);
+        assertEquals(0, refreshed.getJSONArray("threads").length());
+        assertEquals("first", refreshed.getString("selectedThreadId"));
+        assertEquals("old", refreshed.getString("recoveredSelectionFrom"));
+        assertEquals(1, initial.getJSONArray("threads").length());
+        assertEquals("old", initial.getString("selectedThreadId"));
+    }
+
     @Test public void chatExportFormatsTurnsToolsAndSanitizesFilename() throws Exception {
         JSONObject thread = new JSONObject()
             .put("id", "c1")
