@@ -26,7 +26,8 @@ final class LanRecovery {
 
     static RemoteApi find(Context context, RemoteApi owner, List<String> saved, String failed,
                           BooleanSupplier current) throws InterruptedException {
-        return race(saved, failed, found -> LanDiscovery.listen(context,owner.fingerprint,row -> found.accept(row.optString("address"))),
+        return race(saved, failed, found -> LanDiscovery.listen(context, owner.fingerprint,
+                row -> found.accept(row.optString("address")), failed != null),
             address -> outsideTunnel(address) ? new RemoteApi(address,owner.fingerprint,owner.token) : null,
             LanRecovery::verify, current, 6000);
     }

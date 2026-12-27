@@ -20,6 +20,30 @@ public class LanRecoveryTest {
         assertThrows(InterruptedIOException.class,()->api.registerConnection(connection,api.cancellationToken()));
     }
 
+    @Test public void recoveryCanDiscoverAChangedAddressAfterTheDesktopAdapterPoll() throws Exception {
+        var moved = client("192.168.1.7");
+        var checks = new AtomicInteger();
+        var broadcasts = new java.util.ArrayList<Long>();
+        var winner = LanRecovery.race(List.of("192.168.1.2"), "192.168.1.2", found -> {
+            for (long ms = 0; ms < LanDiscovery.searchLimitMs(true, false); ms = LanDiscovery.nextBroadcastMs(ms, true)) {
+                broadcasts.add(ms);
+                if (ms >= 4200) {
+                    found.accept("192.168.1.7");
+                    found.accept("192.168.1.7");
+                    break;
+                }
+            }
+        }, address -> "192.168.1.7".equals(address) ? moved : null,
+            (api, deadline) -> checks.incrementAndGet(), () -> true, 6000);
+        assertSame(moved, winner);
+        assertEquals(List.of(0L, 1000L, 2000L, 3000L, 4500L), broadcasts);
+        assertEquals(1, checks.get());
+        assertEquals(3500, LanDiscovery.searchLimitMs(true, true));
+        assertEquals(3500, LanDiscovery.searchLimitMs(false, false));
+        assertEquals(4500, LanDiscovery.nextBroadcastMs(3080, true));
+        assertTrue(LanDiscovery.nextBroadcastMs(4500, true) >= LanDiscovery.searchLimitMs(true, false));
+    }
+
     @Test public void failedAddressNeedsAFreshBeaconAndSessionCheckBeforeReuse() throws Exception {
         var same=client("same");
         var saved=List.of("same","same");

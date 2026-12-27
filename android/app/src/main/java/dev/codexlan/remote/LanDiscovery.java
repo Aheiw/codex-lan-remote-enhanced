@@ -32,6 +32,22 @@ final class LanDiscovery {
         return results;
     }
     static void listen(android.content.Context context, String expectedFingerprint, Consumer<JSONObject> onFound) throws Exception {
+        listen(context, expectedFingerprint, onFound, false);
+    }
+
+    // The desktop may need a full 4s adapter poll to publish its new DHCP address.
+    // Reserve the tail of the 6s recovery budget for the authenticated session check.
+    static long searchLimitMs(boolean recovering, boolean found) {
+        return recovering && !found ? 5000 : 3500;
+    }
+
+    static long nextBroadcastMs(long elapsed, boolean recovering) {
+        if (recovering && elapsed >= 3000 && elapsed < 4000) return 4500;
+        return elapsed + 1000;
+    }
+
+    static void listen(android.content.Context context, String expectedFingerprint, Consumer<JSONObject> onFound,
+                       boolean recovering) throws Exception {
         String nonce=UUID.randomUUID().toString().replace("-", "");
         byte[] query=new JSONObject().put("type","codex-lan-discover").put("nonce",nonce).toString().getBytes(StandardCharsets.UTF_8);
         Set<String> found=new HashSet<>();
@@ -56,12 +72,13 @@ final class LanDiscovery {
             long start=System.nanoTime(), nextSend=0;
             while(!Thread.currentThread().isInterrupted()) {
                 long elapsed=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-start);
-                if(elapsed>=3500)break;
+                long limit = searchLimitMs(recovering, !found.isEmpty());
+                if(elapsed>=limit)break;
                 if(elapsed>=nextSend){
                     for(InetAddress target:targets)try{socket.send(new DatagramPacket(query,query.length,target,19443));}catch(Exception ignored){}
-                    nextSend=elapsed+1000;
+                    nextSend=nextBroadcastMs(elapsed, recovering);
                 }
-                socket.setSoTimeout((int)Math.min(400,Math.min(3500,nextSend)-elapsed));
+                socket.setSoTimeout((int)Math.min(400,Math.min(limit,nextSend)-elapsed));
                 packet.setLength(packet.getData().length);
                 try{socket.receive(packet);}catch(SocketTimeoutException timeout){continue;}
                 try {
