@@ -1,0 +1,3 @@
+interface:
+  display_name: "Codex LAN 发布"
+  short_description: "核验 Codex LAN 双端交付物、升级签名和发布审批边界"

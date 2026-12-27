@@ -6,7 +6,7 @@
 
 **[公开预发布版 render.77](https://github.com/Aheiw/codex-lan-remote-enhanced/releases/tag/v0.5.0-render.77)** · [完整安装与配置](docs/CONFIGURATION.md) · [自行编译](docs/BUILD.md) · [版本与接手说明](docs/HANDOFF.md) · [来源与组件声明](NOTICE.md)
 
-> 桌面插件和 Android 测试版均为 `0.5.0-render.77`。手机端新增智能线路和连接质量面板，优化断线恢复、长回复显示与操作记录分组。两端升级后支持 HTTPS 批量上传，仍兼容旧端。见[回复与界面基准](docs/LIVE-BENCHMARK.md)、[附件传输基准](docs/TRANSFER-BENCHMARK.md)和[接手说明](docs/HANDOFF.md)。
+> 本页下载表对应公开预发布 `0.5.0-render.77`，不代表当前工作区。手机端新增智能线路和连接质量面板，优化断线恢复、长回复显示与操作记录分组。两端升级后支持 HTTPS 批量上传，仍兼容旧端。见[性能记录](docs/PERFORMANCE.md)、[当前状态](docs/STATUS.md)和[维护计划](docs/ROADMAP.md)。
 
 在聊天顶部点线路名称直接连接，点右侧箭头进入设置。两端通过原有 HTTPS 连接持续推送会话增量，断流后自动补读。侧栏工作状态查询需要桌面端至少为 render.42。蓝色脉冲圆点表示工作中，绿色静态圆点表示有未读回复。
 

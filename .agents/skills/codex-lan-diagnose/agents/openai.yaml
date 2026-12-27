@@ -1,0 +1,3 @@
+interface:
+  display_name: "Codex LAN 诊断"
+  short_description: "分层定位 Codex LAN 线路、实时桥、附件和断线恢复故障"

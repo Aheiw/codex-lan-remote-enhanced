@@ -1,0 +1,3 @@
+interface:
+  display_name: "Codex LAN 性能"
+  short_description: "为 Codex LAN 保存性能基线、对照实验并记录回退证据"
