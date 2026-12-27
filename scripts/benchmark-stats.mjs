@@ -7,6 +7,7 @@ export const livePlan = {
   segments: 32, intervalMs: 60, drainMs: 550, warmupsPerScenario: 1, repetitions: 3, order,
   injectionTrace: 'timer-v1',
 };
+export const gatewayPlan = { ...livePlan, publishTrace: 'gateway-timer-v1' };
 
 export function contentDigest(files) {
   const entries = Object.keys(files).sort().map(name => [name, files[name]]);
@@ -59,6 +60,46 @@ export function compareMetrics(name, rows, metrics, { neutral = [], higher = [],
 export const liveMetrics = ['firstFrameMs', 'first', 'p50', 'p95', 'frames', 'initialBytes', 'wire',
   'cpuMs', 'maxRssKiB', 'heapUsedBytes'];
 
+// A regular timer can fire without writing, or preempt and cancel a fast timer.
+// Timer creation order is therefore not necessarily frame order.
+export function publishWrites(row) {
+  assert.ok(Array.isArray(row.publishes), 'Missing publish trace');
+  const writes = [];
+  let previous = 0;
+  for (const event of row.publishes) {
+    const { kind, scheduledMs, delayMs, callbackMs, cancelledMs, writeMs } = event;
+    assert.ok(Number.isFinite(scheduledMs) && scheduledMs >= previous, 'Unordered publish schedule');
+    previous = scheduledMs;
+    assert.ok(Number.isFinite(delayMs) && (kind === 'fast' && delayMs >= 0 && delayMs <= 95 ||
+      kind === 'regular' && delayMs === 250 || kind === 'urgent' && delayMs === 0), 'Invalid publish delay');
+    if (cancelledMs !== undefined) {
+      assert.ok(Number.isFinite(cancelledMs) && cancelledMs >= scheduledMs &&
+        callbackMs === undefined && writeMs === undefined, 'Invalid publish cancellation');
+      continue;
+    }
+    assert.ok(Number.isFinite(callbackMs) && callbackMs >= scheduledMs, 'Missing or invalid publish callback');
+    if (writeMs === undefined) continue;
+    assert.ok(Number.isFinite(writeMs) && writeMs >= callbackMs, 'Invalid publish write');
+    writes.push(event);
+  }
+  writes.sort((a, b) => a.callbackMs - b.callbackMs);
+  assert.equal(writes.length, row.frames, 'Unmatched publish count');
+  let segment = 0, previousWrite = -Infinity;
+  for (const { callbackMs, writeMs } of writes) {
+    assert.ok(callbackMs >= previousWrite, 'Overlapping publish callbacks');
+    const first = segment;
+    while (segment < row.waitsMs.length &&
+      Math.abs(row.injectedMs[segment] + row.waitsMs[segment] - writeMs) <= 1e-6) {
+      assert.ok(row.injectedMs[segment] <= callbackMs, 'Injection after publish callback');
+      segment++;
+    }
+    assert.ok(segment > first, 'Unmatched publish write');
+    previousWrite = writeMs;
+  }
+  assert.equal(segment, row.waitsMs.length, 'Incomplete publish writes');
+  return writes;
+}
+
 export function validateLive(row, workload = livePlan) {
   const { segments, intervalMs, warmupsPerScenario } = livePlan;
   assert.equal(row.warmups, warmupsPerScenario, 'Unexpected warmup count');
@@ -69,12 +110,14 @@ export function validateLive(row, workload = livePlan) {
   assert.ok([...row.waitsMs, ...row.injectedMs, ...liveMetrics.map(k => row[k])]
     .every(x => Number.isFinite(x) && x >= 0), 'Invalid live metric');
   assert.ok(row.injectedMs.every((t, i, times) => !i || t >= times[i - 1]), 'Unordered injection');
+  if (workload.publishTrace === undefined) assert.ok(!('publishes' in row), 'Unexpected publish trace');
   if (workload.injectionTrace === undefined) {
     const { injectionTrace, ...originalPlan } = livePlan;
     assert.deepEqual(workload, originalPlan, 'Unexpected original live plan');
     assert.ok(!('timerStartedMs' in row || 'timerResumedMs' in row), 'Unexpected injection trace');
   } else {
-    assert.deepEqual(workload, livePlan, 'Unexpected traced live plan');
+    assert.deepEqual(workload, workload.publishTrace === undefined ? livePlan : gatewayPlan, 'Unexpected traced live plan');
+    if (workload.publishTrace) publishWrites(row);
     const { timerStartedMs: started, timerResumedMs: resumed, injectedMs } = row;
     // Segment zero has no timer. Each wait is bounded by the two adjacent injections.
     assert.ok([started, resumed].every(a => Array.isArray(a) && a.length === segments - 1 &&

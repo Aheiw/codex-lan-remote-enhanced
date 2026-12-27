@@ -6,7 +6,7 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from '
 import { release } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { contentDigest, livePlan, order, summarize, validateLive } from './benchmark-stats.mjs';
+import { contentDigest, gatewayPlan, livePlan, order, publishWrites, summarize, validateLive } from './benchmark-stats.mjs';
 export { summarize };
 
 const root = resolve(import.meta.dirname, '..');
@@ -65,23 +65,32 @@ export function tailEvidence(row, workload = livePlan) {
   const ranked = waitsMs.map((_, i) => i).sort((a, b) => waitsMs[a] - waitsMs[b]);
   const index = ranked[Math.ceil(ranked.length * .95) - 1];
   const writes = [];
-  let previousWriteMs = null;
+  let previousWriteMs = null, frame;
   for (const [i, wait] of waitsMs.entries()) {
     const at = injectedMs[i] + wait;
     // Subtraction and addition of relative times can differ by a few ulps.
     const last = writes.at(-1);
     if (last === undefined || at - last > 1e-6) writes.push(at);
     else assert.ok(last - at <= 1e-6, 'Reordered update writes');
-    if (i === index) previousWriteMs = writes.at(-2) ?? null;
+    if (i === index) {
+      previousWriteMs = writes.at(-2) ?? null;
+      frame = writes.length - 1;
+    }
   }
   assert.equal(writes.length, row.frames, 'Cannot match update writes to frames');
   const target = index * workload.intervalMs;
+  const publish = workload.publishTrace && publishWrites(row)[frame];
   return {
     name, group, round, segment: index + 1, waitMs: waitsMs[index],
     over100Ms: waitsMs.filter(ms => ms > 100).length,
     previousWriteMs, injectedMs: injectedMs[index], writeMs: injectedMs[index] + waitsMs[index],
     injectionDriftMs: injectedMs[index] - target,
     resumeDriftMs: index && timerResumedMs ? timerResumedMs[index - 1] - target : null,
+    ...(publish && { publish: {
+      ...publish, dueMs: publish.scheduledMs + publish.delayMs,
+      callbackDriftMs: publish.callbackMs - (publish.scheduledMs + publish.delayMs),
+      callbackToWriteMs: publish.writeMs - publish.callbackMs,
+    } }),
   };
 }
 
@@ -94,7 +103,7 @@ export function recordRounds(dir, metadata, run) {
     assert.equal(contentDigest(A.files), A.sha256, 'Incorrect control digest');
   }
   const samples = [];
-  const report = { schemaVersion: 2, createdAt: new Date().toISOString(), ...metadata, workload: livePlan, samples };
+  const report = { schemaVersion: 2, createdAt: new Date().toISOString(), ...metadata, workload: gatewayPlan, samples };
   const json = (file, value) => save(dir, file, JSON.stringify(value, null, 2) + '\n');
   json('plan.json', report);
   let failure;
@@ -113,12 +122,12 @@ export function recordRounds(dir, metadata, run) {
       const batch = rows.map(row => ({ ...row, group, round }));
       json(`round-${round}-${group}.json`, batch);
       assert.deepEqual(rows.map(row => row.name), livePlan.names, 'Incomplete or misordered live scenarios');
-      for (const row of batch) validateLive(row);
+      for (const row of batch) validateLive(row, gatewayPlan);
       samples.push(...batch);
     }
     failure = { phase: 'summary' };
-    const result = summarize(samples);
-    const tails = samples.map(row => tailEvidence(row));
+    const result = summarize(samples, gatewayPlan);
+    const tails = samples.map(row => tailEvidence(row, gatewayPlan));
     Object.assign(report, result, { tails, status: result.alerts.length ? 'review' : 'complete' });
   } catch (error) {
     json('report.json', { ...report, status: 'invalid', failure });

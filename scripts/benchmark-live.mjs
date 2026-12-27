@@ -7,7 +7,7 @@ import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { gunzipSync } from 'node:zlib';
-import { livePlan, percentile, validateLive } from './benchmark-stats.mjs';
+import { gatewayPlan, livePlan, percentile, validateLive } from './benchmark-stats.mjs';
 
 const root = process.argv[2] || resolve(import.meta.dirname, '..');
 const load = name => import(pathToFileURL(resolve(root, 'server', name + '.mjs')));
@@ -17,6 +17,48 @@ const { createGateway } = await load('gateway');
 const digest = text => hash('sha256', text, 'hex');
 const token = '0'.repeat(64);
 const id = 'synthetic';
+
+// Only in the isolated desktop worker. Keep the original timer handles, arguments
+// and callback receiver so cancellation and unref() still follow the gateway.
+function tracePublishes(start) {
+  const schedule = globalThis.setTimeout, cancel = globalThis.clearTimeout;
+  const pending = new Map(), events = [];
+  let active;
+  globalThis.setTimeout = (fn, delayMs, ...args) => {
+    if (fn.name !== 'publish') return schedule(fn, delayMs, ...args);
+    const kind = args[0] === true ? 'fast' : delayMs === 0 ? 'urgent' : 'regular';
+    const event = { kind, delayMs, scheduledMs: performance.now() - start };
+    const timer = schedule(function (...values) {
+      event.callbackMs = performance.now() - start;
+      pending.delete(timer);
+      active = event;
+      try { return fn.apply(this, values); }
+      finally { active = undefined; }
+    }, delayMs, ...args);
+    pending.set(timer, event);
+    events.push(event);
+    return timer;
+  };
+  globalThis.clearTimeout = timer => {
+    const event = pending.get(timer);
+    if (event) {
+      event.cancelledMs = performance.now() - start;
+      pending.delete(timer);
+    }
+    return cancel(timer);
+  };
+  return {
+    events,
+    write(at) {
+      assert.ok(active && active.writeMs === undefined, 'Expected one update per publishing callback');
+      active.writeMs = at - start;
+    },
+    restore() {
+      globalThis.setTimeout = schedule;
+      globalThis.clearTimeout = cancel;
+    },
+  };
+}
 
 async function run(name, seed, warmup) {
   const client = new ModernDesktopClient();
@@ -32,9 +74,17 @@ async function run(name, seed, warmup) {
   client.publish(id);
   const {server} = createGateway({bridge, devices:[{tokenHash:digest(token)}]});
   const frames = [], chunks = [], waits = [];
+  let trace;
   const response = Object.assign(new EventEmitter(), {
     destroy() { this.destroyed = true; }, writeHead(status) { assert.equal(status, 200); },
-    write(bytes) { if (bytes.length > 4) frames.push({at:performance.now(), bytes}); return true; },
+    write(bytes) {
+      if (bytes.length > 4) {
+        const at = performance.now();
+        frames.push({at, bytes});
+        trace?.write(at);
+      }
+      return true;
+    },
   });
   try {
     // Drive the production request handler in memory; measure at write(), before any decoding.
@@ -55,6 +105,7 @@ async function run(name, seed, warmup) {
     const timerStartedMs = [], timerResumedMs = [];
     const cpu = process.cpuUsage();
     const start = performance.now();
+    if (process.argv[3] === '--samples') trace = tracePublishes(start);
     for (let i = 0; i < livePlan.segments; i++) {
       if (i) {
         const before = performance.now();
@@ -108,8 +159,9 @@ async function run(name, seed, warmup) {
       frames: frames.length, wire, cpuMs: (used.user + used.system) / 1000, heapUsedBytes, maxRssKiB,
       timerStartedMs, timerResumedMs, injectedMs: chunks.map(chunk => chunk.at - start),
       waitsMs: waits, frameBytes: frames.map(frame => frame.bytes.length),
+      ...(trace && { publishes: trace.events }),
     };
-    validateLive(row);
+    validateLive(row, trace ? gatewayPlan : livePlan);
     let replay;
     if (process.argv[3] && process.argv[3] !== '--samples') {
       const result = spawnSync('java',['-Xms8m','-Xmx64m','-XX:+UseSerialGC','-cp',process.argv[3],
@@ -121,6 +173,7 @@ async function run(name, seed, warmup) {
     }
     console.log(JSON.stringify({ ...row, ...replay }));
   } finally {
+    trace?.restore();
     response.emit('close');
     server.close();
     bridge.close();

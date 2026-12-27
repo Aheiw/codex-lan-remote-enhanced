@@ -73,7 +73,7 @@ console.log(r.status, r.samples.length, r.alerts.length, r.losses.length);
 独立的同源码对照用于估计相同输入下的波动，**不是版本基线**。先核对可信报告的 `sources.A.sha256` 与当前源码，下例仅适用于本轮已审阅的 A。环境与桌面记录器相同，单独串行执行；不要把 `--control` 或集合摘要当作 `-Baseline`。
 
 ```powershell
-$reviewedA = '4f1bbc6afa37fa2c3716e5ec4eb99a12e200d626217539e7b2951adcaa8d012e'
+$reviewedA = '242d9fcd37bad096baedf5fa15017db13f9b95b3066749e536861ed44ba7a227'
 & $node24 scripts/benchmark-record.mjs --control $reviewedA
 if ($LASTEXITCODE) { throw 'Control recording failed' }
 ```
@@ -83,6 +83,14 @@ if ($LASTEXITCODE) { throw 'Control recording failed' }
 新版[父进程](../scripts/benchmark-record.mjs)在采样结束后生成 `report.tails`，顺序与 `samples` 相同。按等待升序取第 31 项，并列保留注入顺序；`segment` 从 1 起，`over100Ms` 为整条记录中严格超过 100 ms 的段数。相对写帧时刻 = `injectedMs[i] + waitsMs[i]`，相邻同帧仅容许 0.000001 ms 的浮点误差。乱序或还原帧数与 `frames` 不符时拒绝。`previousWriteMs` 是前一个不同的更新帧，无前帧时为 `null`；`resumeDriftMs` 与 `injectionDriftMs` 相对同一计划时刻，无定时等待或旧版未记录时，恢复偏差为 `null`。
 
 只读复核可在上方 Node 片段中加入 `import { tailEvidence } from './scripts/benchmark-record.mjs';`，用 `const tails = r.samples.map(row => tailEvidence(row, r.workload));` 计算。新批次须 `assert.deepEqual(tails, r.tails)`，旧批次未保存此字段，只在内存中复算，不改写原报告。
+
+### 发帧计时
+
+上面的摘要对应隔离发布树 24 个服务模块，与旧 A 仅 `thread-tasks.mjs` 的换行格式不同。新桌面计划另标 `publishTrace: gateway-timer-v1`。仅在 `--samples` 独立进程的增量回放期观察 `publish` 定时调用，保留原定时器的延迟、参数、取消和 `unref()` 行为。两组均使用相同探针；不修改网关源码、系统计时设置或跨端 JVM 回放。探针也有成本，不与旧批次混合统计。
+
+`publishes` 按创建顺序记录 `fast`（快速回复）、`regular`（250 ms 普通批次）和 `urgent`（紧急）。所有时刻相对首段前的同一起点。计划到期 = `scheduledMs + delayMs`，是请求值，不是系统承诺；`callbackMs` 为回调入口，`writeMs` 为内存响应写出，可能早于或晚于计划。取消记录只含 `cancelledMs` 而没有回调或写出；已触发但未写出的批次也保留。`publishWrites(row)` 按回调顺序逐帧核对每段注入和等待时间。缺帧、重复、时间矛盾或与计划不符均拒绝。
+
+`tails[].publish` 另列计划到期 `dueMs`、回调偏差 `callbackDriftMs` 和回调至写出 `callbackToWriteMs`。同一帧可含多段，等待 = 计划到期减去注入时刻 + 回调偏差 + 回调至写出。保留负的偏差，不据此调整原始等待。区分普通批次抢先、快速回调晚到和写帧本身耗时，不能由此定位操作系统原因或推断真机上屏。
 
 ## 跨端复测
 

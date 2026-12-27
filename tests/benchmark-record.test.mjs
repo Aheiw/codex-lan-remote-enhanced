@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { recordRounds, resolveBaseline, summarize, tailEvidence } from '../scripts/benchmark-record.mjs';
-import { contentDigest, livePlan, percentile } from '../scripts/benchmark-stats.mjs';
+import { contentDigest, gatewayPlan, livePlan, percentile, publishWrites } from '../scripts/benchmark-stats.mjs';
 import { comparisonPlan, summarizeComparison, validateRun } from '../scripts/benchmark-compare.mjs';
 
 function fixture() {
@@ -151,6 +151,53 @@ function timedRow() {
     frames: 32, frameBytes: Array(32).fill(200), wire: 6400 };
 }
 
+function tracedRow() {
+  const row = timedRow();
+  row.publishes = row.injectedMs.map(t => ({
+    kind: 'fast', scheduledMs: t, delayMs: 5, callbackMs: t + 9, writeMs: t + 10,
+  }));
+  return row;
+}
+
+test('a regular batch can preempt a pending fast reply or expire without a write', () => {
+  const row = tracedRow();
+  const regular = { kind: 'regular', scheduledMs: 1555, delayMs: 250, callbackMs: 1809, writeMs: 1810 };
+  row.publishes[30] = { kind: 'fast', scheduledMs: 1800, delayMs: 30, cancelledMs: 1809 };
+  row.publishes.splice(26, 0, regular);
+  row.publishes.unshift({ kind: 'regular', scheduledMs: 0, delayMs: 250, callbackMs: 253 });
+  assert.equal(publishWrites(row)[30], regular);
+  assert.deepEqual(tailEvidence(row, gatewayPlan).publish,
+    { ...regular, dueMs: 1805, callbackDriftMs: 4, callbackToWriteMs: 1 });
+  assert.throws(() => tailEvidence(row, livePlan), /Unexpected publish trace/);
+  assert.throws(() => tailEvidence(timedRow(), gatewayPlan), /Missing publish trace/);
+});
+
+test('one fast callback can deliver multiple segments without inventing intervening writes', () => {
+  const row = tracedRow();
+  row.waitsMs.splice(30, 2, 102, 42);
+  row.p95 = 42;
+  row.frames--;
+  row.wire -= row.frameBytes.pop();
+  const fast = { kind: 'fast', scheduledMs: 1801, delayMs: 90, callbackMs: 1900, writeMs: 1902 };
+  row.publishes.splice(30, 2, fast);
+  const tail = tailEvidence(row, gatewayPlan);
+  assert.equal(tail.segment, 32);
+  assert.equal(tail.previousWriteMs, 1750);
+  assert.deepEqual(tail.publish, { ...fast, dueMs: 1891, callbackDriftMs: 9, callbackToWriteMs: 2 });
+});
+
+test('missing, contradictory or reordered publish observations invalidate the round', () => {
+  for (const patch of [{ kind: 'unknown' }, { delayMs: 250 }, { scheduledMs: -1 }, { callbackMs: null },
+    { cancelledMs: 302 }, { callbackMs: 299 }, { callbackMs: 311 }, { writeMs: 312 }, { writeMs: undefined }]) {
+    const row = tracedRow();
+    Object.assign(row.publishes[5], patch);
+    assert.throws(() => tailEvidence(row, gatewayPlan), /publish/);
+  }
+  const row = tracedRow();
+  row.publishes.reverse();
+  assert.throws(() => tailEvidence(row, gatewayPlan), /Unordered publish/);
+});
+
 test('P95 uses the preceding distinct write and the matching timer, without subtracting drift', () => {
   const row = timedRow();
   row.injectedMs[5] = 302;
@@ -191,7 +238,7 @@ test('same-worktree control pins both inputs before any worker and records both 
   const slots = [];
   const run = group => {
     slots.push(group);
-    return { status: 0, stdout: ['short', 'long'].map(name => JSON.stringify({ ...timedRow(), name })).join('\n') };
+    return { status: 0, stdout: ['short', 'long'].map(name => JSON.stringify({ ...tracedRow(), name })).join('\n') };
   };
   for (const [change, error] of [
     [m => { m.sources.B.files['server/gateway.mjs'] = 'b'.repeat(64); }, /snapshots differ/],
@@ -207,7 +254,7 @@ test('same-worktree control pins both inputs before any worker and records both 
   assert.deepEqual(JSON.parse(readFileSync(join(dir, 'plan.json'))).control, control);
   assert.deepEqual(report.control, control);
   assert.deepEqual(slots, livePlan.order);
-  assert.deepEqual(report.tails, report.samples.map(row => tailEvidence(row)));
+  assert.deepEqual(report.tails, report.samples.map(row => tailEvidence(row, report.workload)));
   assert.equal(report.tails.length, 12);
   assert.equal(report.tails[11].group, 'A');
   assert.equal(report.tails[11].round, 6);
@@ -217,7 +264,7 @@ test('round evidence survives a failed worker and cannot masquerade as a complet
   const dir = mkdtempSync(join(tmpdir(), 'benchmark-fixture-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const read = file => JSON.parse(readFileSync(join(dir, file), 'utf8'));
-  const rows = fixture().slice(0, 2);
+  const rows = ['short', 'long'].map(name => ({ ...tracedRow(), name }));
   assert.throws(() => recordRounds(dir, {}, group => group === 'B'
     ? { status: 0, stdout: rows.map(row => JSON.stringify(row)).join('\n') }
     : { status: 1 }), /round 2/);
