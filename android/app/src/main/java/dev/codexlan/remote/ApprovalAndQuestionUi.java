@@ -34,6 +34,7 @@ final class ApprovalAndQuestionUi {
         int generation();
         String selectedThreadId();
         boolean isSending();
+        boolean canRespond(String chat, String field, JSONObject request);
         void sendCommand(JSONObject payload);
         void onQuestionDismissed();
     }
@@ -52,11 +53,13 @@ final class ApprovalAndQuestionUi {
 
     String dismissalKey(JSONObject request) {
         RemoteApi currentApi = host.api();
-        String key = (currentApi == null ? "" : currentApi.fingerprint)
-            + ":" + host.selectedThreadId()
-            + ":" + request.optString("turnId")
-            + ":" + request.optString("id");
-        return Digests.sha256(key);
+        return ConversationStatus.dismissalKey(currentApi == null ? "" : currentApi.fingerprint,
+            host.selectedThreadId(), request);
+    }
+
+    void clearAnswers() {
+        questionDrafts.clear();
+        secretQuestionDrafts.clear();
     }
 
     View questionCard(ChatRows.Row row, String threadId) {
@@ -96,7 +99,7 @@ final class ApprovalAndQuestionUi {
             for (int i = 0; i < questions.length(); i++) {
                 JSONObject q = questions.optJSONObject(i);
                 String id = q.optString("id");
-                String draftKey = threadId + ":" + row.key + ":" + id;
+                String draftKey = dismissalKey(request) + ":" + id;
                 card.addView(ui.text((questions.length() > 1 ? (i + 1) + " / " + questions.length() + "  " : "") + q.optString("title"), 16, ui.foreground));
 
                 RadioGroup choices = new RadioGroup(activity);
@@ -170,8 +173,8 @@ final class ApprovalAndQuestionUi {
                 ui.toast("正在提交，请稍候");
                 return;
             }
-            if (!threadId.equals(host.selectedThreadId()) || client != host.api() || epoch != host.generation()) {
-                ui.toast("聊天已切换，请重新打开问题");
+            if (client != host.api() || epoch != host.generation() || !host.canRespond(threadId, "questions", request)) {
+                ui.toast("问题暂不可提交，请刷新后确认");
                 return;
             }
             try {
@@ -187,6 +190,7 @@ final class ApprovalAndQuestionUi {
                 submit.setEnabled(false);
                 host.sendCommand(new JSONObject()
                     .put("op", "answer")
+                    .put("threadId", threadId)
                     .put("requestId", request.get("id"))
                     .put("turnId", request.get("turnId"))
                     .put("answers", response));
@@ -200,6 +204,9 @@ final class ApprovalAndQuestionUi {
     }
 
     void reviewApproval(JSONObject approval, String threadId) {
+        RemoteApi client = host.api();
+        int epoch = host.generation();
+        if (client == null || !threadId.equals(host.selectedThreadId())) return;
         try {
             String details = "命令：\n" + approval.optString("command", "")
                 + "\n\n目录：" + approval.optString("cwd", "")
@@ -223,6 +230,10 @@ final class ApprovalAndQuestionUi {
             for (int i = 0; i < decisions.length(); i++) {
                 String decision = decisions.getString(i);
                 DialogInterface.OnClickListener action = (d, w) -> {
+                    if (client != host.api() || epoch != host.generation() || !host.canRespond(threadId, "approvals", approval)) {
+                        ui.toast("审批暂不可提交，请刷新后确认");
+                        return;
+                    }
                     try {
                         host.sendCommand(new JSONObject()
                             .put("op", "approve")
@@ -242,7 +253,7 @@ final class ApprovalAndQuestionUi {
                     dialog.setNegativeButton("拒绝", action);
                 }
             }
-            dialog.show();
+            ui.showChatDialog(dialog);
         } catch (Exception e) {
             ui.toast(ui.error(e));
         }

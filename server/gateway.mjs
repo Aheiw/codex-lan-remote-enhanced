@@ -7,6 +7,7 @@ import { ComputerFiles } from './computer-files.mjs';
 import { pipeline } from 'node:stream/promises';
 import { lanPeer } from './lan-access.mjs';
 import { streamState } from './state-stream.mjs';
+import { approveWorkspaceRoot, WorkspaceCreator } from './workspace-creator.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const MAX_PAIRED_DEVICES = 16;
@@ -14,6 +15,11 @@ const MAX_DIRECT_DEVICES = 128;
 const MAX_HISTORY_FILES_PER_DEVICE = 1024;
 const hasOwn = Object.prototype.hasOwnProperty;
 function fail(status, message) { return Object.assign(new Error(message), { status }); }
+function operationFailure(error) {
+  const failure=fail(error.status || 409,error.message);
+  if(error.reason==='OUTCOME_UNCONFIRMED')failure.reason=error.reason;
+  return failure;
+}
 export function sameShallowFields(left, right, ignored) {
   const leftValue = left || {};
   const rightValue = right || {};
@@ -49,8 +55,10 @@ export function sameNetworkPath(left, right) {
     }
     const leftPaths = Array.isArray(left[key]) ? left[key] : [];
     const rightPaths = Array.isArray(right[key]) ? right[key] : [];
+    if (leftPaths === rightPaths && Object.isFrozen(leftPaths)) continue;
     if (leftPaths.length !== rightPaths.length) return false;
     for (let j = 0; j < leftPaths.length; j++) {
+      if (leftPaths[j] === rightPaths[j] && Object.isFrozen(leftPaths[j])) continue;
       if (!sameShallowFields(leftPaths[j] || {}, rightPaths[j] || {}, 'updatedAt')) return false;
     }
   }
@@ -82,9 +90,20 @@ function reply(response, status, value) {
 }
 
 // No generic RPC proxy. Only explicitly configured chats and supported operations.
-export function createGateway({ tls, bridge, uploadStore, computerFiles = new ComputerFiles(), desktopVersion = '', deviceName = 'Codex 电脑', deviceId, connectionAddresses = {}, networkPathProvider = () => ({}), lanNoPair = false, lanHost = '', directHosts = [], devices = [], saveDevices = async () => {}, pairingCode = randomBytes(16).toString('hex'), pairingTtlMs = 600000, maxIdempotencyEntries = 2000, idempotencyTtlMs = 86400000, maxCommandBytes = 16 * 1024 * 1024, now = Date.now }) {
+export function createGateway({ tls, bridge, workspaceClient, uploadStore, computerFiles = new ComputerFiles(), desktopVersion = '', deviceName = 'Codex 电脑', deviceId, connectionAddresses = {}, networkPathProvider = () => ({}), fastNetworkPathProvider = () => networkPathProvider(), lanNoPair = false, lanHost = '', directHosts = [], devices = [], saveDevices = async () => {}, pairingCode = randomBytes(16).toString('hex'), pairingTtlMs = 600000, maxIdempotencyEntries = 2000, idempotencyTtlMs = 86400000, maxCommandBytes = 16 * 1024 * 1024, now = Date.now }) {
   const allowsDirect = request => lanNoPair && [lanHost,...directHosts].some(host => lanPeer(request.socket.remoteAddress,request.socket.localAddress,host));
   const sessions = new Map(devices.map(device => [device.tokenHash, device]));
+  const workspaceGrants = new Map();
+  const workspaceReceipts = new Map();
+  const workspaceSession = randomBytes(16).toString('hex');
+  const eligible = device => device?.direct === false && typeof workspaceClient?.runSession === 'function';
+  const deviceById = id => [...sessions.values()].find(device => device.tokenHash.slice(0, 24) === id);
+  function forgetWorkspace(device) {
+    const grant = workspaceGrants.get(device);
+    if (!grant) return;
+    for (const key of grant.keys) workspaceReceipts.delete(key);
+    workspaceGrants.delete(device);
+  }
   const historyFiles = new WeakMap();
   function rememberHistoryPage(device, thread, options) {
     let files = historyFiles.get(device);
@@ -116,12 +135,16 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
     listener.on('secureConnection', socket => socket.setTimeout(15000));
     const close = listener.close;
     listener.close = function (...args) {
+      if (listener === server) for (const device of workspaceGrants.keys()) forgetWorkspace(device);
       for (const stream of streams.values()) if (stream.listener === listener || listener === server) stream.stop();
       return close.apply(this, args);
     };
     return listener;
   }
-  const selections=new Map();
+  // A user may leave a chat and select it again while creation is pending.
+  const selections = new Map();
+  const selectThread = (sessionHash, id) => selections.set(sessionHash, {id});
+  const selectedThread = sessionHash => selections.get(sessionHash)?.id;
   let reloadBusy=false, nextReload=0;
   const sidebarReads = new Set();
   let pairingUntil = now() + pairingTtlMs;
@@ -146,18 +169,26 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
     }
     return operation;
   };
-  const runIdempotent = (key, payloadHash, execute, commandThread) => {
+  const runIdempotent = (key, payloadHash, execute, {commandThread,workspace,creationTarget} = {}) => {
     const current = now();
-    const operation = lookupOperation(key, current);
+    const operation = workspaceReceipts.get(key) ?? lookupOperation(key, current);
     if (operation) {
-      if (operation.payloadHash !== payloadHash) throw fail(409, '操作编号已被其他请求使用');
-      idempotency.delete(key);
-      idempotency.set(key, operation);
+      if (operation.payloadHash !== payloadHash || operation.workspace !== workspace) throw fail(409, '操作编号已被其他请求使用');
+      if (!workspace) {
+        idempotency.delete(key);
+        idempotency.set(key, operation);
+      }
       return operation.promise;
     }
-    pruneIdempotency(current);
-    if (idempotency.size >= maxIdempotencyEntries) throw fail(429, '并发操作过多，请稍后重试');
-    const entry = { payloadHash, commandThread, settled: false, settledAt: 0, promise: null };
+    if (workspace) {
+      // Retain uncertain outcomes for the grant lifetime without evicting chat receipts.
+      if (workspace.keys.size >= 64) throw fail(429, '本次工作区授权已达操作上限，请在电脑重新授权');
+      workspace.keys.add(key);
+    } else {
+      pruneIdempotency(current);
+      if (idempotency.size >= maxIdempotencyEntries) throw fail(429, '并发操作过多，请稍后重试');
+    }
+    const entry = { payloadHash, commandThread, workspace, creationTarget, settled: false, settledAt: 0, promise: null };
     let pending;
     try { pending = Promise.resolve(execute()); }
     catch (error) { pending = Promise.reject(error); }
@@ -165,9 +196,50 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       entry.settled = true;
       entry.settledAt = now();
     });
-    idempotency.set(key, entry);
+    (workspace ? workspaceReceipts : idempotency).set(key, entry);
     return entry.promise;
   };
+  // Only clients that understand pending receipts opt in. The original operation
+  // continues under its lock and idempotency key even if the HTTP peer leaves.
+  async function replyToWrite(response, sessionHash, id, operation, defer, canRead) {
+    const canReply = result => {
+      if (response.writableEnded || response.destroyed) return false;
+      const paired = sessions.has(sessionHash);
+      if (paired && (!canRead || canRead(result))) return true;
+      // Losing access after dispatch says nothing about whether the write took effect.
+      reply(response, paired ? 403 : 401, canRead
+        ? {error:'操作授权已变化，请在电脑核对结果', reason:'OUTCOME_UNCONFIRMED'}
+        : {error:'设备授权已撤销'});
+      return false;
+    };
+    let timer;
+    if (defer) {
+      timer=setTimeout(()=>{
+        if (canReply()) reply(response,202,{state:'pending',id});
+      },1200);
+    }
+    let result;
+    try {
+      result=await operation;
+    } catch (error) {
+      if (canReply()) throw error;
+      return;
+    } finally { clearTimeout(timer); }
+    if (canReply(result)) reply(response,200,result);
+  }
+  function waitForReceipt(entry) {
+    if (!entry.receiptWait) {
+      // Concurrent readers share one bounded wait. A rejected operation is
+      // reported only after the session and chat have been checked again.
+      let timer;
+      const timeout=new Promise(resolve=>{timer=setTimeout(resolve,3000);});
+      entry.receiptWait=Promise.race([entry.promise.catch(()=>{}),timeout]).finally(()=>{
+        clearTimeout(timer);
+        delete entry.receiptWait;
+      });
+    }
+    return entry.receiptWait;
+  }
   let persistence = Promise.resolve();
   const mutateSessions = change => {
     const operation = persistence.catch(() => {}).then(async () => {
@@ -182,10 +254,11 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
   const waiters = new Set();
   let fastMetadata, fastMetadataRevision = 0;
   function getFastMetadata() {
-    const addresses = { ...connectionAddresses };
-    const networkPath = networkPathProvider() || {};
-    if (!fastMetadata || !sameConnectionAddresses(fastMetadata.connectionAddresses, addresses)
-        || !sameNetworkPath(fastMetadata.networkPath, networkPath)) {
+    const previousAddresses = fastMetadata?.connectionAddresses;
+    const sameAddresses = fastMetadata && sameConnectionAddresses(previousAddresses, connectionAddresses);
+    const addresses = sameAddresses ? previousAddresses : { ...connectionAddresses };
+    const networkPath = fastNetworkPathProvider(sameAddresses ? fastMetadata.networkPath : null) || {};
+    if (!sameAddresses || !sameNetworkPath(fastMetadata.networkPath, networkPath)) {
       fastMetadata = { desktopVersion, deviceId, connectionAddresses: addresses, networkPath };
       fastMetadataRevision++;
     }
@@ -249,6 +322,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
   bridge.on('changed', changed);
   const server = https.createServer(listenerOptions, handleRequest);
   async function handleRequest(request, response, confirmDirect) {
+    let uploadScope;
     try {
       request.socket.setTimeout(90000);
       // Native client only. Prevent browser-origin requests and CSRF pairing.
@@ -327,6 +401,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         if(request.method==='POST'&&!request.headers['content-type']?.startsWith('application/octet-stream'))throw fail(415,'文件上传需要二进制请求');
         request.setTimeout(60000,()=>request.destroy());
         const options={session:sessionHash,threadId,name:url.searchParams.get('name'),mime:url.searchParams.get('mime'),key:url.searchParams.get('key')||request.headers['idempotency-key'],authorized:()=>sessions.has(sessionHash)};
+        if (request.method === 'POST') uploadScope = {session:sessionHash, threadId};
         if (chunked) {
           const result = await uploadStore.chunk(request.method==='GET'?null:request, {...options, total:Number(request.headers['upload-length']),
             digest:request.headers['upload-sha256'], offset:request.method==='POST'?Number(request.headers['upload-offset']):null,
@@ -400,6 +475,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         }finally{fileReads--;}
       }
       if (request.method === 'DELETE' && url.pathname === '/v1/session') {
+        forgetWorkspace(sessions.get(sessionHash));
         try { await mutateSessions(() => sessions.delete(sessionHash)); } catch { throw fail(500, '撤销失败'); }
         syncWindows.delete(sessionHash);selections.delete(sessionHash);
         streams.get(sessionHash)?.stop();
@@ -421,10 +497,77 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/threads') {
+        let reload;
+        const scope = url.searchParams.get('reload');
+        if (scope !== null) {
+          const id = url.searchParams.get('threadId');
+          if (scope === 'one' ? !/^[a-zA-Z0-9_-]{1,128}$/.test(id || '') : scope !== 'all' || id !== null)
+            throw fail(400, '请选择要重新加载的会话');
+          if (!bridge.reloadThreads) throw fail(501, '当前版本不支持重新加载会话');
+          const device = sessions.get(sessionHash);
+          reload = await bridge.reloadThreads(id, () => sessions.get(sessionHash) === device && !response.destroyed);
+        }
         const threads=await bridge.catalog(), canCreateThreads=!!bridge.allowSelectedChats&&!!bridge.chatCreator;
         if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
         const workspaces=canCreateThreads ? Array.from(bridge.historyReader?.workspaces?.values()||[],({id,name})=>({id,name})) : [];
-        reply(response, 200, { threads,workspaces,canCreateThreads,canManageThreads:canCreateThreads }); return;
+        const grant = workspaceGrants.get(sessions.get(sessionHash));
+        reply(response, 200, { threads,workspaces,canCreateThreads,canManageThreads:canCreateThreads,reload,
+          ...(grant && {canCreateWorkspaces:true,workspaceRoots:[grant.creator.root]}) }); return;
+      }
+      const workspaceReceipt = request.method === 'GET' && url.pathname === '/v1/workspaces/receipt';
+      if (workspaceReceipt || request.method === 'POST' && url.pathname === '/v1/workspaces/new') {
+        const device = sessions.get(sessionHash), grant = workspaceGrants.get(device);
+        const authorized = () => !!grant && sessions.get(sessionHash) === device &&
+          workspaceGrants.get(device) === grant && !response.destroyed;
+        if (!authorized()) throw fail(403, '请先在电脑授权新建工作区');
+        const id = request.headers['idempotency-key'];
+        if (url.search || typeof id !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(id))
+          throw fail(400, '需要有效的工作区操作编号');
+        const key = `${sessionHash}:${id}`;
+        let result;
+        if (workspaceReceipt) {
+          const entry = workspaceReceipts.get(key);
+          if (entry?.workspace !== grant) { reply(response, 200, {state:'unknown'}); return; }
+          if (!entry.settled) { reply(response, 200, {state:'pending'}); return; }
+          result = await entry.promise;
+        } else {
+          const input = await body(request, 1024);
+          if (!authorized()) throw fail(403, '工作区创建授权已撤销');
+          grant.creator.validate(input);
+          const payloadHash = hash(JSON.stringify(['new-workspace',input.rootId,input.name]));
+          result = await runIdempotent(key, payloadHash, async () => {
+            const action = {at:new Date().toISOString(),deviceName:device.name,op:'new-workspace'};
+            let created;
+            try {
+              created = await grant.creator.create(input, authorized);
+            } catch (error) {
+              server.emit('controlAction', {...action,ok:false});
+              throw error;
+            }
+            server.emit('controlAction', {...action,ok:true});
+            const receipt = {directoryCreated:true,projectRegistered:true,sidebarVisible:null};
+            // Only a fresh desktop sidebar snapshot can confirm visibility, not project/list alone.
+            let deadline;
+            try {
+              const timeout = new Promise(resolve => { deadline = setTimeout(resolve, 2500, false); });
+              if (authorized() && await Promise.race([bridge.refreshCatalog?.({force:true}),timeout])
+                  && bridge.historyReader?.desktopWorkspaceCatalog) {
+                receipt.sidebarVisible = false;
+                for (const row of bridge.historyReader.workspaces.values()) {
+                  if (row.nativeId !== created.nativeId) continue;
+                  receipt.sidebarVisible = true;
+                  if (bridge.allowSelectedChats && bridge.chatCreator) receipt.workspaceId = row.id;
+                  break;
+                }
+              }
+            } catch { /* A failed read cannot undo a confirmed registration. */ }
+            finally { clearTimeout(deadline); }
+            return receipt;
+          }, {workspace:grant});
+        }
+        if (!authorized()) throw fail(403, '工作区创建授权已撤销，请先在电脑检查结果');
+        reply(response, 200, workspaceReceipt ? {state:'complete',id,result} : result);
+        return;
       }
       if(request.method==='POST'&&url.pathname==='/v1/desktop/reload'){
         const input=await body(request,256),id=request.headers['idempotency-key'];
@@ -456,15 +599,21 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
           || input.name !== undefined && (typeof input.name !== 'string' || input.name.length > 80))
           throw fail(400,'请选择项目，会话名称最多 80 字符');
         if(typeof id!=='string'||!/^[a-zA-Z0-9-]{16,80}$/.test(id))throw fail(400,'缺少有效操作编号');
+        if (!bridge.allowSelectedChats || !bridge.chatCreator) throw fail(403,'请先在电脑允许手机选择和新建会话');
         const key=`${sessionHash}:${id}`,payloadHash=hash(JSON.stringify({operation:'new-thread',...input}));
         try{
-          const created=await runIdempotent(key,payloadHash,async()=>{
+          const creationTarget=input.workspaceId!==undefined ? `workspaceId:${target}` : `baseThreadId:${target}`;
+          const operation=runIdempotent(key,payloadHash,async()=>{
             if(!sessions.has(sessionHash))throw fail(401,'设备授权已撤销');
-            return bridge.createThread(input, () => sessions.has(sessionHash));
-          });
-          if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
-          selections.set(sessionHash,created.id);reply(response,200,created);
-        }catch(error){throw fail(error.status||409,error.message);}return;
+            const previous=selections.get(sessionHash);
+            const created=await bridge.createThread(input, () => sessions.has(sessionHash));
+            if (!sessions.has(sessionHash)) throw fail(401,'设备授权已撤销');
+            if (selections.get(sessionHash)===previous) selectThread(sessionHash,created.id);
+            return created;
+          },{creationTarget});
+          const canRead = result => bridge.allowSelectedChats && bridge.chatCreator && (!result || hasThread(result.id));
+          await replyToWrite(response,sessionHash,id,operation,request.headers.prefer==='respond-async',canRead);
+        }catch(error){throw operationFailure(error);}return;
       }
       if(request.method==='POST'&&['/v1/threads/rename','/v1/threads/pin','/v1/threads/archive','/v1/threads/delete'].includes(url.pathname)){
         const op=url.pathname.slice('/v1/threads/'.length);
@@ -486,7 +635,9 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
                 else if(op==='pin'){if(typeof bridge.pinThread!=='function')throw fail(501,'当前版本不支持置顶会话');outcome=await bridge.pinThread(input.threadId,input.pinned);}
                 else if(op==='archive'){if(typeof bridge.archiveThread!=='function')throw fail(501,'当前版本不支持归档会话');outcome=await bridge.archiveThread(input.threadId);}
                 else {if(typeof bridge.deleteThread!=='function')throw fail(501,'当前版本不支持删除会话');outcome=await bridge.deleteThread(input.threadId);}
-                if(op==='archive'||op==='delete'){for(const[session,selected]of selections)if(selected===input.threadId)selections.delete(session);}
+                if (op==='archive' || op==='delete') {
+                  for (const [session, selected] of selections) if (selected.id===input.threadId) selectThread(session, undefined);
+                }
                 server.emit('controlAction',{...action,ok:true});changed();return outcome;
               }catch(error){server.emit('controlAction',{...action,ok:false});throw error;}
             }).finally(()=>{if(locks.get(input.threadId)===queued)locks.delete(input.threadId);});
@@ -530,7 +681,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
       if (request.method === 'GET' && url.pathname === '/v1/usage') {
         const requestedThreadId = url.searchParams.get('threadId');
         if (requestedThreadId && !hasThread(requestedThreadId)) throw fail(403, '聊天不在授权范围内');
-        const effectiveThreadId = requestedThreadId || selections.get(sessionHash) || undefined;
+        const effectiveThreadId = requestedThreadId || selectedThread(sessionHash);
         reply(response, 200, await bridge.usage(url.searchParams.get('date') || undefined, effectiveThreadId)); return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/prompts') {
@@ -574,15 +725,22 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/models') {
-        const threadId=url.searchParams.get('threadId');
-        if(!hasThread(threadId))throw fail(403,'聊天不在授权范围内');
-        try{reply(response,200,await bridge.modelOptions(threadId));}catch(error){throw fail(400,error.message);}return;
+        const threadId = url.searchParams.get('threadId');
+        if (!hasThread(threadId)) throw fail(403, '聊天不在授权范围内');
+        let options, failure;
+        try { options = await bridge.modelOptions(threadId); }
+        catch (error) { failure = fail(400, error.message); }
+        if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
+        if (!hasThread(threadId)) throw fail(403, '聊天不在授权范围内');
+        if (failure) throw failure;
+        reply(response, 200, options);
+        return;
       }
       if (request.method === 'POST' && url.pathname === '/v1/select') {
         const input = await body(request);
         if (typeof input.threadId !== 'string') throw fail(400, '需要聊天 ID');
         try { await bridge.openThread(input.threadId); } catch (error) { throw fail(error.code==='THREAD_NOT_FOUND'?404:403, error.message); }
-        selections.set(sessionHash,input.threadId);
+        selectThread(sessionHash,input.threadId);
         changed(); reply(response, 200, { selected: input.threadId }); return;
       }
       if (request.method === 'GET' && url.pathname === '/v1/state') {
@@ -595,7 +753,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
           streams.get(sessionHash)?.stop();
           const requestedAfter = url.searchParams.get('after') || '';
           const stream = streamState(response, previous => {
-            const threads = prioritizeThreads(bridge.snapshot(), selections.get(sessionHash));
+            const threads = prioritizeThreads(bridge.snapshot(), selectedThread(sessionHash));
             const threadId = threads[0]?.id;
             stream.threadId = threadId;
             stream.version = version;
@@ -607,7 +765,8 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
             const after = previous ? String(previous.version) : requestedAfter;
             const baseline = previous || (sameWindow && cached.prior && String(cached.prior.version) === after
               ? cached.prior : cached?.latest);
-            const result = mobileStateWindow(threads, baseline, version, after, timelineReplies, prefixMin);
+            const result = mobileStateWindow(threads, baseline, version, after, timelineReplies, prefixMin,
+              { reuseMetadataRows: true });
             if (fastReplies) appendBase = compactLiveReply(threads[0], result.payload, appendBase);
             const prior = sameWindow && previous === cached.latest ? previous : undefined;
             syncWindows.set(sessionHash, {latest:result.baseline, prior, threadId, timelineReplies, prefixMin});
@@ -639,25 +798,47 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         }
         if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
         if (url.searchParams.get('delta') === '1') {
-          const result = mobileStateWindow(prioritizeThreads(bridge.snapshot(),selections.get(sessionHash)), syncWindows.get(sessionHash)?.latest, version, url.searchParams.get('after'), timelineReplies);
+          const threads = prioritizeThreads(bridge.snapshot(), selectedThread(sessionHash));
+          const result = mobileStateWindow(threads, syncWindows.get(sessionHash)?.latest, version,
+            url.searchParams.get('after'), timelineReplies, 0, { reuseMetadataRows: true });
           syncWindows.set(sessionHash, {latest:result.baseline});
           reply(response, 200, { version, desktopVersion, deviceId, connectionAddresses, networkPath: networkPathProvider() || {}, ...result.payload });
-        } else reply(response, 200, { version, desktopVersion, deviceId, connectionAddresses, networkPath: networkPathProvider() || {}, threads: prioritizeThreads(bridge.snapshot(),selections.get(sessionHash)) });
+        } else reply(response, 200, { version, desktopVersion, deviceId, connectionAddresses, networkPath: networkPathProvider() || {}, threads: prioritizeThreads(bridge.snapshot(),selectedThread(sessionHash)) });
         return;
       }
       // A lost response is not permission to run a command again, even after a restart or eviction.
-      if (request.method === 'GET' && url.pathname === '/v1/command/receipt') {
+      const creationReceipt = url.pathname === '/v1/threads/new/receipt';
+      if (request.method === 'GET' && (creationReceipt || url.pathname === '/v1/command/receipt')) {
         const id = request.headers['idempotency-key'];
         const threadId = url.searchParams.get('threadId');
-        if (!/^[a-zA-Z0-9-]{16,80}$/.test(id || '') || !threadId) throw fail(400, '缺少操作编号或聊天');
-        if (!hasThread(threadId)) throw fail(403, '聊天不在授权范围内');
+        if (!/^[a-zA-Z0-9-]{16,80}$/.test(id || '')) throw fail(400,'缺少有效操作编号');
+        let creationTarget;
+        if (creationReceipt) {
+          const field=url.searchParams.has('workspaceId') ? 'workspaceId' : 'baseThreadId';
+          const target=url.searchParams.get(field);
+          if (!target?.trim() || url.searchParams.size!==1) throw fail(400,'缺少创建目标');
+          if (!bridge.allowSelectedChats || !bridge.chatCreator) throw fail(403,'手机新建会话授权已撤销');
+          creationTarget=`${field}:${target}`;
+        } else {
+          if (!threadId) throw fail(400, '缺少操作编号或聊天');
+          if (!hasThread(threadId)) throw fail(403, '聊天不在授权范围内');
+        }
         const entry = lookupOperation(`${sessionHash}:${id}`, now());
-        if (entry?.commandThread !== threadId) { reply(response, 200, { state: 'unknown' }); return; }
+        if (creationReceipt ? entry?.creationTarget !== creationTarget : entry?.commandThread !== threadId) {
+          reply(response, 200, { state: 'unknown' }); return;
+        }
+        if (!entry.settled && request.headers.prefer==='wait=3') {
+          await waitForReceipt(entry);
+          if (!sessions.has(sessionHash)) throw fail(401,'设备授权已撤销');
+          if (creationReceipt ? !bridge.allowSelectedChats || !bridge.chatCreator : !hasThread(threadId))
+            throw fail(403,'操作授权已变化');
+        }
         if (!entry.settled) { reply(response, 200, { state: 'pending' }); return; }
         let result;
         try { result = await entry.promise; }
-        catch (error) { throw fail(error.status || 409, error.message); }
+        catch (error) { throw operationFailure(error); }
         if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
+        if (creationReceipt && !hasThread(result.id)) throw fail(403,'新会话已不在授权范围内');
         reply(response, 200, { state: 'complete', id, result });
         return;
       }
@@ -672,8 +853,12 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
           if (input.confirmReplace !== true) throw fail(400, '请确认从这一轮重新生成');
         }
         if(['queue-resume','queue-send-now','queue-edit'].includes(input.op)&&(typeof input.messageId!=='string'||!input.messageId||input.messageId.length>160))throw fail(400,'缺少队列消息编号');
-        if (['start', 'steer','queue','queue-edit','history-edit'].includes(input.op) && (typeof input.text !== 'string' || input.text.length > 16000 || !input.text.trim() && (input.op==='queue-edit'||!input.attachments?.length))) throw fail(400, '请输入消息或选择附件，文字最多 16000 字符');
-
+        if (['start', 'steer', 'queue', 'queue-edit', 'history-edit'].includes(input.op)) {
+          const editing = input.op === 'queue-edit' || input.op === 'history-edit';
+          if (typeof input.text !== 'string' || (!input.text.trim() && (editing || !input.attachments?.length))) {
+            throw fail(400, editing ? '请输入消息内容' : '请输入消息或选择附件');
+          }
+        }
 
         if(input.attachments!==undefined&&(!['start','steer','queue'].includes(input.op)||!Array.isArray(input.attachments)||input.attachments.some(id=>typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id))))throw fail(400,'附件列表无效');
         if (!hasThread(input.threadId)) throw fail(403, '聊天不在授权范围内');
@@ -683,7 +868,7 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
         const payloadHash = hash(JSON.stringify(input));
         try {
           // Both success and failure stay cached until TTL or LRU eviction: an uncertain mutation is not replayed.
-          const result = await runIdempotent(key, payloadHash, () => {
+          const operation = runIdempotent(key, payloadHash, () => {
             const prior = locks.get(input.threadId) || Promise.resolve();
             const queued = prior.catch(() => {}).then(async () => {
               if (!sessions.has(sessionHash)) throw fail(401, '设备授权已撤销');
@@ -692,9 +877,9 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
               try {
                 let command=input;
                 if(input.attachments?.length){if(!uploadStore)throw fail(503,'电脑端尚未启用附件上传');const files=await uploadStore.resolve(input.attachments,sessionHash,input.threadId);await uploadStore.commit(files);command={...input,attachments:files};}
-                const outcome = await bridge.command(input.threadId, command);
+                const outcome = await bridge.command(input.threadId, command, {authorized:()=>sessions.has(sessionHash)});
                 if(input.op==='fork'&&outcome?.id&&sessions.has(sessionHash)){
-                  selections.set(sessionHash,outcome.id);
+                  selectThread(sessionHash,outcome.id);
                   changed(true);
                 }
                 server.emit('controlAction', { ...action, ok: true }); return outcome;
@@ -704,18 +889,28 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
             });
             locks.set(input.threadId, queued);
             return queued;
-          }, input.threadId);
-          reply(response, 200, result);
+          }, {commandThread:input.threadId});
+          const canRead = input.op === 'model' ? () => hasThread(input.threadId) : undefined;
+          await replyToWrite(response,sessionHash,id,operation,input.op==='model' && request.headers.prefer==='respond-async',canRead);
         }
-        catch (error) { throw fail(error.status || 409, error.message); }
+        catch (error) { throw operationFailure(error); }
         return;
       }
       throw fail(404, '接口不存在');
     } catch (error) {
       if(request.url.startsWith('/v1/upload')) server.emit('uploadFailure',{at:new Date().toISOString(),stage:request.method==='GET'?'resume':request.url.startsWith('/v1/upload/chunk')?'chunk':'upload',status:error.status||500});
       if(response.headersSent){response.destroy(error);return;}
+      if (uploadScope && error.status === 429 && error.reason === 'UPLOAD_CAPACITY') {
+        const {session, threadId} = uploadScope;
+        if (!sessions.has(session)) return reply(response,401,{error:'设备授权已撤销'});
+        const thread = currentThread(threadId);
+        if (!thread || thread.writable === false) return reply(response,403,{error:'此聊天未授权上传附件'});
+        return reply(response,429,{error:'电脑上传队列已满，请稍后重试',reason:'UPLOAD_CAPACITY',
+          activeUploads:uploadStore.activeFor(session,threadId)});
+      }
       reply(response, error.status || 500, { error: error.status ? error.message : '服务请求失败',
-        ...(error.reason==='UPLOAD_OFFSET_CHANGED' ? {reason:error.reason} : {}) });
+        ...(error.directoryCreated === true ? {directoryCreated:true,projectRegistered:null,sidebarVisible:null} : {}),
+        ...(['UPLOAD_OFFSET_CHANGED','OUTCOME_UNCONFIRMED'].includes(error.reason) ? {reason:error.reason} : {}) });
     }
   }
   manageStreams(server);
@@ -729,10 +924,32 @@ export function createGateway({ tls, bridge, uploadStore, computerFiles = new Co
     get pairingCode() { return pairingCode; },
     get pairingUntil() { return pairingUntil; },
     rotatePairing() { pairingCode = randomBytes(16).toString('hex'); pairingUntil = now() + pairingTtlMs; attempts.clear(); return { code: pairingCode, expiresAt: pairingUntil }; },
-    listDevices() { return [...sessions.values()].map(device => ({ id: device.tokenHash.slice(0, 24), name: device.name, direct: device.direct === true, createdAt: device.createdAt, lastSeen: device.lastSeen, recentlyOnline: !!device.lastSeen && now() - device.lastSeen < 45000 })); },
+    listDevices() { return [...sessions.values()].map(device => ({
+      id: device.tokenHash.slice(0, 24), name: device.name, direct: device.direct === true,
+      createdAt: device.createdAt, lastSeen: device.lastSeen, recentlyOnline: !!device.lastSeen && now() - device.lastSeen < 45000,
+      ...(eligible(device) && {workspaceSession, workspaceRoot:workspaceGrants.get(device)?.creator.root}),
+    })); },
+    async grantWorkspace(id, target, session) {
+      const device = deviceById(id);
+      if (!eligible(device) || !server.listening) throw fail(403, '仅支持已扫码配对的手机及已配置的桌面程序');
+      if (session !== workspaceSession) throw fail(409, '服务已变化，请刷新后确认');
+      if (workspaceGrants.has(device)) throw fail(409, '请先撤销原工作区授权');
+      const creator = new WorkspaceCreator(workspaceClient, await approveWorkspaceRoot(target));
+      if (deviceById(id) !== device || workspaceGrants.has(device) || !server.listening)
+        throw fail(409, '设备授权已变化，请刷新后确认');
+      workspaceGrants.set(device, {creator,keys:new Set()});
+      return creator.root;
+    },
+    revokeWorkspace(id, rootId) {
+      const device = deviceById(id), grant = workspaceGrants.get(device);
+      if (!grant || grant.creator.root.id !== rootId) throw fail(409, '工作区授权已变化，请刷新后确认');
+      forgetWorkspace(device);
+      return {revoked:true};
+    },
     async revokeDevice(id) {
-      const key = [...sessions.keys()].find(key => key.slice(0, 24) === id);
+      const device = deviceById(id), key = device?.tokenHash;
       if (!key) throw fail(404, '设备不存在');
+      forgetWorkspace(device);
       await mutateSessions(() => sessions.delete(key)); streams.get(key)?.stop(); syncWindows.delete(key);selections.delete(key); changed(); return { revoked: true };
     },
   };

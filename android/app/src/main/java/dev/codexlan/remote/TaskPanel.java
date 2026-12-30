@@ -16,6 +16,8 @@ import android.view.View;
 import android.widget.*;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
 import java.util.function.Consumer;
 
@@ -27,10 +29,13 @@ final class TaskPanel {
         {"fork","创建聊天分支","从当前上下文继续","fork"},
         {"compact","压缩","压缩当前上下文","compact"}
     };
+    private static final int MAX_QUERY_LENGTH = java.util.Arrays.stream(COMMANDS)
+        .mapToInt(row -> Math.max(row[0].length(), row[1].length())).max().orElse(0);
     private final UiKit ui;
     private final ComposerEditText input;
     private final SharedPreferences prefs;
     private final Sender sender;
+    private final Runnable requestCompact;
     private final ScrollView menu;
     private final LinearLayout choices;
     private final TextView goal, mode, notice;
@@ -39,7 +44,17 @@ final class TaskPanel {
     private JSONObject thread, data=new JSONObject();
     private boolean online, planning, composingGoal;
     private int selectedTab;
-    private TextView goalTab;
+    private TextView goalTab, changesTab;
+    private static final int CHANGES = 8;
+    private String computer="";
+    private FileChanges.Access changeAccess=new FileChanges.Access();
+    private boolean changesAllowed;
+    private List<ChatRows.Row> changeSource = Collections.emptyList();
+    private FileChangeList changes;
+    private ListView changeList;
+    private ScrollView scroller;
+    private Dialog diffDialog;
+    private FileChanges.Edit shownEdit;
     private String goalVersion="";
     private Dialog drawer, editor, detail;
     private LinearLayout content;
@@ -54,11 +69,13 @@ final class TaskPanel {
     private RichMessageView livePlan;
     private final java.util.LinkedHashSet<String> history=new java.util.LinkedHashSet<>();
 
-    TaskPanel(UiKit ui, SplitHost split, LinearLayout dock, ComposerEditText input, Button button, Sender sender) {
+    TaskPanel(UiKit ui, SplitHost split, LinearLayout dock, ComposerEditText input, Button button, Sender sender,
+              Runnable requestCompact) {
         this.split=split;
         this.ui=ui;
         this.input=input;
         this.sender=sender;
+        this.requestCompact=requestCompact;
         this.button=button;
         prefs=ui.activity.getSharedPreferences("task-panel",Context.MODE_PRIVATE);
         button.setOnClickListener(v->{
@@ -218,9 +235,12 @@ final class TaskPanel {
         catch(Exception e){throw new IllegalArgumentException(e);}
         return out;
     }
-    static boolean matches(String value,String command){
-        if(value.isEmpty()||"/／".indexOf(value.charAt(0))<0)return false;
-        String query=value.substring(1).toLowerCase(Locale.ROOT);
+    private static boolean canFilter(CharSequence value) {
+        return value.length() > 0 && value.length() - 1 <= MAX_QUERY_LENGTH && "/／".indexOf(value.charAt(0)) >= 0;
+    }
+    static boolean matches(CharSequence value,String command){
+        if (!canFilter(value)) return false;
+        String query=value.toString().substring(1).toLowerCase(Locale.ROOT);
         for(String[] row:COMMANDS)if(row[0].equals(command))return row[0].startsWith(query)||row[1].contains(query);
         return false;
     }
@@ -248,10 +268,11 @@ final class TaskPanel {
         for(int i=0;i<list.length();i++)if("running".equals(list.optJSONObject(i).optString("status")))count++;
         return count;
     }
-    void bind(String computer,String id,JSONObject current,boolean connected){
+    void bind(String computer,String id,JSONObject current,JSONObject state){
         String next=computer+"/"+id;
         if(!key.equals(next)){
             close();
+            this.computer=computer;
             key=next;threadId=id;signature="";data=new JSONObject();
             history.clear();
             goal.setSingleLine(true);
@@ -263,7 +284,11 @@ final class TaskPanel {
         }
         JSONObject previous=data.optJSONObject("compaction");
         thread=current;
-        online=connected&&current!=null&&current.optBoolean("ready")&&!current.optBoolean("metadataOnly");
+        changesAllowed=current!=null&&id.equals(current.opt("id"))
+            &&changeAccess.allows(state,computer,id,SessionService.archives.hides(computer,id));
+        boolean removed=!changesAllowed&&!changeSource.isEmpty();
+        if(removed)clearChanges();
+        online=state.optBoolean("online")&&current!=null&&current.optBoolean("ready")&&!current.optBoolean("metadataOnly");
         JSONObject tasks=current==null?null:current.optJSONObject("tasks");
         if(tasks!=null&&(online||data.length()==0))
             data=mergeTasks(data,tasks);
@@ -277,24 +302,44 @@ final class TaskPanel {
         button.setVisibility(mask==0?View.GONE:View.VISIBLE);
         if(mask==0&&drawer!=null&&drawer.isShowing())drawer.dismiss();
         String version=data.optString("version")+":"+mask+online+supported()+MobileState.activeTurnId(thread);
-        if(signature.equals(version))return;
+        if(!removed&&signature.equals(version))return;
         signature=version;
         if(conflict!=null)conflict.setVisibility(editingVersion.equals(plan().optString("version"))?View.GONE:View.VISIBLE);
-        button.setContentDescription("任务管理，"+running()+" 个子代理执行中");
+        describeButton();
         refreshBar();
         refreshDrawer();
     }
     private boolean supported(){return thread!=null&&thread.optBoolean("tasksSupported");}
-    private int mask(){return tabMask(data)|(history.isEmpty()?0:2);}
-    void history(java.util.List<ChatRows.Row> rows){
+    private void describeButton(){
+        button.setContentDescription("任务管理"+(changeSource.isEmpty()?"":"，文件变更")+"，"+running()+" 个子代理执行中");
+    }
+    private int mask(){return tabMask(data)|(history.isEmpty()?0:2)|(changeSource.isEmpty()?0:CHANGES);}
+    void history(List<ChatRows.Row> rows){
         java.util.LinkedHashSet<String> loaded=new java.util.LinkedHashSet<>();
-        for(ChatRows.Row row:rows)if("plan".equals(row.type)&&!row.data.optBoolean("streaming"))
-            loaded.add(row.data.optString("text"));
-        if(loaded.equals(history))return;
+        FileChanges.Source edits=new FileChanges.Source();
+        for(ChatRows.Row row:rows){
+            if("plan".equals(row.type)&&!row.data.optBoolean("streaming"))loaded.add(row.data.optString("text"));
+            if(changesAllowed)edits.accept(row);
+        }
+        boolean tabsChanged=edits.records().isEmpty()!=changeSource.isEmpty();
+        if(!FileChanges.same(changeSource,edits.records())){
+            if(edits.records().isEmpty())clearChanges();
+            else{
+                changeSource=edits.records();
+                if(selectedTab==CHANGES&&drawer!=null&&drawer.isShowing()){
+                    changes.update(changeSource);
+                    if(shownEdit!=null&&!changes.contains(shownEdit))dismissDiff();
+                }else if(changes!=null&&changes.getCount()>0)changes.update(Collections.emptyList());
+            }
+        }
+        boolean plansChanged=!loaded.equals(history);
+        if(!tabsChanged&&!plansChanged)return;
         history.clear();
         history.addAll(loaded);
+        describeButton();
         button.setVisibility(mask()==0?View.GONE:View.VISIBLE);
-        drawerKey="";
+        if(mask()==0&&drawer!=null&&drawer.isShowing())drawer.dismiss();
+        if(plansChanged&&selectedTab==2)drawerKey="";
         refreshDrawer();
     }
     private boolean available(){
@@ -344,19 +389,18 @@ final class TaskPanel {
         else if(planning&&"queue".equals(payload.optString("op"))){ui.toast("计划模式请等待本轮结束再发送");return false;}
         return true;
     }
-    double percent(){
-        JSONObject metrics=UsagePresentation.latestTurnUsage(thread);
-        return data.optDouble("contextPercent",metrics==null?Double.NaN:metrics.optDouble("contextPercent",Double.NaN));
+    double liveContextPercent(){
+        return UsagePresentation.contextPercent(thread==null?null:thread.optJSONObject("tasks"));
     }
     String usage(){
-        double percent=percent();
-        return Double.isFinite(percent)?String.format(Locale.ROOT,"已用 %.1f%%",percent):"用量待确认";
+        return UsagePresentation.currentContextText(UsagePresentation.latestTurnUsage(thread),liveContextPercent());
     }
-    void filter(String value){
-        if(value.isEmpty()||"/／".indexOf(value.charAt(0))<0){dismissMenu();return;}
+    void filter(CharSequence value){
+        if (!canFilter(value)) { dismissMenu(); return; }
+        String commandText = value.toString();
         choices.removeAllViews();
         for(String[] item:COMMANDS){
-            if(!matches(value,item[0]))continue;
+            if(!matches(commandText,item[0]))continue;
             LinearLayout row=new LinearLayout(ui.activity);
             row.setGravity(Gravity.CENTER_VERTICAL);
             Button icon=ui.icon(item[3],item[1],false);
@@ -409,12 +453,44 @@ final class TaskPanel {
                 refreshBar();
             }
             case "fork" -> confirm("创建聊天分支","保留原聊天，在新分支中继续当前对话。","创建",()->send(fields("op","fork"),r->{}));
-            case "compact" -> {
-                if(!MobileState.activeTurnId(thread).isEmpty()){ui.toast("请等待当前任务完成");return;}
-                JSONObject c=data.optJSONObject("compaction");
-                String previous=c==null?"":"\n上次压缩 · "+status(c.optString("status"));
-                confirm("压缩上下文",usage()+previous,"压缩",()->send(fields("op","compact"),r->ui.toast("已提交压缩请求")));
+            case "compact" -> requestCompact.run();
+        }
+    }
+
+    record CompactTarget(String computer, String chat, int generation, int selection, String turn, String version) {
+        private static CompactTarget from(JSONObject thread, String computer, String chat, int generation, int selection) {
+            if (thread == null || !chat.equals(thread.opt("id")) || !thread.optBoolean("ready")
+                    || !thread.optBoolean("writable") || !thread.optBoolean("tasksSupported")
+                    || thread.optBoolean("metadataOnly") || thread.optBoolean("ownerPending") || thread.optBoolean("historyPending")
+                    || thread.optJSONArray("approvals") != null && thread.optJSONArray("approvals").length() > 0
+                    || thread.optJSONArray("questions") != null && thread.optJSONArray("questions").length() > 0
+                    || "active".equals(thread.optString("runtimeStatus")) || ConversationStatus.working(thread)
+                    || !MobileState.activeTurnId(thread).isEmpty()) return null;
+            JSONObject tasks = thread.optJSONObject("tasks");
+            if (tasks == null || !(tasks.opt("version") instanceof String version) || version.isEmpty()) return null;
+            JSONObject compact = tasks.optJSONObject("compaction");
+            if (compact != null && "inProgress".equals(compact.optString("status"))) return null;
+            JSONArray turns = thread.optJSONArray("turns");
+            JSONObject last = turns == null ? null : turns.optJSONObject(turns.length() - 1);
+            if (last == null || !(last.opt("id") instanceof String turn) || turn.isEmpty()
+                    || "inProgress".equals(last.optString("status"))) return null;
+            return new CompactTarget(computer, chat, generation, selection, turn, version);
+        }
+
+        static CompactTarget capture(JSONObject shown, JSONObject latest, String computer, String chat,
+                                     int generation, int selection) {
+            if (latest == null || !latest.optBoolean("online") || !ChatCatalog.contains(latest, computer, chat)
+                    || !chat.equals(latest.optString("selectedThreadId", chat))) return null;
+            CompactTarget target = from(shown, computer, chat, generation, selection);
+            if (target == null) return null;
+            JSONArray threads = latest.optJSONArray("threads");
+            for (int i = 0; threads != null && i < threads.length(); i++) {
+                JSONObject row = threads.optJSONObject(i);
+                if (row != null && chat.equals(row.opt("id"))) {
+                    return target.equals(from(row, computer, chat, generation, selection)) ? target : null;
+                }
             }
+            return null;
         }
     }
     private void send(JSONObject payload,Consumer<JSONObject> done){
@@ -451,6 +527,7 @@ final class TaskPanel {
         prefs.edit().remove("goalMode/"+key).remove("goalVersion/"+key).apply();
         refreshBar();
     }
+    boolean composingGoal(){return composingGoal;}
     boolean submitGoal(boolean files){
         if(!composingGoal)return false;
         if(files){ui.toast("目标仅支持文字，请先移除附件");return true;}
@@ -520,6 +597,15 @@ final class TaskPanel {
             |(p!=null&&(!p.optString("body").trim().isEmpty()||steps!=null&&steps.length()>0||p.optBoolean("streaming"))?2:0)
             |(data.optJSONObject("goal")!=null?4:0);
     }
+    private int tabBit(TextView tab){
+        return tab==agentTab?1:tab==planTab?2:tab==goalTab?4:CHANGES;
+    }
+    static int visibleTab(int mask,int selected){
+        return (mask&selected)!=0?selected:Integer.lowestOneBit(mask);
+    }
+    private void revealTab(TextView tab){
+        if(tab.isSelected()&&tab.isShown())tab.requestRectangleOnScreen(new Rect(0,0,tab.getWidth(),tab.getHeight()),true);
+    }
     private void open(boolean showPlans){
         selectedTab=showPlans?2:1;
         if(drawer!=null&&drawer.isShowing()){refreshDrawer();return;}
@@ -527,25 +613,61 @@ final class TaskPanel {
         drawerKey="";
         LinearLayout page=ui.panel(drawer,"");
         page.removeViewAt(0);
+        LinearLayout bar=new LinearLayout(ui.activity);
+        HorizontalScrollView strip=new HorizontalScrollView(ui.activity);
+        strip.setFillViewport(true);
         LinearLayout tabs=new LinearLayout(ui.activity);
+        strip.addView(tabs);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.addView(strip,new LinearLayout.LayoutParams(0,-2,1));
         agentTab=label("",ui.foreground);
         planTab=label("计划",ui.foreground);
         goalTab=label("目标",ui.foreground);
-        for(TextView tab:new TextView[]{agentTab,planTab,goalTab}){
+        changesTab=label("变更",ui.foreground);
+        for(TextView tab:new TextView[]{agentTab,planTab,goalTab,changesTab}){
             tab.setSingleLine(true);
-            tab.setPadding(0,0,0,0);
+            tab.setMinimumHeight(ui.dp(44));
             tab.setGravity(Gravity.CENTER);
-            tab.setOnClickListener(v->{selectedTab=v==agentTab?1:v==planTab?2:4;refreshDrawer();});
-            tabs.addView(tab,new LinearLayout.LayoutParams(0,ui.dp(44),1));
+            tab.setOnClickListener(v->{selectedTab=tabBit(tab);refreshDrawer();});
+            tab.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
+                if(v.isSelected()&&(l!=ol||r!=or))v.post(()->revealTab(tab));
+            });
+            tabs.addView(tab,new LinearLayout.LayoutParams(-2,-2,1));
         }
+        strip.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
+            if(r-l!=or-ol)for(int i=0;i<tabs.getChildCount();i++){
+                TextView tab=(TextView)tabs.getChildAt(i);
+                if(tab.isSelected())v.post(()->revealTab(tab));
+            }
+        });
         Button close=ui.icon("close","关闭任务面板",false);
         close.setOnClickListener(v->drawer.dismiss());
-        tabs.addView(close,new LinearLayout.LayoutParams(ui.dp(44),ui.dp(44)));
-        page.addView(tabs);
-        ScrollView scroller=new ScrollView(ui.activity);
+        bar.addView(close,new LinearLayout.LayoutParams(ui.dp(44),ui.dp(44)));
+        page.addView(bar);
+        scroller=new ScrollView(ui.activity);
         content=ui.vertical();
         scroller.addView(content);
         page.addView(scroller,new LinearLayout.LayoutParams(-1,0,1));
+        changes=new FileChangeList(ui);
+        changeList=new ListView(ui.activity);
+        changeList.setDivider(null);
+        changeList.setAdapter(changes);
+        changeList.setVisibility(View.GONE);
+        changeList.setOnItemClickListener((parent,view,position,id)->{
+            if(parent==changeList&&selectedTab==CHANGES&&position>=0&&position<changes.getCount()
+                &&changes.getItem(position) instanceof FileChanges.Edit edit&&view.getTag()==edit&&!edit.diff().isEmpty())showDiff(edit);
+        });
+        page.addView(changeList,new LinearLayout.LayoutParams(-1,0,1));
+        // SplitHost.Pane removes the page directly, without Dialog's dismiss listener.
+        page.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener(){
+            @Override public void onViewAttachedToWindow(View v){}
+            @Override public void onViewDetachedFromWindow(View v){
+                if(changeList.getParent()!=v)return;
+                dismissDiff();
+                changes.update(Collections.emptyList());
+                drawerKey="";
+            }
+        });
         drawer.show();
         if(split.wide()){refreshDrawer();return;}
         int width=Math.min(ui.dp(460),ui.activity.getResources().getDisplayMetrics().widthPixels-ui.dp(16));
@@ -559,14 +681,28 @@ final class TaskPanel {
         agentTab.setText("子代理 "+running());
         agentTab.setContentDescription("子代理，"+running()+" 个运行中");
         int mask=mask();
-        if((mask&selectedTab)==0)selectedTab=Integer.lowestOneBit(mask);
-        for(TextView tab:new TextView[]{agentTab,planTab,goalTab}){
-            int bit=tab==agentTab?1:tab==planTab?2:4;
+        if(mask==0){drawer.dismiss();return;}
+        selectedTab=visibleTab(mask,selectedTab);
+        for(TextView tab:new TextView[]{agentTab,planTab,goalTab,changesTab}){
+            int bit=tabBit(tab);
             tab.setVisibility((mask&bit)==0?View.GONE:View.VISIBLE);
             boolean selected=selectedTab==bit;
+            if(selected&&!tab.isSelected())tab.post(()->revealTab(tab));
             tab.setSelected(selected);
             tab.setTextColor(selected?ui.accent:ui.muted);
             tab.setBackground(ui.rounded(selected?ui.surface(48,50,54):Color.TRANSPARENT,10));
+        }
+        scroller.setVisibility(selectedTab==CHANGES?View.GONE:View.VISIBLE);
+        changeList.setVisibility(selectedTab==CHANGES?View.VISIBLE:View.GONE);
+        if(selectedTab==CHANGES){
+            if(!"changes".equals(drawerKey)){
+                livePlan=null;
+                MessageBody.dispose(content);
+                content.removeAllViews();
+                drawerKey="changes";
+                changes.update(changeSource);
+            }
+            return;
         }
         JSONObject p=plan();
         boolean generating=selectedTab==2&&p.optBoolean("streaming");
@@ -603,6 +739,42 @@ final class TaskPanel {
             group.setOnClickListener(v->agentDetail(agent));
             content.addView(group);
         }
+    }
+    private void showDiff(FileChanges.Edit edit){
+        JSONObject latest=SessionService.latest;
+        if(!changesAllowed||SessionService.archives.hides(computer,threadId)
+                ||latest!=null&&!ChatCatalog.contains(latest,computer,threadId)){
+            changesAllowed=false;
+            clearChanges();
+            describeButton();
+            button.setVisibility(mask()==0?View.GONE:View.VISIBLE);
+            refreshDrawer();
+            return;
+        }
+        dismissDiff();
+        shownEdit=edit;
+        Dialog dialog=diffDialog=ui.fullscreenDialog();
+        LinearLayout page=scroll(dialog,"文件变更");
+        page.addView(ui.text(edit.path().isEmpty()?edit.name():edit.path(),14,ui.foreground));
+        page.addView(ui.text(edit.lines().isEmpty()?"行数未知":edit.lines(),13,ui.muted));
+        if(edit.partial())page.addView(ui.text("工具记录已截断，差异可能不完整",13,ui.muted));
+        TextView body=ui.text(edit.diff(),13,ui.foreground);
+        body.setTypeface(android.graphics.Typeface.MONOSPACE);
+        body.setTextIsSelectable(true);
+        body.setTextDirection(View.TEXT_DIRECTION_LTR);
+        page.addView(body);
+        dialog.setOnDismissListener(d->{if(diffDialog==dialog){diffDialog=null;shownEdit=null;}});
+        dialog.show();
+    }
+    void dismissDiff(){
+        if(diffDialog!=null)diffDialog.dismiss();
+        diffDialog=null;
+        shownEdit=null;
+    }
+    private void clearChanges(){
+        dismissDiff();
+        if(changes!=null)changes.update(Collections.emptyList());
+        changeSource=Collections.emptyList();
     }
     private void agentDetail(JSONObject agent){
         Dialog dialog=detail=ui.fullscreenDialog();
@@ -778,5 +950,8 @@ final class TaskPanel {
         if(editor!=null)editor.dismiss();
         if(drawer!=null)drawer.dismiss();
         if(detail!=null)detail.dismiss();
+        changesAllowed=false;
+        changeAccess=new FileChanges.Access();
+        clearChanges();
     }
 }

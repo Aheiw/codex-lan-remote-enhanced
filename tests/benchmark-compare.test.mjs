@@ -45,6 +45,31 @@ test('independent first download crosses Android and desktop in the reviewed ord
   assert.throws(() => summarizeComparison(plan, samples), /Unexpected comparison order/);
 });
 
+test('opt-in client stages use only progress times from the same download', () => {
+  for (const mode of ['all', 'download']) {
+    const plan = comparisonPlan(mode, 4096, 'progress-v1');
+    const row = transfer(plan, 'A', 0);
+    row.clientDownloads = [
+      { responseMs: 3.1, firstBlockMs: 3.3, halfMs: 65, lastBlockMs: 122 },
+      { responseMs: 1, firstBlockMs: 1, halfMs: 30, lastBlockMs: 49.9 },
+    ];
+    const [sample] = validateRun(plan, [structuredClone(row)], 0);
+    assert.deepEqual(plan.metrics.filter(key => /^(client|warmClient)/.test(key)).map(key => sample[key]),
+      [3.1, 0.2, 61.7, 57, 3, 1, 0, 29, 19.9, 0.1]);
+    assert.throws(() => validateRun(comparisonPlan(mode), [row], 0), /Unexpected client/);
+    assert.throws(() => validateRun(plan, [transfer(plan, 'A', 0)], 0), /Missing client/);
+    for (const patch of [{ responseMs: -1 }, { firstBlockMs: null }, { halfMs: 0.5 },
+      { lastBlockMs: 50.01 }, { halfMs: Infinity }]) {
+      const invalid = structuredClone(row);
+      Object.assign(invalid.clientDownloads[1], patch);
+      assert.throws(() => validateRun(plan, [invalid], 0), /series|Out-of-order/);
+    }
+    row.clientDownloads.pop();
+    assert.throws(() => validateRun(plan, [row], 0), /Missing client/);
+  }
+  assert.throws(() => comparisonPlan('cut', 4096, 'progress-v1'), /Invalid download trace/);
+});
+
 test('transfer verification, input size, receipt count, resume position and overlap are mandatory', () => {
   const plan = comparisonPlan('all');
   for (const patch of [{ verified: false }, { mib: 1 }, { ackMs: 80 }, { executions: 10 }, { resumedAt: 0 },

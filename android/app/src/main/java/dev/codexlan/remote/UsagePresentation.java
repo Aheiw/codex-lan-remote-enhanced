@@ -1,7 +1,10 @@
 package dev.codexlan.remote;
 
+import java.math.BigDecimal;
 import java.text.NumberFormat;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -220,7 +223,50 @@ final class UsagePresentation {
         sums[4] += Math.max(0L, source.optLong("calls"));
     }
 
+    private static String contextCount(long tokens) {
+        return BigDecimal.valueOf(tokens, 3).stripTrailingZeros().toPlainString() + "k";
+    }
+
+    static double contextPercent(JSONObject usage) {
+        Object value = usage == null ? null : usage.opt("contextPercent");
+        if (!(value instanceof Number number)) return Double.NaN;
+        double percent = number.doubleValue();
+        return percent >= 0 && percent <= 100 ? percent : Double.NaN;
+    }
+
+    private static long count(JSONObject usage, String key) {
+        if (usage == null || !(usage.opt(key) instanceof Number number)) return -1;
+        long value = number.longValue();
+        return value >= 0 && value <= 9_007_199_254_740_991L && number.doubleValue() == value ? value : -1;
+    }
+
+    private static long contextUsed(JSONObject usage) {
+        long used = count(usage, "contextUsed");
+        // The gateway also uses zero with a null percentage for a missing last call.
+        return used == 0 && contextPercent(usage) != 0 ? -1 : used;
+    }
+
+    private static String contextText(JSONObject usage) {
+        double percent = contextPercent(usage);
+        long used = contextUsed(usage);
+        long limit = count(usage, "contextLimit");
+        String ratio = Double.isFinite(percent) ? percentText(percent) : "";
+        if (limit <= 0 || used < 0) return ratio;
+        return contextCount(used) + "/" + contextCount(limit) + (ratio.isEmpty() ? "" : " (" + ratio + ")");
+    }
+
+    static String currentContextText(JSONObject usage, double livePercent) {
+        // A newer live reading may only have a percentage, e.g. after compaction.
+        if (Double.isFinite(livePercent) && livePercent != contextPercent(usage)) return "已用 " + percentText(livePercent);
+        String context = contextText(usage);
+        return context.isEmpty() ? "用量待确认" : "已用 " + context;
+    }
+
     static String turnSummaryText(JSONObject usage) {
+        return turnSummaryText(usage, true);
+    }
+
+    private static String turnSummaryText(JSONObject usage, boolean includeContext) {
         if (usage == null) return "";
         long total = usage.optLong("total");
         long input = usage.optLong("input");
@@ -229,8 +275,6 @@ final class UsagePresentation {
         long cached = usage.optLong("cached");
         long calls = usage.optLong("calls");
         long durationMs = usage.has("durationMs") && !usage.isNull("durationMs") ? usage.optLong("durationMs", -1) : -1;
-        long ctxUsed = usage.optLong("contextUsed");
-        long ctxLimit = usage.optLong("contextLimit");
 
         StringBuilder sb = new StringBuilder();
         sb.append("本轮调用合计 ").append(fullCount(total));
@@ -240,18 +284,14 @@ final class UsagePresentation {
         if (usage.has("cacheHitPercent") && !usage.isNull("cacheHitPercent")) {
             sb.append(" · 缓存命中率 ").append(percentText(usage.optDouble("cacheHitPercent")));
         }
-        if (ctxLimit > 0 && ctxUsed > 0) {
-            sb.append(" · 上下文 ").append(fullCount(ctxUsed)).append("/").append(fullCount(ctxLimit));
-            if (usage.has("contextPercent") && !usage.isNull("contextPercent")) {
-                sb.append(" (").append(percentText(usage.optDouble("contextPercent"))).append(")");
-            }
-        }
+        String context = includeContext ? contextText(usage) : "";
+        if (!context.isEmpty()) sb.append(" · 上下文 ").append(context);
         if (calls > 0) sb.append(" · 调用 ").append(calls).append(" 次");
         if (durationMs >= 0) sb.append(" · 耗时 ").append(durationText(durationMs));
         return sb.toString();
     }
 
-    static String composerStatusText(JSONObject usage) {
+    private static String performanceText(JSONObject usage, boolean includeCache) {
         if (usage == null) return "";
         StringBuilder sb = new StringBuilder();
         long tps = usage.has("tps") && !usage.isNull("tps") ? usage.optLong("tps", -1) : -1;
@@ -261,15 +301,71 @@ final class UsagePresentation {
             if (sb.length() > 0) sb.append(" · ");
             sb.append("首 token ").append(durationText(ttftMs));
         }
-        if (usage.has("cacheHitPercent") && !usage.isNull("cacheHitPercent")) {
+        if (includeCache && usage.has("cacheHitPercent") && !usage.isNull("cacheHitPercent")) {
             if (sb.length() > 0) sb.append(" · ");
             sb.append("缓存命中 ").append(percentText(usage.optDouble("cacheHitPercent")));
         }
-        if (usage.has("contextPercent") && !usage.isNull("contextPercent")) {
-            if (sb.length() > 0) sb.append(" · ");
-            sb.append("上下文 ").append(percentText(usage.optDouble("contextPercent")));
-        }
         return sb.toString();
+    }
+
+    static String composerStatusText(JSONObject usage, double fallbackPercent) {
+        String context = contextText(usage);
+        if (Double.isFinite(fallbackPercent) && fallbackPercent != contextPercent(usage)) {
+            context = context.isEmpty() ? percentText(fallbackPercent) : context + " · 当前 " + percentText(fallbackPercent);
+        }
+        String performance = performanceText(usage, true);
+        if (context.isEmpty()) return performance;
+        return "上下文 " + context + (performance.isEmpty() ? "" : " · " + performance);
+    }
+
+    static String contextDetails(JSONObject usage, double livePercent) {
+        String current = currentContextText(usage, livePercent);
+        String performance = performanceText(usage, false);
+        boolean differentReading = Double.isFinite(livePercent) && livePercent != contextPercent(usage);
+        String summary = turnSummaryText(usage, differentReading);
+        return current + (performance.isEmpty() ? "" : "\n" + performance) + (summary.isEmpty() ? "" : "\n" + summary);
+    }
+
+    static String contextChange(JSONObject thread) {
+        if (thread == null || thread.optBoolean("metadataOnly") || thread.optBoolean("historyPending")) return "";
+        JSONArray turns = thread.optJSONArray("turns");
+        if (turns == null || turns.length() < 2) return "";
+        JSONObject previous = turns.optJSONObject(turns.length() - 2);
+        JSONObject latest = turns.optJSONObject(turns.length() - 1);
+        if (previous == null || latest == null || !"completed".equals(previous.optString("status"))
+                || !(previous.opt("id") instanceof String beforeId) || beforeId.isEmpty()
+                || !(latest.opt("id") instanceof String afterId) || afterId.isEmpty() || beforeId.equals(afterId)) return "";
+        JSONArray order = thread.optJSONArray(thread.optBoolean("historyPartial") ? "recentTurnOrder" : "turnOrder");
+        if (order != null && (order.length() < 2 || !beforeId.equals(order.opt(order.length() - 2))
+                || !afterId.equals(order.opt(order.length() - 1)))) return "";
+        JSONObject before = previous.optJSONObject("usage"), after = latest.optJSONObject("usage");
+        long first = contextUsed(before), last = contextUsed(after), limit = count(after, "contextLimit");
+        if (first < 0 || last < 0 || limit <= 0 || limit != count(before, "contextLimit")
+                || !(after.opt("model") instanceof String model) || model.trim().isEmpty() || "unknown".equalsIgnoreCase(model)
+                || !model.equals(before.opt("model")) || !after.optString("provider").equals(before.optString("provider"))) return "";
+        long change = last - first;
+        String delta = change == 0 ? "持平" : (change > 0 ? "+" : "") + contextCount(change);
+        return "最近两轮 " + contextCount(first) + " → " + contextCount(last) + "（" + delta + "）";
+    }
+
+    static String compactionText(JSONObject tasks) {
+        JSONObject compact = tasks == null ? null : tasks.optJSONObject("compaction");
+        if (compact == null) return "";
+        String status = compact.optString("status");
+        long time = count(compact, "completedAtMs");
+        if ("completed".equals(status) && time >= 1_000_000_000_000L && time < 10_000_000_000_000L
+                && compact.opt("turnId") instanceof String id && !id.isEmpty()) {
+            return "最近压缩 " + new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).format(new Date(time));
+        }
+        return "最近压缩 · " + TaskPanel.status(status);
+    }
+
+    static String contextOverview(JSONObject thread) {
+        JSONObject tasks = thread == null ? null : thread.optJSONObject("tasks");
+        String details = contextDetails(latestTurnUsage(thread), contextPercent(tasks));
+        String change = contextChange(thread);
+        String compact = compactionText(tasks);
+        return details + (change.isEmpty() ? "" : "\n\n" + change) + (compact.isEmpty() ? "" : "\n" + compact);
     }
 
     static JSONObject latestTurnUsage(JSONObject thread) {

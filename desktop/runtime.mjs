@@ -53,8 +53,9 @@ export class GatewayRuntime {
     const connectionAddresses = { primary: `https://${config.host}:${config.port}` };
     const directHosts = [];
     const uploadStore=new UploadStore(join(this.root,'uploads'));await uploadStore.ready;
-    const gateway = createGateway({ tls: this.tls, bridge, uploadStore, desktopVersion, deviceId: this.identity.deviceId, deviceName: config.name, connectionAddresses,
+    const gateway = createGateway({ tls: this.tls, bridge, workspaceClient:bridge.chatCreator, uploadStore, desktopVersion, deviceId: this.identity.deviceId, deviceName: config.name, connectionAddresses,
       networkPathProvider: () => this.connectionPathProvider?.() || {},
+      fastNetworkPathProvider: previous => this.connectionPathProvider?.(previous) || {},
       lanNoPair: config.lanNoPair, directHosts, devices, saveDevices: value => atomicJson(devicesPath, value) });
     const servers=[gateway.server];
     this.uploadFailures ??= [];

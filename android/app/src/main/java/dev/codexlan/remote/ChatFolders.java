@@ -46,12 +46,19 @@ final class ChatFolders extends ListView {
     private final Supplier<RemoteApi> onlineApi;
     private final SidebarStatus statuses;
     private final Map<String, List<JSONObject>> groups = new LinkedHashMap<>();
+    private final Map<String, String> expansionKeys = new HashMap<>();
+    private RemoteApi statusOwner;
     private RemoteApi statusChannel;
+    private List<String> statusBatch;
     private boolean legacyGateway;
-    private long idleCheckAt;
+    private boolean incompleteStatus;
+    private boolean online;
+    private TextView overviewSummary;
+    private View overviewRefresh;
     private final Runnable refreshStatus = this::readCatalogStatus;
     private String selected;
-    private final Consumer<String> open;
+    private final BiConsumer<String, Boolean> open;
+    private boolean overview;
     private final Consumer<String> create;
     private final BiConsumer<JSONObject, View> manage;
     private final UiPalette palette;
@@ -69,6 +76,8 @@ final class ChatFolders extends ListView {
     private String animateGroup = "";
 
     private static final class HeaderHolder {
+        JSONObject bound;
+        int running;
         final LinearLayout box;
         final GradientDrawable background;
         final ImageView folder;
@@ -92,20 +101,23 @@ final class ChatFolders extends ListView {
     }
 
     private static final class ChatHolder {
+        JSONObject bound;
         final LinearLayout box;
         final GradientDrawable background;
         final TextView title;
         final View working;
         final View unread;
+        final TextView status;
         final ImageView more;
 
         ChatHolder(LinearLayout box, GradientDrawable background, TextView title,
-                View working, View unread, ImageView more) {
+                View working, View unread, TextView status, ImageView more) {
             this.box = box;
             this.background = background;
             this.title = title;
             this.working = working;
             this.unread = unread;
+            this.status = status;
             this.more = more;
         }
     }
@@ -185,7 +197,22 @@ final class ChatFolders extends ListView {
         return holder;
     }
 
+    private int workingCount(String group) {
+        int running = 0;
+        for (JSONObject chat : groups.get(group)) if (working(chat)) running++;
+        return running;
+    }
+
+    private void bindHeaderStatus(HeaderHolder holder, JSONObject row, int running, boolean expanded) {
+        holder.running = running;
+        holder.count.setText(running > 0 ? running + " 工作中" : String.valueOf(row.optInt("count")));
+        holder.count.setTextColor(running > 0 ? workingColor() : palette.muted);
+        holder.box.setContentDescription(row.optString("groupName", "其他会话") + "，" + (expanded ? "收起" : "展开") + "，" + row.optInt("count") + " 个会话"
+            + (running > 0 ? "，" + running + " 个工作中" : ""));
+    }
+
     private void bindHeader(HeaderHolder holder, JSONObject row) {
+        holder.bound = row;
         String group = row.optString("groupId");
         boolean emptyState = "empty".equals(group);
         holder.background.setColor(emptyState ? Color.TRANSPARENT : palette.dark ? 0xff213931 : 0xffe6eee9);
@@ -197,7 +224,8 @@ final class ChatFolders extends ListView {
         holder.title.setText("chats".equals(group)?"最近":groupName);
         holder.title.setTextColor(emptyState ? palette.muted : palette.foreground);
 
-        if (emptyState) {
+        if (emptyState || overview) {
+            if (overview && !emptyState) holder.title.setText(groupName + " · " + row.optInt("count"));
             holder.count.setVisibility(View.GONE);
             holder.arrow.setVisibility(View.GONE);
             holder.pin.setVisibility(View.GONE);
@@ -209,11 +237,8 @@ final class ChatFolders extends ListView {
         }
 
         holder.count.setVisibility(View.VISIBLE);
-        int running = 0;
-        for (JSONObject chat : groups.get(group)) if (working(chat)) running++;
-        holder.count.setText(running > 0 ? running + " 工作中" : String.valueOf(row.optInt("count")));
-        holder.count.setTextColor(running > 0 ? workingColor() : palette.muted);
         boolean expanded = expanded(group);
+        bindHeaderStatus(holder, row, workingCount(group), expanded);
         holder.arrow.setVisibility(View.VISIBLE);
         holder.arrow.animate().cancel();
         holder.arrow.setRotation(expanded ? 90 : 0);
@@ -229,12 +254,10 @@ final class ChatFolders extends ListView {
             holder.add.setOnClickListener(null);
         }
 
-        holder.box.setContentDescription(groupName + "，" + (expanded ? "收起" : "展开") + "，" + row.optInt("count") + " 个会话"
-            + (running > 0 ? "，" + running + " 个工作中" : ""));
         holder.box.setClickable(true);
         holder.box.setOnClickListener(v -> {
             if (!query.isEmpty()) return;
-            preferences.edit().putBoolean(computer + ":" + group, !expanded).apply();
+            preferences.edit().putBoolean(expansionKey(group), !expanded).apply();
             holder.arrow.animate().rotation(expanded ? 0 : 90).setDuration(140).start();
             if (!expanded) {
                 animateGroup = group;
@@ -251,7 +274,7 @@ final class ChatFolders extends ListView {
         LinearLayout box = new LinearLayout(activity);
         box.setOrientation(LinearLayout.HORIZONTAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
-        box.setPadding(dp(38), dp(4), dp(10), dp(4));
+        box.setPadding(dp(30), dp(4), dp(10), dp(4));
         box.setMinimumHeight(dp(56));
         GradientDrawable background = new GradientDrawable();
         background.setCornerRadius(dp(14));
@@ -263,7 +286,14 @@ final class ChatFolders extends ListView {
         TextView title = text("", 15, palette.foreground);
         title.setMaxLines(2);
         title.setEllipsize(TextUtils.TruncateAt.END);
-        box.addView(title, space);
+        LinearLayout labels = new LinearLayout(activity);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        labels.addView(title);
+        TextView status = text("", 12, palette.muted);
+        status.setSingleLine(true);
+        status.setEllipsize(TextUtils.TruncateAt.END);
+        labels.addView(status);
+        box.addView(labels, space);
 
         FrameLayout indicator = new FrameLayout(activity);
         box.addView(indicator, new LinearLayout.LayoutParams(dp(20), dp(20)));
@@ -287,7 +317,7 @@ final class ChatFolders extends ListView {
         more.setPadding(dp(9), dp(9), dp(9), dp(9));
         box.addView(more, new LinearLayout.LayoutParams(dp(36), dp(36)));
 
-        ChatHolder holder = new ChatHolder(box, background, title, working, unread, more);
+        ChatHolder holder = new ChatHolder(box, background, title, working, unread, status, more);
         box.setTag(holder);
         return holder;
     }
@@ -299,22 +329,44 @@ final class ChatFolders extends ListView {
             : ConversationStatus.working(row, selected, statuses.working);
     }
 
+    private boolean workingWithId(JSONObject row, String id, boolean isSelected) {
+        return legacyGateway ? ConversationStatus.working(row)
+            : ConversationStatus.working(row, isSelected, statuses.working.get(id));
+    }
+
+    private String workspaceName(JSONObject row) {
+        String id = row.optString("workspaceId");
+        String name = id.isEmpty() ? null : picker.catalog.label(id);
+        return name == null ? row.optString("groupName", "最近") : name;
+    }
+
     private void bindChat(ChatHolder holder, JSONObject row) {
+        holder.bound = row;
         String id = row.optString("id");
         boolean isSelected = id.equals(selected);
         holder.background.setColor(isSelected ? (palette.dark ? 0xff24332d : 0xffeff4f1) : Color.TRANSPARENT);
         String name = row.optString("name", "桌面聊天");
         holder.title.setText(name);
-        boolean isWorking = working(row);
-        boolean unread = !isWorking && ConversationUnread.isUnread(activity, computer, id);
-        holder.working.setVisibility(isWorking ? View.VISIBLE : View.GONE);
-        holder.unread.setVisibility(unread ? View.VISIBLE : View.GONE);
+        boolean unread = ConversationUnread.isUnread(activity, computer, id);
+        ConversationStatus.Task task = ConversationStatus.task(row, workingWithId(row, id, isSelected), unread);
+        boolean running = task == ConversationStatus.Task.RUNNING;
+        String label = overview ? workspaceName(row) : task.label;
+        holder.status.setText(label);
+        holder.status.setVisibility(label.isEmpty() ? View.GONE : View.VISIBLE);
+        holder.status.setTextColor(overview ? palette.muted : switch (task) {
+            case APPROVAL, ANSWER -> palette.dark ? 0xffffc66b : 0xff915100;
+            case FAILED -> palette.dark ? 0xffff938d : 0xffb42318;
+            case UNREAD -> palette.dark ? 0xff62d9a0 : 0xff11844e;
+            default -> workingColor();
+        });
+        holder.working.setVisibility(running ? View.VISIBLE : View.GONE);
+        holder.unread.setVisibility(unread && !running ? View.VISIBLE : View.GONE);
         holder.box.setContentDescription(name + (isSelected ? "，当前会话" : "")
-            + (isWorking ? "，Codex 正在工作" : unread ? "，有未读回复" : ""));
+            + (task.label.isEmpty() ? "" : "，" + task.label) + (overview ? "，" + label : ""));
         holder.box.setOnClickListener(v -> {
             ConversationUnread.markRead(activity, computer, id);
             rebuild(false);
-            open.accept(id);
+            open.accept(id, overview && task == ConversationStatus.Task.APPROVAL);
         });
         holder.more.setContentDescription("会话操作：" + name);
         holder.more.setVisibility(manage == null ? View.GONE : View.VISIBLE);
@@ -340,14 +392,11 @@ final class ChatFolders extends ListView {
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             JSONObject state = SessionService.latest;
-            if (state == null || !computer.equals(state.optString("computer"))) return;
+            if (state == null || !computer.equals(state.optString("computer")) || !statuses.boundTo(computer)) return;
             try {
-                if (!state.optBoolean("online") && (statusChannel != null || !statuses.working.isEmpty())) {
-                    stopStatus();
-                    scheduleStatus(1000);
-                    snapshot.invalidate();
-                }
-                rows = ChatCatalog.rows(state, catalogCache);
+                updateStatusConnection(state.optBoolean("online"));
+                rows = catalogCache.rows(state, activity.getSharedPreferences("dismissedQuestions", Context.MODE_PRIVATE)
+                    .getStringSet("keys", java.util.Collections.emptySet()));
                 if (picker.update(state)) snapshot.invalidate();
                 String active = state.optString("selectedThreadId");
                 if (!active.isEmpty() || rows.isEmpty()) selected = active;
@@ -358,7 +407,7 @@ final class ChatFolders extends ListView {
 
     ChatFolders(Activity activity, SidebarStatus statuses, List<JSONObject> rows, WorkspacePicker picker, TextView archiving, Executor worker, Supplier<RemoteApi> onlineApi,
             String computer, String selected,
-            Consumer<String> open, Consumer<String> create, BiConsumer<JSONObject, View> manage) {
+            BiConsumer<String, Boolean> open, Consumer<String> create, BiConsumer<JSONObject, View> manage) {
         super(activity);
         this.activity = activity;
         this.statuses = statuses;
@@ -367,13 +416,15 @@ final class ChatFolders extends ListView {
         this.archiving = archiving;
         this.worker = worker;
         this.onlineApi = onlineApi;
+        this.computer = computer;
+        statusOwner = matchingOwner(onlineApi.get());
+        online = statusOwner != null;
         this.rows = rows;
         this.picker = picker;
         picker.selectionChanged = () -> {
             rebuild(true);
             setSelection(0);
         };
-        this.computer = computer;
         this.snapshot = new FolderSnapshot(computer, ConversationUnread.preferences(activity));
         this.selected = selected;
         this.open = open;
@@ -387,25 +438,46 @@ final class ChatFolders extends ListView {
         setPadding(0, dp(2), 0, dp(8));
         setClipToPadding(false);
         setAdapter(adapter);
-        setOnScrollListener(new OnScrollListener() {
-            private int first = -1, count;
-            @Override public void onScrollStateChanged(android.widget.AbsListView view, int state) {}
-            @Override public void onScroll(android.widget.AbsListView view, int start, int size, int total) {
-                if (start == first && size == count) return;
-                first = start;
-                count = size;
-                scheduleStatus(180);
-            }
-        });
         rebuild(true);
+    }
+
+    private RemoteApi matchingOwner(RemoteApi owner) {
+        return owner != null && computer.equals(owner.fingerprint) ? owner : null;
+    }
+
+    private boolean updateStatusConnection(boolean connected) {
+        // A route switch or foreground resume can replace the API without an offline broadcast.
+        RemoteApi next = connected ? matchingOwner(onlineApi.get()) : null;
+        if (online == connected && statusOwner == next) return false;
+        stopStatus();
+        online = connected;
+        statusOwner = next;
+        if (online) restartStatus();
+        snapshot.invalidate();
+        return true;
+    }
+
+    private boolean refreshStatusConnection() {
+        if (!updateStatusConnection(online)) return false;
+        rebuild(false);
+        return true;
     }
 
     private void scheduleStatus(long delay) {
         removeCallbacks(refreshStatus);
-        if (!legacyGateway && isAttachedToWindow() && getWindowVisibility() == VISIBLE
-                && statusChannel == null && statuses.needsRefresh()) {
-            postDelayed(refreshStatus, Math.max(delay, idleCheckAt - SystemClock.elapsedRealtime()));
+        if (online && !legacyGateway && isAttachedToWindow() && getWindowVisibility() == VISIBLE
+                && statusChannel == null && statuses.boundTo(computer) && statuses.needsRefresh()) {
+            postDelayed(refreshStatus, statuses.refreshDelay(delay, SystemClock.elapsedRealtime()));
         }
+    }
+
+    private void finishStatusBatch(boolean emptyResult, boolean workingChanged) {
+        long delay = statuses.delayAfterBatch(emptyResult, SystemClock.elapsedRealtime());
+        if (delay >= 0) scheduleStatus(delay);
+        else incompleteStatus = statuses.roundIncomplete();
+        if (workingChanged) rebuild(true, true);
+        else if (overview && groups.isEmpty() && delay < 0) rebuild(true);
+        else updateOverviewSummary();
     }
 
     private List<String> visibleIds() {
@@ -419,18 +491,25 @@ final class ChatFolders extends ListView {
     }
 
     private void readCatalogStatus() {
-        RemoteApi owner = onlineApi.get();
-        if (owner == null || !computer.equals(owner.fingerprint)) {
-            scheduleStatus(2000);
+        if (!statuses.boundTo(computer) || refreshStatusConnection()) return;
+        RemoteApi owner = statusOwner;
+        if (owner == null) {
+            // The Activity may receive the online broadcast later. Never poll another computer.
+            if (onlineApi.get() == null) scheduleStatus(2000);
             return;
         }
+        // Sample the viewport at dispatch; scrolling and filtering must not postpone the batch.
         List<String> ids = statuses.next(visibleIds(), SessionService.archives);
-        if (ids.isEmpty()) return;
+        if (ids.isEmpty()) {
+            finishStatusBatch(true, false);
+            return;
+        }
         RemoteApi channel = owner.readChannel();
         statusChannel = channel;
+        statusBatch = ids;
         worker.execute(() -> {
             Map<String,Boolean> result = new HashMap<>();
-            boolean unsupported = false;
+            int failure = 0;
             try {
                 JSONObject request = new JSONObject().put("ids", new JSONArray(ids));
                 JSONObject working = channel.call("POST", "/v1/thread-status", request, null, 3000, 6000)
@@ -440,51 +519,70 @@ final class ChatFolders extends ListView {
                     if (value instanceof Boolean) result.put(id, (Boolean) value);
                 }
             } catch (RemoteApi.ApiException error) {
-                unsupported = error.status == 404 || error.status == 501;
+                failure = error.status;
             } catch (Exception ignored) {
                 // A partial or failed read is not an idle signal.
             } finally {
                 channel.cancel();
             }
-            boolean legacy = unsupported;
+            int status = failure;
             activity.runOnUiThread(() -> {
                 if (statusChannel != channel) return;
                 statusChannel = null;
-                boolean current = owner == onlineApi.get();
-                legacyGateway = current && legacy;
-                if (!current || legacyGateway) {
-                    if (current && legacyGateway) {
-                        statuses.clear();
-                        adapter.notifyDataSetChanged();
+                statusBatch = null;
+                if (!statuses.isPending(ids)) {
+                    scheduleStatus(150);
+                    return;
+                }
+                if (refreshStatusConnection()) return;
+                if (status == 429) {
+                    statuses.gatewayBusy(ids, SystemClock.elapsedRealtime());
+                    if (statuses.needsRefresh()) scheduleStatus(0);
+                    else {
+                        incompleteStatus = true;
+                        rebuild(true);
                     }
-                } else if (statuses.merge(result, SystemClock.elapsedRealtime())) {
+                    return;
+                }
+                statuses.completeBatch(ids);
+                legacyGateway = status == 404 || status == 501;
+                if (legacyGateway) {
+                    statuses.clear();
                     rebuild(true);
+                    return;
                 }
-                if (statuses.needsRefresh()) scheduleStatus(result.isEmpty() ? 1000 : 80);
-                else if (current && !legacyGateway && !result.isEmpty()) {
-                    long now = SystemClock.elapsedRealtime();
-                    long delay = statuses.queueIdleCheck(now);
-                    if (delay >= 0) {
-                        idleCheckAt = now + delay;
-                        scheduleStatus(delay);
-                    }
-                }
+                statuses.noteMissing(ids, result);
+                boolean changed = statuses.merge(result, SystemClock.elapsedRealtime());
+                finishStatusBatch(result.isEmpty(), changed);
             });
         });
     }
 
     private void stopStatus() {
         removeCallbacks(refreshStatus);
-        if (statusChannel != null) statusChannel.retireReadChannel();
+        if (statusChannel == null) return;
+        statusChannel.retireReadChannel();
+        statuses.cancelBatch(statusBatch);
+        statusBatch = null;
         statusChannel = null;
+    }
+
+    private void restartStatus() {
+        legacyGateway = incompleteStatus = false;
+        statuses.beginRound();
+        scheduleStatus(0);
+    }
+
+    private void resumeStatus(boolean redraw) {
+        if (!statuses.boundTo(computer) || refreshStatusConnection()) return;
+        if (redraw) adapter.notifyDataSetChanged();
+        scheduleStatus(0);
     }
 
     @Override protected void onWindowVisibilityChanged(int visibility) {
         super.onWindowVisibilityChanged(visibility);
-        if (visibility == VISIBLE) {
-            adapter.notifyDataSetChanged();
-            scheduleStatus(0);
-        } else stopStatus();
+        if (visibility == VISIBLE) resumeStatus(true);
+        else stopStatus();
     }
 
     private int dp(int value) {
@@ -509,10 +607,19 @@ final class ChatFolders extends ListView {
         return view;
     }
 
+    private String expansionKey(String group) {
+        String key = expansionKeys.get(group);
+        if (key == null) {
+            key = computer + ":" + group;
+            expansionKeys.put(group, key);
+        }
+        return key;
+    }
+
     private boolean expanded(String group) {
         if (!query.isEmpty()) return true;
         try {
-            return preferences.getBoolean(computer + ":" + group, group.equals(snapshot.selectedGroup())
+            return preferences.getBoolean(expansionKey(group), group.equals(snapshot.selectedGroup())
                 || "pinned".equals(group) || "chats".equals(group) || group.startsWith("project:"));
         } catch (ClassCastException invalidPreference) {
             return false;
@@ -524,22 +631,78 @@ final class ChatFolders extends ListView {
         rebuild(true);
     }
 
+    void showOverview(boolean enabled) {
+        if (overview == enabled) return;
+        overview = enabled;
+        snapshot.invalidate();
+        rebuild(true);
+        setSelection(0);
+    }
+
+    LinearLayout overviewBar(UiKit ui, Runnable refreshCatalog) {
+        LinearLayout bar = new LinearLayout(activity);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        overviewSummary = text("", 13, palette.muted);
+        overviewSummary.setPadding(dp(12), 0, 0, 0);
+        overviewSummary.setMaxLines(2);
+        bar.addView(overviewSummary, new LinearLayout.LayoutParams(0, -2, 1));
+        overviewRefresh = ui.icon("reset", "刷新任务状态", false);
+        overviewRefresh.setTooltipText("刷新任务状态");
+        overviewRefresh.setOnClickListener(v -> {
+            RemoteApi owner = matchingOwner(onlineApi.get());
+            if (!overview || !online || owner == null || !statuses.boundTo(computer)
+                    || statusChannel != null || !legacyGateway && statuses.checking()) return;
+            statusOwner = owner;
+            restartStatus();
+            refreshCatalog.run();
+            rebuild(true);
+        });
+        bar.addView(overviewRefresh, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        return bar;
+    }
+
+    private void updateOverviewSummary() {
+        if (!overview || overviewSummary == null) return;
+        boolean checking = !legacyGateway && statuses.checking();
+        boolean enabled = statusOwner != null && !checking;
+        overviewRefresh.setEnabled(enabled);
+        overviewRefresh.setAlpha(enabled ? 1f : .4f);
+        UiKit.setPlainText(overviewSummary, ConversationStatus.overviewSummary(visible.size() - headers.size(),
+            !query.isEmpty(), statusOwner != null, legacyGateway, checking, incompleteStatus));
+    }
+
     private void rebuild(boolean force) {
+        rebuild(force, false);
+    }
+
+    private void rebuild(boolean force, boolean fromStatusBatch) {
+        if (!statuses.boundTo(computer)) return;
         PendingArchives archives = SessionService.archives;
-        if (statuses.applySnapshot(rows)) {
-            idleCheckAt = 0;
+        boolean refresh = statuses.applySnapshot(rows, archives);
+        if (refresh) {
+            // Restored and newly unsubscribed rows keep a valid tail in flight.
+            if (statusChannel != null && !statuses.isPending(statusBatch)) stopStatus();
+            incompleteStatus = false;
             scheduleStatus(150);
+        } else if (incompleteStatus && !statuses.roundIncomplete()) {
+            // Live updates can fill the last gap without changing the task count.
+            incompleteStatus = false;
+            force = true;
         }
         String progress = archives.label(computer);
-        String workspace = picker.catalog.selected();
+        String workspace = overview ? "" : picker.catalog.selected();
         FolderSnapshot.Filter filter = new FolderSnapshot.Filter(query, selected, progress, workspace, picker.catalog.canCreate());
-        boolean changed = snapshot.update(rows, filter, archives, this::working);
-        if (!force && !changed) return;
+        boolean changed = snapshot.updateWithIds(rows, filter, archives, this::workingWithId);
+        if (!force && !changed && !refresh) return;
         if (!progress.contentEquals(archiving.getText())) archiving.setText(progress);
+        if (fromStatusBatch && snapshot.canPatchWorking(overview) && patchWorking()) {
+            updateOverviewSummary();
+            return;
+        }
 
         int first = getFirstVisiblePosition();
         int offset = getChildCount() == 0 ? 0 : getChildAt(0).getTop();
-        if (snapshot.needsGrouping()) rebuildGroups(archives, workspace);
+        if (overview || snapshot.needsGrouping()) rebuildGroups(workspace);
 
         // Expansion can change independently of the catalog, including during a status refresh.
         visible.clear();
@@ -547,27 +710,66 @@ final class ChatFolders extends ListView {
             visible.add(header);
             String groupId = header.optString("groupId");
             List<JSONObject> members = groups.get(groupId);
-            if (members != null && expanded(groupId)) visible.addAll(members);
+            if (members != null && (overview || expanded(groupId))) visible.addAll(members);
         }
+        updateOverviewSummary();
         adapter.notifyDataSetChanged();
         if (!force) setSelectionFromTop(first, offset);
-        if (force) scheduleStatus(150);
     }
 
-    private void rebuildGroups(PendingArchives archives, String workspace) {
-        headers.clear();
-        groups.clear();
-        boolean complete = true;
-        for (JSONObject row : rows) {
-            if (!workspace.isEmpty() && !workspace.equals(row.optString("workspaceId"))) continue;
-            if (archives.hides(computer, row.optString("id"))) continue;
-            if (!query.isEmpty()
-                && !row.optString("name").toLowerCase(Locale.ROOT).contains(query)
-                && !row.optString("groupName").toLowerCase(Locale.ROOT).contains(query)) {
-                continue;
-            }
-            groups.computeIfAbsent(row.optString("groupId", "chats"), k -> new ArrayList<>()).add(row);
+    private boolean sameExpansion() {
+        // A folder click writes the preference before its delayed list rebuild.
+        int index = 0;
+        for (JSONObject header : headers.values()) {
+            if (index >= visible.size() || visible.get(index++) != header) return false;
+            String group = header.optString("groupId");
+            if (expanded(group)) index += groups.get(group).size();
         }
+        return index == visible.size();
+    }
+
+    private boolean patchWorking() {
+        int first = getFirstVisiblePosition(), count = getChildCount();
+        if (groups.isEmpty() || !animateGroup.isEmpty() || !isAttachedToWindow() || isLayoutRequested() || isInLayout()
+                || count == 0 || first < 0 || first + count > visible.size() || !overview && !sameExpansion()) return false;
+
+        // Check the entire viewport before touching any recycled child.
+        for (int i = 0; i < count; i++) {
+            View child = getChildAt(i);
+            Object tag = child == null ? null : child.getTag();
+            JSONObject row = visible.get(first + i);
+            if (tag instanceof HeaderHolder header) {
+                if (header.bound != row) return false;
+            } else if (!(tag instanceof ChatHolder chat) || chat.bound != row) return false;
+        }
+        // A stable overview already shows the workspace and the same task group.
+        if (overview) return true;
+        for (int i = 0; i < count; i++) {
+            Object tag = getChildAt(i).getTag();
+            if (tag instanceof HeaderHolder header) {
+                String group = header.bound.optString("groupId");
+                int running = workingCount(group);
+                if (header.running != running) bindHeaderStatus(header, header.bound, running, expanded(group));
+            } else if (tag instanceof ChatHolder chat) {
+                boolean running = ConversationStatus.task(chat.bound, working(chat.bound), false) == ConversationStatus.Task.RUNNING;
+                if (chat.working.getVisibility() != (running ? VISIBLE : GONE)) bindChat(chat, chat.bound);
+            }
+        }
+        return true;
+    }
+
+    private boolean matchesQuery(JSONObject row) {
+        return query.isEmpty()
+            || row.optString("name").toLowerCase(Locale.ROOT).contains(query)
+            || overview && workspaceName(row).toLowerCase(Locale.ROOT).contains(query)
+            || row.optString("groupName").toLowerCase(Locale.ROOT).contains(query);
+    }
+
+    private void rebuildGroups(String workspace) {
+        headers.clear();
+        snapshot.collectGroups(groups, overview, this::matchesQuery);
+        expansionKeys.keySet().retainAll(groups.keySet());
+        boolean complete = true;
         for (Map.Entry<String, List<JSONObject>> group : groups.entrySet()) {
             try {
                 JSONObject source = group.getValue().get(0);
@@ -575,10 +777,10 @@ final class ChatFolders extends ListView {
                 JSONObject header = new JSONObject()
                     .put("id", "folder:" + groupId)
                     .put("groupId", groupId)
-                    .put("groupName", source.optString("groupName", "其他会话"))
+                    .put("groupName", overview ? groupId : source.optString("groupName", "其他会话"))
                     .put("count", group.getValue().size())
                     .put("projectPinned", source.optBoolean("projectPinned"))
-                    .put("baseThreadId", picker.catalog.creationTarget(source));
+                    .put("baseThreadId", overview ? "" : picker.catalog.creationTarget(source));
                 headers.put(header.getString("id"), header);
             } catch (Exception ignored) { complete = false; }
         }
@@ -587,7 +789,8 @@ final class ChatFolders extends ListView {
                 JSONObject empty = new JSONObject()
                     .put("id", "folder:empty")
                     .put("groupId", "empty")
-                    .put("groupName", !query.isEmpty() ? "没有找到匹配的会话" :
+                    .put("groupName", !query.isEmpty() ? "没有找到匹配的会话" : overview ?
+                        ConversationStatus.emptyOverview(statusOwner != null, legacyGateway, statuses.checking(), incompleteStatus) :
                         workspace.isEmpty() ? "暂无会话" : "此工作区暂无会话")
                     .put("count", 0);
                 headers.put("folder:empty", empty);
@@ -604,7 +807,7 @@ final class ChatFolders extends ListView {
         } else {
             activity.registerReceiver(receiver, filter);
         }
-        scheduleStatus(0);
+        resumeStatus(false);
     }
 
     @Override protected void onDetachedFromWindow() {

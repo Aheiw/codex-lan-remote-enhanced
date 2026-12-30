@@ -68,6 +68,16 @@ public class UploadDiagnosticsTest {
         assertTrue(active.disconnected);
     }
 
+    @Test public void notificationProgressRoundsSpeedAndShowsTimeOnlyWhenKnown() {
+        assertEquals("0%", TransferActions.Task.progressLabel(0, 0, 4096, 0));
+        assertEquals("25% · 重试 1", TransferActions.Task.progressLabel(25, 0, 4096, 1));
+        assertEquals("25% · 1.3 KB/s · 剩 3 秒 · 重试 2",
+            TransferActions.Task.progressLabel(25, 1280, 2561, 2));
+        assertEquals("50% · 1.2 KB/s · 剩 2 秒", TransferActions.Task.progressLabel(50, 1279, 2558, 0));
+        assertEquals("0% · 1.0 KB/s", TransferActions.Task.progressLabel(0, 1024, -1, 0));
+        assertEquals("100% · 1024.0 KB/s", TransferActions.Task.progressLabel(100, 1048576, 0, 0));
+    }
+
     @Test public void reconnectionWakesOnlyTheCurrentRetryForTheOriginalComputer() {
         var retry=new TransferActions.Retry();
         var attempts=new java.util.concurrent.atomic.AtomicInteger();
@@ -339,6 +349,22 @@ public class UploadDiagnosticsTest {
         assertEquals("电脑暂时无法接收本次上传，请稍后重试",
             RemoteApi.uploadResponseMessage(429, "unknown private server detail"));
         assertFalse(rejected.getMessage().contains("private"));
+    }
+
+    @Test public void gatewayQueueResponseAndLegacyFallbackRemainDistinct() throws Exception {
+        try (var input = getClass().getResourceAsStream("/upload-capacity.json")) {
+            assertNotNull(input);
+            String json = new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            RemoteApi.ApiException full = RemoteApi.uploadError(429, json);
+            assertEquals(429, full.status);
+            assertEquals("电脑上传通道已满，请稍后重试\n电脑端接收状态：未结束 2 条；最久空闲 8 秒；单条最多已收 16 字节",
+                full.getMessage());
+            JSONObject body = new JSONObject(json).put("activeUploads", new org.json.JSONArray());
+            assertEquals("电脑上传通道已满，请稍后重试", RemoteApi.uploadError(429, body.toString()).getMessage());
+            body.remove("reason");
+            body.remove("activeUploads");
+            assertEquals("电脑上传队列已满，请稍后重试", RemoteApi.uploadError(429, body.toString()).getMessage());
+        }
     }
 
     @Test public void capacityDiagnosticsExposeOnlyActiveStreamTimingAndByteCounts() {

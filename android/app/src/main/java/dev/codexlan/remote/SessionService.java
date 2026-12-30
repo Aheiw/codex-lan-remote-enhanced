@@ -156,6 +156,7 @@ public final class SessionService extends Service {
             if(latest==null)return null;
             // Nested rows are replaced on update. Only top-level fields change in place.
             state = MobileState.copyFields(latest);
+            state.remove("workspaceGrant");
         }
         String snapshot=state.toString();
         if(snapshot==null)throw new Exception("历史快照正在变化");
@@ -175,12 +176,14 @@ public final class SessionService extends Service {
     }
     private final ExecutorService catalogWorker=Executors.newSingleThreadExecutor();
     private final java.util.concurrent.atomic.AtomicBoolean catalogLoading=new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.concurrent.atomic.AtomicBoolean catalogRefreshPending=new java.util.concurrent.atomic.AtomicBoolean();
     private volatile JSONArray catalogRows=new JSONArray();
     private volatile boolean catalogSynced;
     private volatile long catalogFetchedAt;
     private volatile long catalogRefreshDelay = 30000;
     private volatile long catalogRevision;
     private volatile RemoteApi catalogApi;
+    private volatile SessionReload reload;
     private volatile long lastFailover;
     private volatile long checkedLanEpoch = -1;
     private volatile long foregroundSyncedEpoch=-1;private volatile String foregroundSyncedSelection="";
@@ -365,6 +368,7 @@ public final class SessionService extends Service {
                 String nextName = intent.getStringExtra("name");
                 synchronized (stateLock) {
                     if (latest != null) {
+                        catalogRevision++;
                         latest = MobileState.renameThread(latest, renamedId, nextName);
                         JSONArray updatedCatalog = latest.optJSONArray("catalog");
                         if (updatedCatalog != null) catalogRows = updatedCatalog;
@@ -375,6 +379,7 @@ public final class SessionService extends Service {
                 broadcast();
                 if (api != null && !stopped) refreshCatalog(api, refreshVersion);
             } else if (ACTION_REFRESH_CATALOG.equals(intent.getAction())) {
+                if (catalogLoading.get()) catalogRefreshPending.set(true);
                 catalogFetchedAt = 0;
                 if (api != null && !stopped) refreshCatalog(api, refreshVersion);
             } else if ("refresh-usage".equals(intent.getAction())) {
@@ -599,6 +604,8 @@ public final class SessionService extends Service {
     private void cancelReads() {
         networkHandler.removeCallbacks(checkForegroundStream);
         cancelPoll();
+        SessionReload pending = reload;
+        if (pending != null && !reloadCurrent(api, pending)) pending.frame.countDown();
         RemoteApi catalog = catalogApi, metrics = usageApi;
         if (catalog != null) catalog.retireReadChannel();
         if (metrics != null) metrics.retireReadChannel();
@@ -709,7 +716,8 @@ public final class SessionService extends Service {
         }
         if (nat ? NatPierceVpnService.releasing() : EasyTierVpnService.releasing()) {
             Diagnostics.recordState("tunnel", "releasing");
-            setConnecting("正在释放旧连接…");
+            setConnecting(!nat && EasyTierVpnService.status == EasyTierVpnService.Status.ERROR
+                ? EasyTierVpnService.state : "正在释放旧连接…");
             return false;
         }
         long now = android.os.SystemClock.elapsedRealtime();
@@ -859,10 +867,129 @@ public final class SessionService extends Service {
         } catch (Exception ignored) {}
         return false;
     }
+    static String reloadChats(RemoteApi client, String target) {
+        SessionService service = active;
+        if (service == null || !service.canWake() || client == null) return "请先连接电脑";
+        RemoteApi owner = service.api;
+        SessionReload request;
+        synchronized (service.stateLock) {
+            if (latest == null || !latest.optBoolean("online") || owner != service.api
+                    || !owner.fingerprint.equals(client.fingerprint) || !owner.token.equals(client.token)
+                    || !owner.fingerprint.equals(latest.optString("computer"))) return "请先连接原来的电脑";
+            if (service.reload != null) return "正在重新加载会话，请稍候";
+            if (!target.isEmpty() && !MobileState.catalogContains(service.catalogRows, target)
+                    && !service.selection.equals(target)) return "会话已变化，请重新打开会话列表";
+            request = new SessionReload(target, service.selection, service.refreshVersion, ++service.catalogRevision);
+            service.reload = request;
+        }
+        RemoteApi old = service.catalogApi;
+        if (old != null) old.retireReadChannel();
+        service.catalogWorker.execute(() -> service.runReload(owner, request));
+        return target.isEmpty() ? "正在重新加载全部会话…" : "正在重新加载此会话…";
+    }
+
+    private boolean reloadCurrent(RemoteApi owner, SessionReload request) {
+        return !stopped && api == owner && !syncRecovery.blocked() && latest != null && latest.optBoolean("online")
+            && reload == request && request.current(refreshVersion, catalogRevision, selection);
+    }
+
+    private void runReload(RemoteApi owner, SessionReload request) {
+        RemoteApi channel = owner.readChannel();
+        catalogApi = channel;
+        String notice = "会话已变化，重新加载已结束";
+        try {
+            if (!reloadCurrent(owner, request)) return;
+            JSONObject response = channel.reload(request.catalogPath(), 60000);
+            java.util.Map<String, Integer> previews;
+            synchronized (stateLock) {
+                if (!reloadCurrent(owner, request)) return;
+                synchronized (pollLock) {
+                    boolean switched = applyCatalog(response);
+                    request.selected = selection;
+                    previews = request.previews(response, latest);
+                    if (switched) request.reselect = true;
+                    else if (request.awaitingFrame) refreshVersion++;
+                    request.epoch = refreshVersion;
+                    if (switched || request.awaitingFrame) cancelPoll();
+                }
+                catalogRefreshDelay = 30000;
+                catalogFetchedAt = SystemClock.elapsedRealtime();
+            }
+            synchronized (wakeLock) { wakeLock.notifyAll(); }
+            saveHistory();
+            broadcast();
+            // Only one background body at a time. The ordinary stream stays
+            // live while the desktop and cached previews are being reread.
+            int fetched = 0;
+            for (java.util.Map.Entry<String, Integer> preview : previews.entrySet()) {
+                if (!reloadCurrent(owner, request)) return;
+                String id = preview.getKey();
+                try {
+                    String path = "/v1/history?threadId=" + java.net.URLEncoder.encode(id,"UTF-8") + "&limit=" + preview.getValue();
+                    JSONObject history = channel.reload(path, 20000).getJSONObject("thread");
+                    if (!id.equals(history.opt("id")) || history.optJSONArray("turns") == null)
+                        throw new org.json.JSONException("会话历史不匹配");
+                    synchronized (stateLock) {
+                        if (!reloadCurrent(owner, request)) return;
+                        latest = MobileState.mergeHistory(latest, history, true);
+                    }
+                    if (++fetched % 10 == 0) broadcast();
+                } catch (RemoteApi.ApiException error) {
+                    if (error.status == 401 || error.status == 403 || error.status == 429) throw error;
+                    request.failed.add(id);
+                } catch (org.json.JSONException invalid) {
+                    request.failed.add(id);
+                }
+            }
+            if (request.awaitingFrame && !request.frame.await(15, java.util.concurrent.TimeUnit.SECONDS))
+                request.failed.add(request.selected);
+            if (!reloadCurrent(owner, request)) return;
+            if (!request.failed.isEmpty()) {
+                notice = request.target.isEmpty() ? "已更新列表，" + request.failed.size() + " 个会话未完整加载" : "此会话未完整加载，请稍后重试";
+            } else if (request.legacy) {
+                notice = "已重新同步，电脑插件更新生效后可强制回读";
+            } else {
+                notice = request.target.isEmpty() ? "已重新加载全部会话" : "已重新加载此会话";
+            }
+        } catch (Exception error) {
+            notice = error instanceof RemoteApi.ApiException ? "重新加载失败：" + error.getMessage() : "重新加载失败，请检查电脑连接";
+        } finally {
+            channel.cancel();
+            catalogApi = null;
+            reload = null;
+            String result = notice;
+            networkHandler.post(() -> {
+                if (stopped || owner != api) return;
+                saveHistory();
+                broadcast();
+                android.widget.Toast.makeText(this, result, android.widget.Toast.LENGTH_SHORT).show();
+                if (catalogRefreshPending.getAndSet(false)) catalogFetchedAt = 0;
+                refreshCatalog(owner, refreshVersion);
+            });
+        }
+    }
+
+    // Caller holds stateLock and has checked the route and catalog generation.
+    private boolean applyCatalog(JSONObject response) throws Exception {
+        JSONArray rows = response.getJSONArray("threads");
+        latest = MobileState.applyCatalog(latest, response);
+        catalogSynced = true;
+        catalogRows = rows;
+        if (!selection.isEmpty() && !MobileState.catalogContains(rows, selection)) {
+            recoveredSelectionFrom = selection;
+            selection = latest.optString("selectedThreadId");
+        } else if (selection.isEmpty() && rows.length() > 0) {
+            selection = rows.getJSONObject(0).getString("id");
+            latest.put("selectedThreadId", selection);
+        } else return false;
+        refreshVersion++;
+        return true;
+    }
+
     private static final int MAX_PREFETCH_THREADS = 40;
     private void refreshCatalog(RemoteApi owner,long epoch){
         long revision = catalogRevision;
-        if(stopped || syncRecovery.blocked() || syncRecovery.remaining(SystemClock.elapsedRealtime()) > 0
+        if(stopped || reload != null || syncRecovery.blocked() || syncRecovery.remaining(SystemClock.elapsedRealtime()) > 0
                 || (catalogFetchedAt!=0&&SystemClock.elapsedRealtime()-catalogFetchedAt<catalogRefreshDelay)||!catalogLoading.compareAndSet(false,true))return;
         if (owner == api && phase != ConnectionPhase.CONNECTED && latest != null && latest.optBoolean("online")) {
             setConnecting(catalogSynced ? "正在同步会话列表…" : "已连接电脑，正在同步会话列表…");
@@ -883,15 +1010,8 @@ public final class SessionService extends Service {
                 boolean switched=false;
                 synchronized(stateLock){
                     if(stopped || syncRecovery.blocked() || owner != api || epoch != refreshVersion || revision != catalogRevision) return;
-                    catalogSynced=true;
-                    catalogRows=rows;
-                    latest=MobileState.applyCatalog(latest,response);
+                    switched = applyCatalog(response);
                     received=true;
-                    if(!selection.isEmpty()&&!MobileState.catalogContains(rows,selection)){
-                        recoveredSelectionFrom=selection;selection=latest.optString("selectedThreadId");refreshVersion++;switched=true;
-                    }else if((selection==null||selection.isEmpty())&&rows.length()>0){
-                        selection=rows.getJSONObject(0).getString("id");latest.put("selectedThreadId",selection);refreshVersion++;switched=true;
-                    }
                     JSONArray chats=latest.optJSONArray("threads");
                     if(chats!=null)for(int j=0;j<chats.length();j++){JSONObject item=chats.optJSONObject(j);if(item!=null)cachedById.put(item.optString("id"),item);}
                 }
@@ -900,7 +1020,7 @@ public final class SessionService extends Service {
                 updatePhaseForState(latest);
                 broadcast();
                 int fetched=0,limit=Math.min(rows.length(),MAX_PREFETCH_THREADS);
-                for(int i=0;i<limit&&!stopped&&owner==api&&epoch==refreshVersion&&revision==catalogRevision&&selectedSynchronized();i++){
+                for(int i=0;i<limit&&!stopped&&!catalogRefreshPending.get()&&owner==api&&epoch==refreshVersion&&revision==catalogRevision&&selectedSynchronized();i++){
                     JSONObject row=rows.getJSONObject(i);String id=row.getString("id");JSONObject cached=cachedById.get(id);
                     if(cached!=null&&((id.equals(selection)&&cached.optBoolean("ready")&&!cached.optBoolean("historyPending"))
                         || (cached.optBoolean("historyReady")&&!cached.optBoolean("historyPending")
@@ -937,6 +1057,13 @@ public final class SessionService extends Service {
             channel.cancel();
             catalogApi = null;
             catalogLoading.set(false);
+            // A workspace can finish registering while the previous catalog is still being prefetched.
+            if (catalogRefreshPending.getAndSet(false)) networkHandler.post(() -> {
+                if (!stopped && owner == api && latest != null && latest.optBoolean("online")) {
+                    catalogFetchedAt = 0;
+                    refreshCatalog(owner, refreshVersion);
+                }
+            });
             if (current && !received) networkHandler.postDelayed(() -> {
                 if (!stopped && owner == api && epoch == refreshVersion && revision == catalogRevision
                         && latest != null && latest.optBoolean("online")) refreshCatalog(owner, epoch);
@@ -1010,7 +1137,17 @@ public final class SessionService extends Service {
                     pollApi=polling;
                 }
                 String desired = requestedSelection == null ? "" : requestedSelection;
-                if (refreshed != epoch) { refreshed = epoch; version = ""; opened = ""; catalogFetchedAt = 0; verifySelection = false; }
+                SessionReload manual = reload;
+                if (manual != null && (!manual.awaitingFrame || !manual.current(epoch, catalogRevision, desired))) manual = null;
+                if (refreshed != epoch) {
+                    refreshed = epoch;
+                    version = "";
+                    // A fresh state frame is sufficient for an existing watch.
+                    // Re-select only if the gateway actually lost the selection.
+                    verifySelection = manual != null && !manual.reselect;
+                    opened = verifySelection ? desired : "";
+                    if (manual == null) catalogFetchedAt = 0;
+                }
                 // /threads/new already selected the new chat. Check its first full snapshot before re-opening.
                 boolean checkCreated = epoch == createdEpoch && !desired.isEmpty();
                 if (checkCreated) createdEpoch = -1;
@@ -1084,14 +1221,26 @@ public final class SessionService extends Service {
                 }
                 String receivedVersion = String.valueOf(incoming.getLong("version"));
                 JSONObject previous,merged;
-                synchronized(stateLock){if(MobileState.pollObsolete(epoch,refreshVersion,requestedSelection,selection,owner==api))continue;previous=latest;merged=MobileState.merge(previous,incoming);
+                synchronized(stateLock){if(MobileState.pollObsolete(epoch,refreshVersion,requestedSelection,selection,owner==api))continue;previous=latest;merged=MobileState.merge(previous,incoming,manual!=null);
                     if(catalogSynced)merged=MobileState.pruneCatalog(merged,catalogRows);
                     else merged.put("catalog",catalogRows);
                     if((selection==null||selection.isEmpty())&&recoveredSelectionFrom.isEmpty()){JSONArray threads=merged.optJSONArray("threads");if(threads!=null&&threads.length()>0)selection=threads.getJSONObject(0).getString("id");}
                     if(previous!=null&&previous.has("canManageThreads"))merged.put("canManageThreads",previous.optBoolean("canManageThreads"));
                     merged.put("selectedThreadId",selection).put("recoveredSelectionFrom",recoveredSelectionFrom).put("online",true).put("computer",api.fingerprint);latest=merged;}
                 version = receivedVersion;
-                JSONArray arrived=merged.optJSONArray("threads");if(arrived!=null)for(int i=0;i<arrived.length();i++){JSONObject row=arrived.getJSONObject(i);if(selection.equals(row.optString("id"))&&historyReady(row)){if(foregroundSyncedEpoch!=epoch||!selection.equals(foregroundSyncedSelection))catalogFetchedAt=0;foregroundSyncedEpoch=epoch;foregroundSyncedSelection=selection;break;}}
+                if (manual != null && MobileState.selectedSnapshot(incoming, desired)
+                        && MobileState.terminalStatusReady(selectedThread(merged))) {
+                    manual.awaitingFrame = false;
+                    manual.frame.countDown();
+                    saveHistory();
+                    sendBroadcast(new Intent(UPDATE).setPackage(getPackageName())
+                        .putExtra("computer", owner.fingerprint).putExtra("reloadedThreadId", desired));
+                }
+                if (historyReady(selectedThread(merged))) {
+                    if (manual == null && (foregroundSyncedEpoch != epoch || !selection.equals(foregroundSyncedSelection))) catalogFetchedAt = 0;
+                    foregroundSyncedEpoch = epoch;
+                    foregroundSyncedSelection = selection;
+                }
                 recovery.reset();
                 checkedLanEpoch = -1;
                 syncRecovery.connected(epoch, SystemClock.elapsedRealtime());

@@ -6,3 +6,7 @@ select{display:block;width:100%;background:#fff;border:1px solid #bccbd3;border-
 #routes div{background:white;border-radius:10px;padding:12px 16px;border-left:3px solid #bac6cf;color:#52616d;font-size:13px;overflow-wrap:anywhere}
 #routes .listening{border-color:#087452;color:#087452}
 #routes strong{color:#172733;font-size:16px;font-variant-numeric:tabular-nums}
+.device{flex-wrap:wrap;gap:6px 12px}.device>div{flex:1;min-width:120px}.device button{font-size:13px;margin:3px 0;padding:9px 12px}
+.device .workspace-action{flex-basis:100%;text-align:start;color:var(--accent);overflow-wrap:anywhere}
+#workspaceDialog{width:min(440px,92%);border:1px solid var(--border);border-radius:8px;color:inherit;padding:22px;overflow-wrap:anywhere}
+#workspaceDialog::backdrop{background:#17273355}#workspaceDialog .actions{justify-content:flex-end}

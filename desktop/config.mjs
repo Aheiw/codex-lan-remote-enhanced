@@ -72,11 +72,36 @@ export function assertNoSubnetConflict(cidr, rows = addresses()) {
     if ((ip & mask) === (ipv4(other) & mask)) throw Error(`虚拟子网与已有网卡 ${row.name} 冲突，请修改内置地址或使用已有网络`);
   }
 }
+// Avoid rewriting a private directory on every login. Compare SIDs rather
+// than localized account names and require both file and folder inheritance.
+const inspectDirectory = `
+$ErrorActionPreference = 'Stop'
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$acl = [IO.Directory]::GetAccessControl($env:CODEX_LAN_ACL_PATH)
+$rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+$expected = @($user, 'S-1-5-18')
+if ($acl.AreAccessRulesProtected -and $rules.Count -eq 2) {
+    foreach ($rule in $rules) {
+        if ($rule.AccessControlType -eq 'Allow' -and !$rule.IsInherited -and
+            $rule.FileSystemRights -eq 'FullControl' -and $rule.PropagationFlags -eq 'None' -and
+            $rule.InheritanceFlags -eq 'ContainerInherit, ObjectInherit') {
+            $expected = @($expected | Where-Object { $_ -ne $rule.IdentityReference.Value })
+        }
+    }
+}
+if ($expected.Count -eq 0) { 'protected' } else { $user }
+`;
+
 export async function protectDirectory(path) {
   await mkdir(path, { recursive: true, mode: 0o700 });
   if (process.platform === 'win32') {
-    const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value'], { windowsHide: true });
-    await run('icacls.exe', [path, '/inheritance:r', '/grant:r', `*${stdout.trim()}:(OI)(CI)F`, '*S-1-5-18:(OI)(CI)F'], { windowsHide: true });
+    const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', inspectDirectory], {
+      windowsHide: true, env: { ...process.env, CODEX_LAN_ACL_PATH: path }
+    });
+    const owner = stdout.trim();
+    if (owner === 'protected') return;
+    if (!/^S-1-\d+(?:-\d+)+$/.test(owner)) throw Error('无法确认手机连接目录权限');
+    await run('icacls.exe', [path, '/inheritance:r', '/grant:r', `*${owner}:(OI)(CI)F`, '*S-1-5-18:(OI)(CI)F'], { windowsHide: true });
   }
 }
 // DPAPI input travels via stdin, never command arguments, files, or logs.

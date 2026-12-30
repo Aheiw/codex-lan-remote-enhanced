@@ -7,30 +7,43 @@ import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import java.io.*;
 import java.util.function.BooleanSupplier;
+import java.util.regex.Pattern;
 import java.util.zip.*;
 import org.json.*;
 
 final class FolderTransfer {
+    private static final Pattern FILE_ID = Pattern.compile("[a-f0-9]{64}");
+    private final ZipOutputStream zip;
+    private final BooleanSupplier canceled;
+    // Entries are written sequentially. Keep the buffer local to this archive, even during recursion.
+    private byte[] buffer;
+
+    private FolderTransfer(ZipOutputStream zip, BooleanSupplier canceled) {
+        this.zip = zip;
+        this.canceled = canceled;
+        zip.setLevel(Deflater.NO_COMPRESSION);
+    }
+
     private static String segment(String name)throws IOException{
         if(name.isEmpty()||name.equals(".")||name.equals("..")||name.contains("/")||name.contains("\\")||name.contains(":"))
             throw new IOException("文件名不支持打包");
         return name;
     }
-    private static void copy(InputStream source,OutputStream target,BooleanSupplier canceled)throws IOException{
-        if(source==null)throw new IOException("文件不可读");
-        byte[] buffer=new byte[65536];int count;
-        while((count=source.read(buffer))!=-1){
-            if(canceled.getAsBoolean()||Thread.currentThread().isInterrupted())throw new InterruptedIOException();
-            target.write(buffer,0,count);
+    private void copy(InputStream source) throws IOException {
+        if (source == null) throw new IOException("文件不可读");
+        if (buffer == null) buffer = new byte[65536];
+        int count;
+        while ((count = source.read(buffer)) != -1) {
+            if (canceled.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+            zip.write(buffer, 0, count);
         }
     }
     static void pack(ContentResolver resolver,Uri tree,File target,BooleanSupplier canceled)throws IOException{
         try(ZipOutputStream zip=new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(target)))){
-            zip.setLevel(Deflater.NO_COMPRESSION);
-            packChildren(resolver,tree,DocumentsContract.getTreeDocumentId(tree),"",zip,canceled,0);
+            new FolderTransfer(zip, canceled).packChildren(resolver, tree, DocumentsContract.getTreeDocumentId(tree), "", 0);
         }
     }
-    private static void packChildren(ContentResolver resolver,Uri tree,String id,String prefix,ZipOutputStream zip,BooleanSupplier canceled,int depth)throws IOException{
+    private void packChildren(ContentResolver resolver, Uri tree, String id, String prefix, int depth) throws IOException {
         if(depth>64)throw new IOException("文件夹层级过多");
         Uri children=DocumentsContract.buildChildDocumentsUriUsingTree(tree,id);
         try(Cursor cursor=resolver.query(children,new String[]{Document.COLUMN_DOCUMENT_ID,Document.COLUMN_DISPLAY_NAME,Document.COLUMN_MIME_TYPE},null,null,null)){
@@ -41,10 +54,10 @@ final class FolderTransfer {
                 boolean directory=Document.MIME_TYPE_DIR.equals(cursor.getString(2));
                 zip.putNextEntry(new ZipEntry(name+(directory?"/":"")));
                 if(!directory)try(InputStream input=resolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree,child))){
-                    copy(input,zip,canceled);
+                    copy(input);
                 }
                 zip.closeEntry();
-                if(directory)packChildren(resolver,tree,child,name+"/",zip,canceled,depth+1);
+                if (directory) packChildren(resolver, tree, child, name + "/", depth + 1);
             }
         }
     }
@@ -58,11 +71,14 @@ final class FolderTransfer {
         File cache=new File(target+".entries");
         if(!cache.isDirectory()&&!cache.mkdirs())throw new FileNotFoundException("无法建立文件夹缓存");
         try(ZipOutputStream zip=new ZipOutputStream(new BufferedOutputStream(new FileOutputStream(target)))){
-            zip.setLevel(Deflater.NO_COMPRESSION);
-            for(int i=0;i<rows.length();i++)fetchEntry(api,chat,rows.getJSONObject(i),"",cache,zip,canceled,progress,0);
+            FolderTransfer archive = new FolderTransfer(zip, canceled);
+            for (int i = 0; i < rows.length(); i++) {
+                archive.fetchEntry(api, chat, rows.getJSONObject(i), "", cache, progress, 0);
+            }
         }
     }
-    private static void fetchEntry(RemoteApi api,String chat,JSONObject row,String prefix,File cache,ZipOutputStream zip,BooleanSupplier canceled,RemoteApi.DownloadProgress progress,int depth)throws Exception{
+    private void fetchEntry(RemoteApi api, String chat, JSONObject row, String prefix, File cache,
+                            RemoteApi.DownloadProgress progress, int depth) throws Exception {
         if(depth>64)throw new IOException("文件夹层级过多");
         if(canceled.getAsBoolean())throw new InterruptedIOException();
         String id=row.getString("id"),name=prefix+segment(row.getString("name"));
@@ -73,19 +89,21 @@ final class FolderTransfer {
                 JSONObject body=new JSONObject().put("threadId",chat).put("id",id).put("offset",offset);
                 JSONObject page=api.call("POST","/v1/computer-files/list",body,null);
                 JSONArray files=page.getJSONArray("entries");
-                for(int i=0;i<files.length();i++)fetchEntry(api,chat,files.getJSONObject(i),name+"/",cache,zip,canceled,progress,depth+1);
+                for (int i = 0; i < files.length(); i++) {
+                    fetchEntry(api, chat, files.getJSONObject(i), name + "/", cache, progress, depth + 1);
+                }
                 offset=page.optInt("next",-1);
             }while(offset>0);
             return;
         }
-        if(!id.matches("[a-f0-9]{64}"))throw new IOException("电脑文件编号无效");
+        if (!FILE_ID.matcher(id).matches()) throw new IOException("电脑文件编号无效");
         File part=new File(cache,id+".part"),complete=new File(cache,id);
         if(!complete.isFile()){
             api.downloadTo(part,chat,id,false,progress,"&computer=1");
             if(!part.renameTo(complete))throw new FileNotFoundException("无法保存文件夹内容");
         }
         zip.putNextEntry(new ZipEntry(name));
-        try(InputStream input=new FileInputStream(complete)){copy(input,zip,canceled);}
+        try (InputStream input = new FileInputStream(complete)) { copy(input); }
         zip.closeEntry();
     }
 }

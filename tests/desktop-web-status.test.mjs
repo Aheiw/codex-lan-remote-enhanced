@@ -72,7 +72,7 @@ const status = (devices = []) => ({
   events: Array.from({length: 30}, (_, i) => ({ at: 1000 * i, message: 'event ' + i })),
 });
 
-async function settingsPage(responses) {
+async function settingsPage(responses, options = {}) {
   let created = 0;
   class Element {
     constructor(tagName, ownerDocument) {
@@ -126,6 +126,8 @@ async function settingsPage(responses) {
       return node === this || this.children.some(child => child.contains(node));
     }
     focus() { this.ownerDocument.activeElement = this; }
+    showModal() { this.open = true; }
+    close() { this.open = false; this.onclose?.(); }
   }
 
   const elements = new Map();
@@ -164,13 +166,19 @@ async function settingsPage(responses) {
     location: { hash: '', pathname: '/' },
     sessionStorage: { getItem() { return null; }, setItem() {} },
     history: { replaceState() {} },
-    fetch: async () => ({ ok: true, json: async () => responses[Math.min(requests++, responses.length - 1)] }),
+    fetch: async (path, request) => {
+      if (request.method === 'POST') {
+        options.post(path,JSON.parse(request.body));
+        return {ok:true,json:async()=>({})};
+      }
+      return {ok:true,json:async()=>responses[Math.min(requests++,responses.length-1)]};
+    },
     setInterval(callback) { poll = callback; },
     Option: class extends Element {
       constructor(text, value) { super('option', document); this.textContent = text; this.value = value; }
     },
     URL,
-    confirm() { return false; },
+    confirm() { return options.confirm === true; },
   };
 
   runInNewContext(await readFile(new URL('../desktop/web/app.js', import.meta.url), 'utf8'), appContext);
@@ -185,6 +193,42 @@ async function settingsPage(responses) {
     },
   };
 }
+
+test('workspace permission follows the exact paired row and is not a saved connection setting', async () => {
+  const paired = {id:'phone',name:'Android',workspaceSession:'run1'};
+  const other = [{id:'direct',direct:true,name:'LAN'},{id:'unknown',name:'Legacy'}];
+  const before = status([paired,...other]), after = structuredClone(before);
+  before.config.lanNoPair = after.config.lanNoPair = true;
+  after.gateway.devices[0].workspaceRoot = {id:'opaque',name:'Projects'};
+  const posts = [];
+  const {document,config} = await settingsPage([before,after,before],{
+    confirm:true,post:(path,body)=>posts.push([path,body]),
+  });
+  const get = id=>document.getElementById(id);
+  assert.equal(get('deviceCard').hidden,false);
+  const [row,direct,unknown] = get('devices').children;
+  assert.equal(direct.workspaceAction,undefined);
+  assert.equal(unknown.workspaceAction,undefined);
+  row.workspaceAction.onclick();
+  get('workspacePath').value = 'D:\\Projects';
+  get('workspaceCancel').onclick();
+  assert.equal(get('workspacePath').value,'');
+  assert.deepEqual(posts,[]);
+  row.workspaceAction.onclick();
+  get('workspacePath').value = 'D:\\Projects';
+  get('workspaceForm').onsubmit({preventDefault(){}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(row.workspaceAction.textContent,/撤销.*Projects/);
+  assert.equal(get('workspacePath').value,'');
+  assert.equal(JSON.stringify(config()).includes('Projects'),false);
+  row.workspaceAction.onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(row.workspaceAction.textContent,'授权新建工作区');
+  assert.deepEqual(posts,[
+    ['/api/workspace-grant',{id:'phone',session:'run1',path:'D:\\Projects',confirm:true}],
+    ['/api/workspace-revoke',{id:'phone',rootId:'opaque'}],
+  ]);
+});
 
 test('desktop device polling reuses rows and keeps keyboard focus on the revoke action', async t => {
   const responses = [

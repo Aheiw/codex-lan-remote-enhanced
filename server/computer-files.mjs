@@ -9,6 +9,7 @@ import { allowedChatPath } from './chat-files.mjs';
 const fail = (status, message) => Object.assign(Error(message), { status });
 const sortNames = new Intl.Collator('zh-CN', { numeric: true });
 const pageSize = 100;
+const invalidPathChars = /[\x00-\x1f:]/;
 const privateNames = /(?:^|[\\/])(?:\.[^\\/]+|AppData|CodexLAN|desktop\.ini|(?:[^\\/]*[._-])?(?:auth|secrets?|credentials?|passwords?|tokens?|private[-_]key)(?:[._-][^\\/]*)?)(?:[\\/]|$)/i;
 
 async function computerRoots() {
@@ -31,13 +32,17 @@ async function computerRoots() {
   } catch { return []; }
 }
 
-function allowed(target, directory) {
-  return path.isAbsolute(target) && !/^[\\/]{2}/.test(target) && !privateNames.test(target)
-    && !/[\x00-\x1f:]/.test(target.slice(path.parse(target).root.length)) && allowedChatPath(target, directory);
+export function allowedComputerName(target, directory) {
+  return !privateNames.test(target) && allowedChatPath(target, directory);
+}
+
+export function allowedComputerPath(target, directory) {
+  return path.isAbsolute(target) && !/^[\\/]{2}/.test(target) && allowedComputerName(target, directory)
+    && !invalidPathChars.test(target.slice(path.parse(target).root.length));
 }
 
 async function checked(target, directory) {
-  if (!allowed(target, directory)) throw fail(403, '此位置不可选');
+  if (!allowedComputerPath(target, directory)) throw fail(403, '此位置不可选');
   const stat = await lstat(target, { bigint: directory });
   if ((directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1)
       || path.relative(target, await realpath(target)) !== '') throw fail(403, '此位置不可选');
@@ -48,7 +53,7 @@ function selectableFolder(target) {
   return path.parse(target).root !== target;
 }
 
-function folderIdentity(stat) {
+export function folderIdentity(stat) {
   return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
 }
 
@@ -85,9 +90,10 @@ export class ComputerFiles {
     return { ...entry, stat };
   }
 
-  async list(scope, cwd, id, offset = 0,query='',descending=false) {
+  async list(scope, cwd, id, offset = 0, query = '', descending = false) {
     if (!Number.isSafeInteger(offset) || offset < 0) throw fail(400, '无效的分页位置');
-    const matches=name=>name.toLowerCase().includes(String(query).trim().toLowerCase());
+    const search = String(query).trim().toLowerCase();
+    const matches = name => !search || name.toLowerCase().includes(search);
     if (!id) {
       const roots = await this.#rootProvider();
       const entries = [];
@@ -103,8 +109,13 @@ export class ComputerFiles {
       return { entries: (descending?entries.reverse():entries).filter(item=>matches(item.name)) };
     }
     const { target } = await this.#resolve(scope, id, true);
+    // #resolve checked the parent path. Each Dirent contributes just one new component.
     const children = (await readdir(target, { withFileTypes: true }))
-      .filter(item => matches(item.name)&&(item.isDirectory() || item.isFile()) && allowed(path.join(target, item.name), item.isDirectory()))
+      .filter(item => {
+        if (!matches(item.name) || invalidPathChars.test(item.name)) return false;
+        const directory = item.isDirectory();
+        return (directory || item.isFile()) && allowedComputerName(item.name, directory);
+      })
       .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || (descending?-1:1)*sortNames.compare(a.name, b.name));
     const entries = children.slice(offset, offset + pageSize).map(item =>
       this.#entry(scope, path.join(target, item.name), item.name, item.isDirectory()));
@@ -126,18 +137,33 @@ export class ComputerFiles {
     try {
       const opened = await handle.stat();
       if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.nlink !== 1) throw fail(409, '文件已变化，请重新选择');
-      const stream = handle.createReadStream({ autoClose: false, start: 0, end: Math.max(0, opened.size - 1) });
+      let cancelled = false;
+      const cancelStream = () => { cancelled = true; };
       async function* snapshot() {
+        const blockSize = 512 * 1024;
+        const buffer = Buffer.allocUnsafe(Math.min(opened.size, 2 * blockSize));
+        const first = buffer.subarray(0, blockSize);
+        const second = buffer.subarray(blockSize);
         let bytes = 0;
-        for await (const chunk of stream) {
-          bytes += chunk.length;
-          yield chunk;
+        // A read can fail while the consumer is still writing the preceding block.
+        const read = block => handle.read(block, 0, Math.min(block.length, opened.size - bytes), bytes)
+          .catch(error => ({ error }));
+        let pending;
+        while (!cancelled && bytes < opened.size) {
+          const { bytesRead, buffer: chunk, error } = await (pending ?? read(first));
+          if (error) throw error;
+          if (cancelled || !bytesRead) break;
+          bytes += bytesRead;
+          // UploadStore.receive finishes each write before requesting the next block.
+          if (bytes < opened.size && second.length) pending = read(chunk === first ? second : first);
+          yield bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead);
         }
         const after = await handle.stat();
+        if (cancelled) throw fail(409, '文件复制已取消');
         if (bytes !== opened.size || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs) throw fail(409, '文件正在修改，请稍后重试');
       }
       const mime = { '.png':'image/png', '.jpeg':'image/jpeg', '.jpg':'image/jpeg', '.gif':'image/gif', '.webp':'image/webp' }[path.extname(target).toLowerCase()];
-      return await store.receive(snapshot(), { ...options, name: path.basename(target), mime, cancelStream:()=>stream.destroy() });
+      return await store.receive(snapshot(), { ...options, local:true, name: path.basename(target), mime, cancelStream });
     } finally { await handle.close(); }
   }
 }

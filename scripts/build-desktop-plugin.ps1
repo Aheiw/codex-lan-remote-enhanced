@@ -1,10 +1,20 @@
 #Requires -Version 7.0
-param([string]$NodePath, [string]$ReuseInstalledPlugin, [string]$Version, [switch]$Offline, [switch]$AllowDownloads)
+param(
+    [string]$NodePath,
+    [string]$ReuseInstalledPlugin,
+    [string]$Version,
+    [switch]$Offline,
+    [switch]$AllowDownloads,
+    [string]$PackageRoot = (Join-Path $PSScriptRoot '../.local/releases')
+)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/archive-integrity.ps1"
 if ($AllowDownloads -and ($Offline -or $ReuseInstalledPlugin)) { throw '-AllowDownloads conflicts with -Offline or -ReuseInstalledPlugin.' }
 $Offline = -not $AllowDownloads
 $taskRoot = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($PackageRoot)) { throw '-PackageRoot must not be blank.' }
+$PackageRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PackageRoot)
+if (Test-Path -LiteralPath $PackageRoot -PathType Leaf) { throw '-PackageRoot must be a directory.' }
 $taskManifestPath = Join-Path $taskRoot 'plugins\codex-lan-desktop\.codex-plugin\plugin.json'
 $taskManifest = Get-Content -LiteralPath $taskManifestPath -Raw | ConvertFrom-Json
 if (-not $Version) { $Version = [string]$taskManifest.version }
@@ -36,7 +46,7 @@ if ($Offline) {
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Offline: missing desktop dependency $(Split-Path -Leaf $file)" }
     }
 }
-$taskRelease = Join-Path $taskRoot ('.local\releases\desktop-' + [guid]::NewGuid().ToString('N'))
+$taskRelease = Join-Path $PackageRoot ('desktop-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $taskRelease | Out-Null
 $taskFinal = Join-Path $taskRelease ('codex-lan-desktop-' + $Version)
 $taskOutput = $taskFinal + '.staging'

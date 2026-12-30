@@ -3,6 +3,9 @@
   const marker = index => '\uE000CODEXMATH' + index + '\uE001';
   const escaped = (source, index) => { let count=0;for(let i=index-1;i>=0&&source[i]==='\\';i--)count++;return count%2===1; };
   function scanMath(source) {
+    // Math fences can contain plain text with no dollar signs or backslashes.
+    if (!/[$\\]|`{3}|~{3}/.test(source)) return {text:source,tokens:[]};
+    const prose = /[^\n`$\\]+/y;
     const tokens=[];let text='',i=0;
     const add=(latex,display,raw,pending=false)=>{const index=tokens.push({latex,display,raw,pending})-1;return (display?'\n\n':'')+marker(index)+(display?'\n\n':'');};
     while(i<source.length) {
@@ -44,7 +47,10 @@
         if(close>=0&&(display||!source.slice(i+1,close).includes('\n'))){text+=add(source.slice(i+delimiter.length,close),display,source.slice(i,close+delimiter.length));i=close+delimiter.length;continue;}
         if(display){text+=add('',true,source.slice(i),true);break;}
       }
-      text+=source[i++];
+      // Leave newlines to the loop so the next line can start an indented fence.
+      prose.lastIndex=i;
+      if(prose.test(source)){text+=source.slice(i,prose.lastIndex);i=prose.lastIndex;}
+      else text+=source[i++];
     }
     return {text,tokens};
   }
@@ -194,7 +200,7 @@
       img.src = url;
     }
   }
-  function sanitize(html) {
+  function sanitize(html, blocks) {
     const template=document.createElement('template');template.innerHTML=html;
     function clean(node) {
       if(node.nodeType===3)return document.createTextNode(node.textContent);
@@ -204,12 +210,19 @@
         const link=document.createElement('a');
         link.textContent='查看图片：'+(node.getAttribute('alt')||'点击加载');
         bindLink(link,node.getAttribute('src'),true);
+        if(blocks && link.dataset.picture)blocks.pictures=true;
         return link;
       }
-      const fragment=document.createDocumentFragment();
-      if(!tags.has(node.tagName)){for(const child of node.childNodes)fragment.append(clean(child));return fragment;}
-      if(node.tagName==='INPUT'&&node.getAttribute('type')!=='checkbox')return fragment;
+      if(!tags.has(node.tagName)){
+        const fragment=document.createDocumentFragment();
+        for(const child of node.childNodes)fragment.append(clean(child));
+        return fragment;
+      }
+      if(node.tagName==='INPUT'&&node.getAttribute('type')!=='checkbox')return document.createDocumentFragment();
       const element=document.createElement(node.tagName.toLowerCase());
+      // Index only accepted Markdown nodes, in document order, before KaTeX expands the tree.
+      if(node.tagName==='TABLE')blocks?.tables.push(element);
+      if(node.tagName==='PRE')blocks?.pre.push(element);
       if(node.tagName==='A')bindLink(element,node.getAttribute('href'));
       if(node.tagName==='CODE'){const language=/\blanguage-([a-zA-Z0-9_+-]{1,30})\b/.exec(node.className);if(language)element.className='language-'+language[1];}
       if(node.tagName==='OL'&&/^\d{1,8}$/.test(node.getAttribute('start')||''))element.start=Number(node.getAttribute('start'));
@@ -245,8 +258,9 @@
     }
     return out;
   }
+  let hasDisplayMath=false;
   function syncMathScroll(container){
-    if(!container||root.document?.hidden)return;
+    if(!hasDisplayMath||!container||root.document?.hidden)return;
     const scrollers=[...container.querySelectorAll('.math-scroll')];
     if(!scrollers.length)return;
     // Only promote overflowing formulas to scroll containers so Android WebView
@@ -261,7 +275,7 @@
     }
   }
   let version=0,lastHeight=-1,lastVersion=-1;
-  let fileScope = null, canLoadPictures = false;
+  let fileScope = null, canLoadPictures = false, liveTheme = null;
   function restore() {
     const content = document.getElementById('content');
     if (!content || document.hidden) return;
@@ -281,18 +295,36 @@
   });
   function notifyHeight(){const el=document.getElementById('content');if(!el)return;syncMathScroll(el);const height=Math.max(1,Math.ceil(el.getBoundingClientRect().height));if(height===lastHeight&&version===lastVersion)return;lastHeight=height;lastVersion=version;root.CodexNative?.heightChanged(height,version);}
   function renderUpdate(source,dark,revision,preview,streaming,fullscreen=false,restored=false,scope=0) {
+    const theme = dark ? 'dark' : 'light';
     document.documentElement.dataset.fullscreen = String(fullscreen);
-    version=revision||0;document.documentElement.dataset.theme=dark?'dark':'light';
+    version=revision||0;document.documentElement.dataset.theme=theme;
     document.documentElement.dataset.preview=preview?'true':'false';
-    const scanned=scanMath(String(source)),content=document.getElementById('content');
+    const content=document.getElementById('content');
+    const canComplete = !streaming && !preview && !fullscreen && !restored &&
+      liveTheme === theme && fileScope === scope;
+    liveTheme = null;
     try {
-      const fragment=sanitize(root.marked.parse(scanned.text,{gfm:true,breaks:true}));
-      const walker=document.createTreeWalker(fragment,NodeFilter.SHOW_TEXT);const nodes=[];while(walker.nextNode())nodes.push(walker.currentNode);
+      if (canComplete && root.CodexStream?.complete?.(String(source))) {
+        canLoadPictures = true;
+        loadPictures(content);
+        return;
+      }
+      const blocks={tables:[],pre:[],pictures:false};
+      const scanned=scanMath(String(source));
+      const fragment=sanitize(root.marked.parse(scanned.text,{gfm:true,breaks:true}),blocks);
+      const nodes=[];
+      let displayMath=false;
+      if(scanned.tokens.length){
+        const walker=document.createTreeWalker(fragment,NodeFilter.SHOW_TEXT);
+        while(walker.nextNode()){
+          if(walker.currentNode.textContent.includes('\uE000CODEXMATH'))nodes.push(walker.currentNode);
+        }
+      }
       for(const node of nodes) {
-        if(!node.textContent.includes('\uE000CODEXMATH'))continue;
         const parts=node.textContent.split(/(\uE000CODEXMATH\d+\uE001)/g),replacement=document.createDocumentFragment();
         for(const part of parts){const match=/^\uE000CODEXMATH(\d+)\uE001$/.exec(part),token=match?scanned.tokens[Number(match[1])]:null;
           if(!token){replacement.append(document.createTextNode(part));continue;}
+          if(token.display)displayMath=true;
           const math=document.createElement(token.display?'div':'span');math.className=token.display?'math-block':'math-inline';math.dataset.latex=token.latex;
           if(token.pending){math.classList.add('math-pending');math.textContent=token.raw;}
           else {
@@ -312,17 +344,20 @@
         }
         node.replaceWith(replacement);
       }
-      unwrapDisplayMath(fragment);
-      for(const table of [...fragment.querySelectorAll('table')]){const wrap=document.createElement('div');wrap.className='wide';table.replaceWith(wrap);wrap.append(table);}
-      const diagrams = new Map();
-      for (const block of content.querySelectorAll('.visual-block')) {
-        if (!diagrams.has(block.diagramKey)) diagrams.set(block.diagramKey, []);
-        diagrams.get(block.diagramKey).push(block);
-      }
-      for(const pre of [...fragment.querySelectorAll('pre')]){
+      if(displayMath)unwrapDisplayMath(fragment);
+      for(const table of blocks.tables){const wrap=document.createElement('div');wrap.className='wide';table.replaceWith(wrap);wrap.append(table);}
+      let diagrams;
+      for(const pre of blocks.pre){
         const code=pre.querySelector('code');if(!code)continue;
         const raw=code.textContent,language=(/language-([^\s]+)/.exec(code.className)||[])[1]||'';
         if (['rawsvg','svg','mermaid'].includes(language) && root.CodexVisual) {
+          if (!diagrams) {
+            diagrams = new Map();
+            for (const block of content.querySelectorAll('.visual-block')) {
+              if (!diagrams.has(block.diagramKey)) diagrams.set(block.diagramKey, []);
+              diagrams.get(block.diagramKey).push(block);
+            }
+          }
           const key = language + ':' + raw;
           const existing = diagrams.get(key)?.shift();
           if (existing) {
@@ -345,10 +380,11 @@
         }
         const wrap=document.createElement('section');wrap.className='code-block';const bar=document.createElement('div');bar.className='code-bar';const label=document.createElement('span');label.textContent=language||'代码';bar.append(label,button('复制',raw));pre.replaceWith(wrap);wrap.append(bar,pre);
       }
-      if (fileScope === scope) restorePictures(content, fragment);
+      if (blocks.pictures && fileScope === scope) restorePictures(content, fragment);
       fileScope = scope;
       canLoadPictures = !streaming && !preview;
       content.replaceChildren(fragment);
+      hasDisplayMath=displayMath;
       if (canLoadPictures) loadPictures(content);
       if (preview && !fullscreen) {
         const tools=document.createElement('div');tools.className='message-copy';
@@ -356,8 +392,11 @@
         content.append(tools);
       }
       root.CodexStream?.update(content,String(source),!!streaming,notifyHeight,restored);
-    }catch {content.textContent=String(source);}
-    notifyHeight();requestAnimationFrame(notifyHeight);document.fonts?.ready.then(notifyHeight);
+      if (streaming && !preview && !fullscreen) liveTheme = theme;
+    }catch {hasDisplayMath=false;content.textContent=String(source);}
+    finally {
+      notifyHeight();requestAnimationFrame(notifyHeight);document.fonts?.ready.then(notifyHeight);
+    }
   }
   function flushPendingRender() {
     if(!pendingRender)return false;

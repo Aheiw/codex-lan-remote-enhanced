@@ -25,6 +25,7 @@ final class RichMessageView extends PreviewWebView {
     @Override public android.view.ActionMode startActionMode(android.view.ActionMode.Callback callback, int type) {
         android.view.ActionMode mode = super.startActionMode(callback, type);
         if (mode != null && getContext() instanceof MainActivity activity) {
+            java.util.function.Consumer<String> recipient = activity.quoteTarget();
             android.view.MenuItem quote = mode.getMenu().add(0, 0, 0, "引用");
             quote.setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_ALWAYS);
             quote.setOnMenuItemClickListener(item -> {
@@ -32,7 +33,7 @@ final class RichMessageView extends PreviewWebView {
                     mode.finish();
                     try {
                         Object selected = new org.json.JSONTokener(value).nextValue();
-                        if (selected instanceof String text) activity.quoteSelection(text);
+                        if (selected instanceof String text) recipient.accept(text);
                     } catch (org.json.JSONException ignored) {}
                 });
                 return true;
@@ -91,10 +92,13 @@ final class RichMessageView extends PreviewWebView {
         cacheHandler.removeCallbacks(flushHeights);
         cacheHandler.postDelayed(flushHeights,800);
     }
-    private String heightKey(String markdown){return getResources().getDisplayMetrics().widthPixels+":"+dark+":"+markdown.length()+":"+MessageBody.fnv1a64Hex(markdown);}
-    private int initialHeight(String markdown){
+    private String heightKey(String markdown,String hash){
+        return getResources().getDisplayMetrics().widthPixels+":"+dark+":"+markdown.length()+":"
+            +(hash==null?MessageBody.fnv1a64Hex(markdown):hash);
+    }
+    private int initialHeight(String markdown,String hash){
         ensureCache(getContext());
-        Integer cached=heights.get(heightKey(markdown));if(cached!=null)return cached;
+        Integer cached=heights.get(heightKey(markdown,hash));if(cached!=null)return cached;
         float density=getResources().getDisplayMetrics().density;
         return dp(MessageBody.estimateHeightDp(markdown,Math.round(getResources().getDisplayMetrics().widthPixels/density)));
     }
@@ -106,8 +110,11 @@ final class RichMessageView extends PreviewWebView {
     RichMessageView(Context context,String markdown) {
         this(context,markdown,true);
     }
-    @SuppressLint({"SetJavaScriptEnabled","JavascriptInterface"})
     RichMessageView(Context context,String markdown,boolean fitContent) {
+        this(context,markdown,fitContent,null);
+    }
+    @SuppressLint({"SetJavaScriptEnabled","JavascriptInterface"})
+    RichMessageView(Context context,String markdown,boolean fitContent,String initialHash) {
         super(context);this.fitContent=fitContent;dark=UiPalette.of(context).dark;
         setBackgroundColor(Color.TRANSPARENT);setVerticalScrollBarEnabled(!fitContent);setHorizontalScrollBarEnabled(false);
         setOverScrollMode(fitContent?OVER_SCROLL_NEVER:OVER_SCROLL_IF_CONTENT_SCROLLS);setFocusable(true);
@@ -138,7 +145,7 @@ final class RichMessageView extends PreviewWebView {
             }
             @Override public void onPageFinished(WebView view,String url){if(!disposed&&url.equals(ORIGIN+PREFIX+"index.html")){loaded=true;apply();}}
         });
-        setLayoutParams(new android.widget.LinearLayout.LayoutParams(-1,fitContent?initialHeight(markdown):dp(28)));
+        setLayoutParams(new android.widget.LinearLayout.LayoutParams(-1,fitContent?initialHeight(markdown,initialHash):dp(28)));
         setMarkdown(markdown);loadUrl(ORIGIN+PREFIX+"index.html");
     }
     private static WebResourceResponse blocked(){return new WebResourceResponse("text/plain","UTF-8",403,"Blocked",Collections.emptyMap(),new ByteArrayInputStream(new byte[0]));}
@@ -264,7 +271,7 @@ final class RichMessageView extends PreviewWebView {
         @JavascriptInterface public void heightChanged(int cssPixels,int forRevision){post(()->{
             if(disposed||!fitContent||forRevision!=revision||cssPixels<1)return;
             int height=dp(Math.min(cssPixels,32768));ViewGroup.LayoutParams params=getLayoutParams();
-            if(!streaming)recordHeight(heightKey(source),height);
+            if(!streaming)recordHeight(heightKey(source,null),height);
             if(params!=null&&Math.abs(params.height-height)>dp(1)){
                 android.view.ViewParent parent=getParent();while(parent!=null&&!(parent instanceof TranscriptListView))parent=parent.getParent();
                 if(parent instanceof TranscriptListView)((TranscriptListView)parent).contentWillChange();

@@ -6,6 +6,13 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class ConnectionRecoveryTest {
+    @Test public void virtualAddressProgressShowsElapsedTimeAndDesktopHint() {
+        assertEquals("分配中…", EasyTierVpnService.waitingForAddress("分配中", 999));
+        assertEquals("分配中 · 已等待 9 秒", EasyTierVpnService.waitingForAddress("分配中", 9999));
+        String hint = EasyTierVpnService.waitingForAddress("分配中", 10000);
+        assertTrue(hint.contains("10 秒"));
+        assertTrue(hint.contains("电脑端手机连接服务"));
+    }
     @Test public void easyTierProbesOnlyThePairedSessionUnlessThePluginIsOlder() throws Exception {
         java.util.List<String> paths = new java.util.ArrayList<>();
         DirectConnection.verifySession((path, timeout) -> {
@@ -280,8 +287,48 @@ public class ConnectionRecoveryTest {
         JSONObject vpn = new JSONObject().put("dhcp", true).put("networkCidr", "192.168.101.1/24");
         assertEquals("https://192.168.101.1:9443", NetworkSettings.easyTierTarget(vpn, ""));
         assertEquals("https://192.168.101.1:19473", NetworkSettings.easyTierTarget(vpn, "192.168.101.1:19473"));
+        assertEquals("https://192.168.101.1:9443", NetworkSettings.easyTierTarget(vpn, "https://10.126.126.1:19473"));
         vpn.put("computer", "192.168.101.3:19474");
         assertEquals("https://192.168.101.3:19474", NetworkSettings.easyTierTarget(vpn, "192.168.101.1:19473"));
+        assertEquals("https://10.90.0.1:19473", NetworkSettings.easyTierTarget(
+            new JSONObject().put("cidr", "10.90.0.2/24"), "10.90.0.1:19473"));
+    }
+    @Test public void dhcpWaitsForPeerAddressesBeforeBindingOnlyTheConfiguredSubnet() throws Exception {
+        EasyTierProfile profile = new EasyTierProfile("test", "", "192.168.101.1/24", "tcp://example.org:11010", true);
+        JSONObject ip = new JSONObject().put("address", "10.126.126.1").put("network_length", 24);
+        assertNull(profile.assigned(ip, profile.address, 55_000));
+        assertNull(profile.assigned(ip, profile.address, 1));
+        Exception timeout = assertThrows(Exception.class, () -> profile.assigned(ip, profile.address, 0));
+        assertTrue(timeout.getMessage().contains("10.126.126.1/24"));
+        assertTrue(timeout.getMessage().contains("192.168.101.0/24"));
+        assertThrows(Exception.class, () -> profile.assigned(ip));
+        ip.put("address", "192.168.101.2");
+        EasyTierProfile assigned = profile.assigned(ip, profile.address, 42_000);
+        assertEquals("192.168.101.0", assigned.subnet);
+        assertEquals(24, assigned.prefix);
+        assertTrue(assigned.containsComputer(profile.address));
+        assertFalse(assigned.containsComputer("10.126.126.1"));
+        assertEquals("192.168.101.3", profile.assigned(ip.put("address", "192.168.101.3"), profile.address, 0).address);
+        assertThrows(Exception.class, () -> profile.assigned(ip.put("address", "10.126.126.1"), profile.address, 0));
+    }
+    @Test public void dhcpNeverBindsTheComputerOrAcceptsBadPrefixesAndStaticAddressesFailFast() throws Exception {
+        String peers = "tcp://example.org:11010";
+        EasyTierProfile profile = new EasyTierProfile("test", "", "192.168.101.1/24", peers, true);
+        JSONObject ip = new JSONObject().put("address", "192.168.101.3").put("network_length", 24);
+        assertNull(profile.assigned(ip, "192.168.101.3", 5000));
+        assertThrows(Exception.class, () -> profile.assigned(ip, "192.168.101.3", 0));
+        ip.put("network_length", 25);
+        assertNull(profile.assigned(ip, profile.address, 5000));
+        assertThrows(Exception.class, () -> profile.assigned(ip, profile.address, 0));
+        ip.put("network_length", 0x100000018L);
+        assertThrows(Exception.class, () -> profile.assigned(ip, profile.address, 5000));
+        ip.put("network_length", 24).put("address", "bad");
+        assertThrows(Exception.class, () -> profile.assigned(ip, profile.address, 5000));
+        EasyTierProfile fixed = new EasyTierProfile("test", "", "192.168.101.2/24", peers);
+        ip.put("address", "10.126.126.1");
+        assertThrows(Exception.class, () -> fixed.assigned(ip, profile.address, 5000));
+        assertEquals(fixed.address, fixed.assigned(ip.put("address", fixed.address), profile.address, 5000).address);
+        assertTrue(fixed.toml().contains("\nipv4 = \"192.168.101.2/24\""));
     }
     @Test public void onlyFailedBridgeInitializationShowsDesktopRecoveryHint() throws Exception {
         JSONObject chat = new JSONObject().put("liveSyncStage", "bridge").put("liveSyncStatus", "connecting");

@@ -3,12 +3,15 @@ package dev.codexlan.remote;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.regex.Matcher;
 
 /** Presentation data only; prepare off the UI thread, instantiate views on demand. */
 final class ChatRows {
-    private static final java.util.regex.Pattern MY_REQUEST_HEADER = java.util.regex.Pattern.compile("(?m)^## My request:\\s*");
+    private static final java.util.regex.Pattern MY_REQUEST_HEADER = java.util.regex.Pattern.compile("(?m)^## My request:[ \\t]*$\\s*");
+    private static final java.util.regex.Pattern INLINE_REQUEST = java.util.regex.Pattern.compile("(?m)^## My request:\\s*");
     private static final java.util.regex.Pattern IMAGE_TAG = java.util.regex.Pattern.compile("<image\\b[^>]*>\\s*(?:</image>)?");
     private static final java.util.regex.Pattern FILE_CITATION = java.util.regex.Pattern.compile(":{1,2}codex-file-citation\\{(?:[^}\\\"'\\r\\n]|\\\"[^\\\"\\r\\n]*\\\"|'[^'\\r\\n]*')*\\}");
     private static final java.util.regex.Pattern VISUAL_DIRECTIVE = java.util.regex.Pattern.compile("\\uE200visualize\\uE202[^\\uE201]*\\uE201");
@@ -17,47 +20,165 @@ final class ChatRows {
     private static final java.util.regex.Pattern AMBIENT_MY_REQUEST = java.util.regex.Pattern.compile("^#{1,6}\\s*My request:\\s*");
     private static final java.util.regex.Pattern NAV_MY_REQUEST = java.util.regex.Pattern.compile("^#+\\s*My request:\\s*");
 
-    static String stripAmbient(String value){
-        String text=value.trim();boolean changed=false;
-        for(int pass=0;pass<24;pass++){
-            String close=null;
-            if(text.startsWith("<in-app-browser-context source=\"ambient-ui-state\""))close="</in-app-browser-context>";
-            else if(text.startsWith("<external_codex_apps_open_page>"))close="</external_codex_apps_open_page>";
-            if(close!=null){int end=text.indexOf(close);if(end<0)break;text=text.substring(end+close.length()).trim();changed=true;continue;}
-            if(changed){String next=AMBIENT_MY_REQUEST.matcher(text).replaceFirst("").trim();if(!next.equals(text)){text=next;continue;}}
-            break;
+    private static final String PLAN_REQUEST = "Please implement the plan.";
+    private static final String FILE_MARKER = ":codex-file-citation{";
+    private static final String VISUAL_MARKER = "\uE200visualize";
+    private static final String QUESTION_REPLY = "<send_user_message_question_reply>";
+
+    private static int skipAmbient(String value, int first) {
+        int start = first;
+        for (int pass = 0; pass < 24; pass++) {
+            String close;
+            if (value.startsWith("<in-app-browser-context source=\"ambient-ui-state\"", start)) {
+                close = "</in-app-browser-context>";
+            } else if (value.startsWith("<external_codex_apps_open_page>", start)) {
+                close = "</external_codex_apps_open_page>";
+            } else if (start != first && value.startsWith("#", start)) {
+                Matcher request = AMBIENT_MY_REQUEST.matcher(value).region(start, value.length());
+                if (!request.lookingAt()) break;
+                start = firstContent(value, request.end());
+                continue;
+            } else break;
+            int end = value.indexOf(close, start);
+            if (end < 0) break;
+            start = firstContent(value, end + close.length());
         }
-        return changed?text:value;
+        return start;
     }
-    static String userText(String value){
-        String text=stripAmbient(value),wrapper=text.trim();
-        if("Please implement the plan.".equals(wrapper))return "是，实施此计划";
-        if(wrapper.startsWith("# Files mentioned by the user:")||wrapper.startsWith("# Files pasted by the user:")){
-            text=wrapper;
-            java.util.regex.Matcher request=MY_REQUEST_HEADER.matcher(text);
-            if(request.find())text=text.substring(request.end()).trim();
-            else text="";
-            text=IMAGE_TAG.matcher(text).replaceAll("").trim();
-            return text.isEmpty()?"附件":displayText(text);
+
+    static String stripAmbient(String value) {
+        int first = firstContent(value);
+        int start = skipAmbient(value, first);
+        return start == first ? value : value.substring(start, contentEnd(value, start, value.length()));
+    }
+
+    // Keep the request in the original string until the UI needs its display text.
+    private record UserBody(String source, int start, int end, boolean inlineImages) {
+        UserBody(String text) { this(text, 0, text.length(), false); }
+
+        boolean needsFormatting() {
+            if (inlineImages) {
+                // A tag can split a directive, even between ':' and 'codex'.
+                return source.charAt(start) == '<' || source.indexOf('\uE200', start) >= 0
+                    || source.indexOf(":c", start) >= 0 || source.indexOf(":<image", start) >= 0;
+            }
+            return source.startsWith(QUESTION_REPLY, start) || source.indexOf(FILE_MARKER, start) >= 0
+                || source.indexOf(VISUAL_MARKER, start) >= 0;
         }
-        return text.isEmpty()?"已同步页面上下文":displayText(text);
+
+        String display() {
+            String body = source.substring(start, end);
+            return displayText(inlineImages ? IMAGE_TAG.matcher(body).replaceAll("") : body);
+        }
     }
+
+    private static UserBody attachmentBody(String value, int start, int end) {
+        // A file named "My request" produces "## My request: /path". Prefer the
+        // first standalone heading, retaining inline requests from older messages.
+        Matcher request = MY_REQUEST_HEADER.matcher(value).region(start, end);
+        if (!request.find()) {
+            request = INLINE_REQUEST.matcher(value).region(start, end);
+            if (!request.find()) return new UserBody("附件");
+        }
+        start = firstContent(value, request.end());
+        if (start >= end) return new UserBody("附件");
+        if (value.indexOf("<image", start) < 0) return new UserBody(value, start, end, false);
+
+        // Trim only the outside of the visible text, preserving spaces between images.
+        Matcher images = IMAGE_TAG.matcher(value).region(start, end);
+        int first = -1, last = -1;
+        boolean inlineImages = false;
+        while (true) {
+            boolean found = images.find();
+            int limit = found ? images.start() : end;
+            if (start < limit) {
+                if (first < 0) first = start;
+                else inlineImages = true;
+                last = contentEnd(value, start, limit);
+            }
+            if (!found) break;
+            start = firstContent(value, images.end());
+        }
+        return first < 0 ? new UserBody("附件") : new UserBody(value, first, last, inlineImages);
+    }
+
+    // Ordinary messages retain their original whitespace and need no range object.
+    private static UserBody wrappedBody(String value) {
+        int first = firstContent(value);
+        int start = skipAmbient(value, first);
+        int end = contentEnd(value, start, value.length());
+        if (end - start == PLAN_REQUEST.length() && value.startsWith(PLAN_REQUEST, start)) {
+            return new UserBody("是，实施此计划");
+        }
+        if (value.startsWith("# Files mentioned by the user:", start)
+                || value.startsWith("# Files pasted by the user:", start)) {
+            return attachmentBody(value, start, end);
+        }
+        if (start == first && !value.isEmpty()) return null;
+        return start == end ? new UserBody("已同步页面上下文") : new UserBody(value, start, end, false);
+    }
+
+    static String userText(String value) {
+        UserBody body = wrappedBody(value);
+        return body == null ? displayText(value) : body.display();
+    }
+
+    static boolean matchesUserText(String sent, String received) {
+        // The desktop may echo literal markup or wrap the request in attachment or page context.
+        if (sameTrimmedText(sent, received)) return true;
+        UserBody body = wrappedBody(received);
+        if (body == null) {
+            String displayed = displayText(received);
+            return displayed != received && sameTrimmedText(sent, displayed);
+        }
+        if (body.needsFormatting()) return sameTrimmedText(sent, body.display());
+        return matchesRange(sent, body.source, body.start, body.end, body.inlineImages);
+    }
+
+    private static boolean sameTrimmedText(String left, String right) {
+        if (left.equals(right)) return true;
+        int start = firstContent(right);
+        return matchesRange(left, right, start, contentEnd(right, start, right.length()), false);
+    }
+
+    private static boolean matchesRange(String sent, String text, int start, int end, boolean inlineImages) {
+        int first = firstContent(sent);
+        int limit = contentEnd(sent, first, sent.length());
+        if (inlineImages) {
+            Matcher images = IMAGE_TAG.matcher(text).region(start, end);
+            while (images.find()) {
+                int length = images.start() - start;
+                if (!sent.regionMatches(first, text, start, length)) return false;
+                first += length;
+                start = images.end();
+            }
+        }
+        int length = limit - first;
+        return length == end - start && sent.regionMatches(first, text, start, length);
+    }
+
     // Match String.trim()'s whitespace boundary without copying a streaming reply.
     private static int firstContent(String text) {
-        int i = 0;
+        return firstContent(text, 0);
+    }
+    private static int firstContent(String text, int i) {
         while (i < text.length() && text.charAt(i) <= ' ') i++;
         return i;
     }
+    private static int contentEnd(String text, int start, int end) {
+        while (end > start && text.charAt(end - 1) <= ' ') end--;
+        return end;
+    }
     private static String stripVisualDirectives(String value) {
-        if (!value.contains("\uE200visualize")) return value;
+        if (!value.contains(VISUAL_MARKER)) return value;
         String clean = VISUAL_DIRECTIVE.matcher(value).replaceAll("");
         return TRAILING_VISUAL_DIRECTIVE.matcher(clean).replaceAll("");
     }
     static String displayText(String value){
-        String clean=value.contains(":codex-file-citation{") ? FILE_CITATION.matcher(value).replaceAll("") : value;
+        String clean=value.contains(FILE_MARKER) ? FILE_CITATION.matcher(value).replaceAll("") : value;
         clean = stripVisualDirectives(clean);
         if(!clean.equals(value))value=EXCESS_NEWLINES.matcher(clean).replaceAll("\n\n").trim();
-        if (!value.startsWith("<send_user_message_question_reply>", firstContent(value))) return value;
+        if (!value.startsWith(QUESTION_REPLY, firstContent(value))) return value;
         String trimmed=value.trim();
         if(!trimmed.endsWith("</send_user_message_question_reply>"))return value;
         try{
@@ -175,25 +296,24 @@ final class ChatRows {
         ProcessRows.Header processHeader;
         ProcessRows.Summary preparedSummary;
         Row(String key, String type, JSONObject data) {
-            this(key, type, data, data.toString());
+            this(key, data, new Signature(type, data.toString(), null));
         }
-        private Row(String key, String type, JSONObject data, String fields) {
+        private Row(String key, JSONObject data, Signature signature) {
             this.key = key;
-            this.type = type;
+            this.type = signature.type();
             this.data = data;
-            signature = new Signature(type, fields, null);
+            this.signature = signature;
         }
         Row processEnd() {
             // The footer shares the header's snapshot; don't serialize it again on the UI thread.
-            return new Row(key + ":end", "processEnd", data, signature.fields());
+            return new Row(key + ":end", data, new Signature("processEnd", signature.fields(), null));
         }
-        // Keep the original immutable body, not another escaped copy of a long reply.
-        private Row(String key, JSONObject display, String body) throws Exception {
-            this.key=key;
-            type="message";
+        // Only pass a private display copy. Snapshot metadata while sharing the immutable body.
+        private static Row text(String key, String type, JSONObject display) throws Exception {
+            if (!(display.opt("text") instanceof String body)) return new Row(key, type, display);
             display.remove("text");
-            signature=new Signature(type,display.toString(),body);
-            data=display.put("text",body);
+            Signature signature = new Signature(type, display.toString(), body);
+            return new Row(key, display.put("text", body), signature);
         }
     }
     static Row awaitingThread(JSONObject state, String selectedId) throws Exception {
@@ -255,21 +375,31 @@ final class ChatRows {
     // Render-worker only. MobileState replaces each updated turn, including
     // same-ID edits and file updates. Never reuse rows by ID or position alone.
     static final class History {
+        private static final int RECENT_TURNS = 50;
+        private static final int PAGE_TURNS = 2048;
+        private static final int PAGE_ROWS = 8192;
         private String chat = "";
         private int capacityHint;
-        private IdentityHashMap<JSONObject, List<Row>> turns = new IdentityHashMap<>();
-        private IdentityHashMap<JSONObject, List<Row>> spare;
+        private boolean paged;
+        private IdentityHashMap<JSONObject, Row[]> turns = new IdentityHashMap<>();
+        private IdentityHashMap<JSONObject, Row[]> spare;
 
-        private IdentityHashMap<JSONObject, List<Row>> begin() {
+        private IdentityHashMap<JSONObject, Row[]> begin(int pageHint) {
             // Detach before filling: an exception in the turn loop must discard partial entries.
-            IdentityHashMap<JSONObject, List<Row>> next = spare;
+            IdentityHashMap<JSONObject, Row[]> next = paged == (pageHint > 0) ? spare : null;
             spare = null;
-            return next == null ? new IdentityHashMap<>() : next;
+            if (next != null) return next;
+            return pageHint > 0 ? new IdentityHashMap<>(Math.min(pageHint, RECENT_TURNS + PAGE_TURNS))
+                : new IdentityHashMap<>();
         }
 
-        private void publish(String chat, IdentityHashMap<JSONObject, List<Row>> next, int rowCount) {
-            turns.clear();
-            spare = turns;
+        private void publish(String chat, IdentityHashMap<JSONObject, Row[]> next, int rowCount, boolean paging) {
+            // clear() retains the backing table. Retire both large tables when leaving a page.
+            if (paged == paging) {
+                turns.clear();
+                spare = turns;
+            }
+            paged = paging;
             turns = next;
             this.chat = chat;
             // Limit speculative reservation if a long timeline shrinks on the next frame.
@@ -279,6 +409,12 @@ final class ChatRows {
 
     static List<Row> build(JSONObject thread) throws Exception {
         return build(thread, null);
+    }
+
+    private static void appendCached(ArrayList<Row> rows, Row[] cached) {
+        // Long tool groups benefit from a bulk copy; short hits need no temporary array.
+        if (cached.length > 4) rows.addAll(Arrays.asList(cached));
+        else for (Row row : cached) rows.add(row);
     }
 
     static List<Row> build(JSONObject thread, History history) throws Exception {
@@ -299,29 +435,34 @@ final class ChatRows {
         int initialRows = turns == null ? 0 : Math.min(turns.length(), 8192 / 4) * 4;
         ArrayList<Row> rows=new ArrayList<>(initialRows);
         if (history != null && (empty || turns.length() == 1)) {
-            history.turns.clear();
+            if (history.paged) history.publish(chat, history.begin(0), 0, false);
+            else history.turns.clear();
             history = null;
         }
-        IdentityHashMap<JSONObject, List<Row>> next = history == null ? null : history.begin();
+        // Paged turns are already displayed. Bound their reuse separately so a
+        // large tool group cannot evict the normal live window.
+        boolean paging = history != null && turns.length() > History.RECENT_TURNS + 1
+            && thread.optBoolean("historyPartial");
+        int pageRows = paging ? History.PAGE_ROWS : 0;
+        IdentityHashMap<JSONObject, Row[]> next = history == null ? null : history.begin(paging ? turns.length() - 1 : 0);
         for(int i=0;!empty && i<turns.length();i++) {
             JSONObject turn=turns.getJSONObject(i);
             String status=turn.optString("status"), failure=turn.optString("failureReason");
             boolean active = !activeId.isEmpty() && activeId.equals(turn.optString("id"));
             int distance = turns.length() - 1 - i;
-            boolean stable = history != null && distance > 0 && distance <= 50 && !active
+            boolean paged = distance > History.RECENT_TURNS;
+            boolean stable = history != null && distance > 0 && !active
+                && (!paged || pageRows > 0 && distance <= History.RECENT_TURNS + History.PAGE_TURNS)
                 && "completed".equals(status) && failure.isEmpty() && !turn.optString("id").isEmpty();
             if (stable && chat.equals(history.chat)) {
-                List<Row> cached = history.turns.get(turn);
+                Row[] cached = history.turns.get(turn);
                 if (cached != null) {
-                    if (i == 0) rows.ensureCapacity(history.capacityHint);
-                    // ArrayList.addAll copies each short history hit into a temporary array.
-                    int count = cached.size();
-                    if (count <= 4) {
-                        for (int j = 0; j < count; j++) rows.add(cached.get(j));
-                    } else {
-                        rows.addAll(cached);
+                    if (i == 0 && paging == history.paged) rows.ensureCapacity(history.capacityHint);
+                    appendCached(rows, cached);
+                    if (!paged || cached.length <= pageRows) {
+                        if (paged) pageRows -= cached.length;
+                        next.put(turn, cached);
                     }
-                    next.put(turn, cached);
                     continue;
                 }
             }
@@ -401,7 +542,7 @@ final class ChatRows {
                         display.put("threadId", chat).put("turnId", turn.optString("id"));
                         long timestamp = item.optLong("startedAtMs");
                         display.put("startedAtMs", timestamp > 0 ? timestamp : turn.optLong("startedAtMs"));
-                        rows.add(new Row(key,type,display));
+                        rows.add(Row.text(key, type, display));
                     } else {
                         String visibleText=displayText(display.optString("text"));
                         boolean liveReply = streaming && j == lastVisible && j == lastMessage;
@@ -409,7 +550,7 @@ final class ChatRows {
                         JSONArray visibleFiles=display.optJSONArray("files");
                         if(firstContent(visibleText)==visibleText.length()&&(visibleFiles==null||visibleFiles.length()==0))continue;
                         if (active && j == lastVisible && (thinking || "正在回复…".equals(label))) showActivity = false;
-                        rows.add(new Row(key,display,visibleText));
+                        rows.add(Row.text(key, type, display.put("text", visibleText)));
                     }
                 }
             }
@@ -438,10 +579,15 @@ final class ChatRows {
                 if(change!=null&&!change.optString("from").equals(change.optString("to")))
                     rows.add(new Row(prefix+"model:"+j,"modelChange",change));
             }
-            // A subList alone would retain the whole transcript, including the live reply.
-            if (stable) next.put(turn, new ArrayList<>(rows.subList(start, rows.size())));
+            // Own just this turn's references, never a view of the entire transcript.
+            if (stable && (!paged || rows.size() - start <= pageRows)) {
+                Row[] snapshot = new Row[rows.size() - start];
+                for (int j = 0; j < snapshot.length; j++) snapshot[j] = rows.get(start + j);
+                if (paged) pageRows -= snapshot.length;
+                next.put(turn, snapshot);
+            }
         }
-        if (history != null) history.publish(chat, next, rows.size());
+        if (history != null) history.publish(chat, next, rows.size(), paging);
         if(!working&&!lastHasNotice&&"systemError".equals(thread.optString("runtimeStatus"))){
             if(!terminalStatusReady)terminalStatusPending=true;
             else{
@@ -454,8 +600,21 @@ final class ChatRows {
             && rows.stream().noneMatch(row -> "message".equals(row.type) || "summaries".equals(row.type))){
             rows.add(new Row(chat+":sync-status","notice",new JSONObject().put("error",false).put("title","任务状态待确认").put("detail","正在同步聊天状态…")));
         }
-        JSONArray confirmed=thread.optJSONArray("confirmedMessages");if(confirmed!=null)for(int i=0;i<confirmed.length();i++){JSONObject item=confirmed.getJSONObject(i);rows.add(new Row(chat+":sent:"+item.optString("id"),"user",item));}
-        JSONArray queued=thread.optJSONArray("queuedMessages");if(queued!=null)for(int i=0;i<queued.length();i++){JSONObject item=queued.getJSONObject(i);rows.add(new Row(chat+":queued:"+item.optString("id"),"user",new JSONObject().put("queuedId",item.optString("id")).put("text",item.optString("text")).put("files",item.optJSONArray("files")).put("delivery",item.optString("status").equals("outcome-unknown")?"发送状态待确认":"已排队 · 点击立即发送/编辑/撤回")));}
+        JSONArray confirmed = thread.optJSONArray("confirmedMessages");
+        for (int i = 0; confirmed != null && i < confirmed.length(); i++) {
+            JSONObject item = confirmed.getJSONObject(i);
+            rows.add(Row.text(chat + ":sent:" + item.optString("id"), "user", MobileState.copyFields(item)));
+        }
+        JSONArray queued = thread.optJSONArray("queuedMessages");
+        for (int i = 0; queued != null && i < queued.length(); i++) {
+            JSONObject item = queued.getJSONObject(i);
+            String id = item.optString("id");
+            String delivery = "outcome-unknown".equals(item.optString("status"))
+                ? "发送状态待确认" : "已排队 · 点击立即发送/编辑/撤回";
+            JSONObject display = new JSONObject().put("queuedId", id).put("text", item.optString("text"))
+                .put("files", item.optJSONArray("files")).put("delivery", delivery);
+            rows.add(Row.text(chat + ":queued:" + id, "user", display));
+        }
         boolean fallbackSummary = showActivity && thinking && !hasTimelineSummary && activity != null
             && !activity.optString("summary").trim().isEmpty();
         if (empty && rows.isEmpty() && !fallbackSummary) rows.add(new Row(chat+":welcome","welcome",new JSONObject()));

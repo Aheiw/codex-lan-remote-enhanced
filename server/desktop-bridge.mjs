@@ -41,6 +41,7 @@ export class DesktopBridge extends EventEmitter {
     this.catalogSynced = false;
     this.clientFactory = clientFactory;
     this.generation = 0;
+    this.modelSettingsSequence = 0;
     this.connectAttempts = 0;
     this.closed = false;
     this.refreshTimer = setInterval(() => {
@@ -94,13 +95,32 @@ export class DesktopBridge extends EventEmitter {
       }
       if (changed) this.emit('changed', true);
     });
+    client.on('historyReplacing', ({ conversationId, editEpoch }) => {
+      const entry = this.entries.get(conversationId);
+      if (generation !== this.generation || !entry) return;
+      // A repair or a disconnect can discard the client before the new
+      // window arrives. Never seed that watch with the pre-edit timeline.
+      entry.pendingReplacement = {id:conversationId, editEpoch, replacementPending:true, turns:[]};
+      entry.ready = false;
+      entry.liveSyncStatus = 'connecting';
+      this.setLiveSyncStage(entry, 'snapshot');
+      this.emit('changed');
+    });
     client.on('threadState', ({ conversationId, change, urgent }) => {
       if (generation !== this.generation) return;
       const entry = this.entries.get(conversationId);
       if (!entry) return;
       try {
         entry.store.apply(change);
-        if (entry.repairPending) {
+        delete entry.pendingReplacement;
+        if (entry.repairPending || entry.store.state.resuming) {
+          if (entry.store.state.resuming) {
+            if (entry.ready) {
+              entry.ready = false;
+              entry.liveSyncStatus = 'connecting';
+            }
+            this.setLiveSyncStage(entry, 'snapshot');
+          }
           this.emit('changed', urgent);
           return;
         }
@@ -129,10 +149,14 @@ export class DesktopBridge extends EventEmitter {
     });
     client.on('disconnected', () => {
       if (generation !== this.generation || this.closed) return;
+      // Invalidate queued snapshots immediately, including the reconnect delay.
+      ++this.generation;
       for (const entry of this.entries.values()) {
         entry.ready = false;
         entry.liveSyncStatus = 'disconnected';
         this.clearLiveSyncWait(entry);
+        clearTimeout(entry.repairTimer);
+        entry.repairTimer = null;
         clearTimeout(entry.retryTimer);
         entry.retryTimer = null;
       }
@@ -229,6 +253,71 @@ export class DesktopBridge extends EventEmitter {
     }
     return [...rows.values()];
   }
+  async reloadThreads(threadId, authorized) {
+    if (this.reloading) throw Object.assign(Error('正在重新加载会话'), {status:429});
+    this.reloading = true;
+    try {
+      const generation = this.generation;
+      const check = () => {
+        if (!authorized()) throw Object.assign(Error('设备授权已撤销'), {status:401});
+        if (this.closed || this.generation !== generation)
+          throw Object.assign(Error('桌面连接已变化，请重试'), {status:409});
+      };
+      check();
+      if (this.historyReader && !await this.refreshCatalog({force:true}))
+        throw Object.assign(Error('无法重新读取电脑会话列表'), {status:503});
+      check();
+      if (threadId && !this.catalogRows.some(row => row.id === threadId))
+        throw Object.assign(Error('会话不在当前列表中'), {status:403});
+      // Unopened chats use the phone's normal read-only history path. Never
+      // select, resume or evict a conversation to populate a sidebar preview.
+      const pending = [...this.entries.values()].filter(entry => !threadId || entry.id === threadId);
+      const failed = [];
+      const read = async () => {
+        while (pending.length && authorized() && !this.closed && generation === this.generation) {
+          const entry = pending.shift();
+          if (this.entries.get(entry.id) !== entry) continue;
+          try {
+            await this.reloadEntry(entry, generation, authorized);
+          } catch {
+            if (this.entries.get(entry.id) === entry) failed.push(entry.id);
+          }
+        }
+      };
+      await Promise.all([read(), read()]);
+      check();
+      return {failed};
+    } finally {
+      this.reloading = false;
+    }
+  }
+  async reloadEntry(entry, generation, authorized) {
+    const client = this.client;
+    if (!client?.initialized) throw Error('实时连接未就绪');
+    if (!entry.ready) {
+      await this.hydrate(entry, generation, {forceHistory:true});
+      await entry.liveExtrasLoad;
+    }
+    const owner = entry.owner;
+    const current = () => authorized() && entry.ready && this.isCurrentOwner(entry, client, generation, owner);
+    // Drain a pre-click read before replacing its cache. A normal follow
+    // would reset pending requests on a healthy native watch.
+    await entry.persistedLoad;
+    if (!current()) throw Error('会话已变化');
+    const live = client.refreshAfterEdit
+      ? client.refreshAfterEdit(entry.id, false)
+      : client.loadHistory(entry.id, owner);
+    const [snapshot, history] = await Promise.allSettled([live, this.historyReader?.turns(entry.id)]);
+    if (!current()) throw Error('会话已变化');
+    if (history.status === 'fulfilled' && history.value) {
+      entry.history = history.value;
+      entry.historyError = false;
+    }
+    if (snapshot.status === 'fulfilled' && snapshot.value !== false) entry.historyReady = true;
+    this.emit('changed', true);
+    if (snapshot.status === 'rejected' || snapshot.value === false || history.status === 'rejected')
+      throw Error('会话未完整加载');
+  }
   async sidebarStatus(ids) {
     const client = this.client;
     if (!client?.initialized || this.closed) return {};
@@ -309,6 +398,16 @@ export class DesktopBridge extends EventEmitter {
       return this.modelCatalog = models;
     }).finally(() => { this.loadingModels = null; });
     return this.loadingModels;
+  }
+  isCurrentOwner(entry, client, generation, owner) {
+    return !this.closed && this.generation === generation && this.client === client
+      && this.entries.get(entry.id) === entry && entry.owner === owner;
+  }
+  rememberModelSettings(entry, settings, version = ++this.modelSettingsSequence) {
+    // Order reads by when they started and writes by when they were verified.
+    if (version <= (entry.modelSettingsVersion ?? 0)) return;
+    entry.modelSettings = settings;
+    entry.modelSettingsVersion = version;
   }
   async displayMetrics(threadId) {
     const metrics = await this.tokenStats.threadTurnMetrics(threadId);
@@ -422,10 +521,15 @@ export class DesktopBridge extends EventEmitter {
     let project, base;
     if (workspaceId !== undefined) {
       const selected = this.historyReader?.workspaces?.get(workspaceId);
-      if (baseThreadId !== undefined || !selected || !await this.refreshCatalog({force:true}))
+      if (baseThreadId !== undefined || !selected)
         throw Error('项目工作区不可用，请刷新会话列表后重试');
-      project = this.historyReader.workspaces.get(workspaceId);
-      if (!project?.rootPaths?.[0] || project.rootPaths[0] !== selected.rootPaths[0] || project.nativeId !== selected.nativeId)
+      if (this.historyReader.freshWorkspace) {
+        project = await this.historyReader.freshWorkspace(workspaceId).catch(()=>undefined);
+      } else if (await this.refreshCatalog({force:true})) {
+        project = this.historyReader.workspaces.get(workspaceId);
+      }
+      if (!project?.rootPaths?.[0] || project.id !== workspaceId ||
+          project.rootPaths[0] !== selected.rootPaths[0] || project.nativeId !== selected.nativeId)
         throw Error('项目工作区已变化，请刷新会话列表后重试');
       const groupId = 'project:' + project.id;
       base = {groupId, groupName:project.name, groupOrder:this.catalogRows.find(r=>r.groupId===groupId)?.groupOrder??0};
@@ -433,16 +537,33 @@ export class DesktopBridge extends EventEmitter {
       base = (await this.catalog()).find(row=>row.id===baseThreadId);
     }
     if(!base)throw Error('项目工作区不可用，请刷新会话列表后重试');
-    if (!authorized() || this.closed || !this.allowSelectedChats || !this.chatCreator)
-      throw Object.assign(Error('设备授权已撤销'), {status:401});
+    const creator = this.chatCreator;
+    const permitted = () => authorized() && !this.closed && this.allowSelectedChats && creator && creator === this.chatCreator;
+    const canStart = () => {
+      if (!permitted()) return false;
+      if (!project) return true;
+      const current = this.historyReader.workspaces.get(workspaceId);
+      if (current?.rootPaths?.[0] !== project.rootPaths[0] || current.nativeId !== project.nativeId)
+        throw Error('项目工作区已变化，请刷新会话列表后重试');
+      return true;
+    };
+    if (!canStart()) throw Object.assign(Error('设备授权已撤销'), {status:401});
     const cwd=project?.rootPaths[0]||this.entries.get(baseThreadId)?.store.state?.cwd||this.historyReader?.threadDirectories?.get(baseThreadId);if(!cwd)throw Error('当前会话工作目录未就绪，请选择其他项目');
     const title=typeof name==='string'?name.trim().slice(0,80):'';
-    const created=await this.chatCreator.create({cwd,name:title,model:this.entries.get(baseThreadId)?.store.state?.latestModel,...(project?.nativeId?{projectId:project.nativeId}:{})});
+    const created=await creator.create({cwd,name:title,model:this.entries.get(baseThreadId)?.store.state?.latestModel,...(project?.nativeId?{projectId:project.nativeId}:{})}, canStart);
+    if (!permitted()) throw Object.assign(Error('设备授权已撤销，请在电脑检查创建结果'), {status:401,reason:'OUTCOME_UNCONFIRMED'});
     const row={id:created.id,name:created.name,groupId:base.groupId==='pinned'?'chats':base.groupId,groupName:base.groupId==='pinned'?'其他会话':base.groupName,groupOrder:base.groupOrder,updatedAt:Date.now()/1000};
     if(project)row.workspaceId=project.id;
-    this.catalogRows.push(row);this.entries.set(created.id,{...row,createdAt:Date.now(),seenInCatalog:false,autoName:!title,writable:true,history:[],store:new ThreadState(),ready:false,consumed:new Set()});this.client?.enableThreadControl(created.id);this.catalogAt=Date.now();this.emit('changed');
-    try{await this.chatCreator.show(created.id);}catch{/* Keep the created chat; never create a duplicate because opening the window failed. */}
-    await this.openThread(created.id);return {id:created.id,name:created.name};
+    this.catalogRows = this.catalogRows.filter(item=>item.id!==created.id);
+    this.catalogRows.push(row);
+    const entry={...row,createdAt:Date.now(),seenInCatalog:false,autoName:!title,writable:true,history:[],store:new ThreadState(),ready:false,consumed:new Set()};
+    this.entries.set(created.id,entry);
+    this.client?.enableThreadControl(created.id);
+    this.emit('changed');
+    // The chat is persisted. Neither window activation nor live hydration is part of the receipt.
+    void Promise.resolve().then(()=>creator.show(created.id)).catch(()=>{});
+    void this.hydrate(entry,this.generation,{forceHistory:true});
+    return {id:created.id,name:created.name};
   }
   async history(threadId, { limit = 10, paged=false, cursor } = {}) {
     if(paged){
@@ -535,8 +656,8 @@ export class DesktopBridge extends EventEmitter {
         if (!entry.ready && this.setLiveSyncStage(entry, stage)) {
           this.emit('changed');
         }
-        await client.followThread(entry.id, owner);
-        if (this.closed || generation !== this.generation || this.client !== client || this.entries.get(entry.id) !== entry) return;
+        await client.followThread(entry.id, owner, entry.pendingReplacement ?? entry.store.state);
+        if (!this.isCurrentOwner(entry, client, generation, owner)) return;
         stage = 'snapshot';
         if (!entry.ready && this.setLiveSyncStage(entry, stage)) {
           this.emit('changed');
@@ -546,6 +667,7 @@ export class DesktopBridge extends EventEmitter {
           entry.liveExtrasGeneration = generation;
           entry.liveExtrasLoadGeneration = generation;
           const queueEpoch = entry.queueEpoch || 0;
+          const settingsVersion = ++this.modelSettingsSequence;
           const extras = [
             client.loadHistory(entry.id, owner),
             client.readModelSettings ? client.readModelSettings(entry.id,owner) : Promise.resolve(undefined),
@@ -555,9 +677,10 @@ export class DesktopBridge extends EventEmitter {
           ];
           let extrasLoad;
           extrasLoad = Promise.allSettled(extras).then(([history,settings,queue]) => {
-              if (generation !== this.generation) return;
+              if (!this.isCurrentOwner(entry, client, generation, owner)) return;
               if (history.status === 'fulfilled') entry.historyReady = true;
-              if (settings.status === 'fulfilled' && settings.value !== undefined) entry.modelSettings = settings.value;
+              if (settings.status === 'fulfilled' && settings.value !== undefined)
+                this.rememberModelSettings(entry, settings.value, settingsVersion);
               if (queue.status === 'fulfilled' && queue.value && (entry.queueEpoch || 0) === queue.value.queueEpoch) entry.nativeQueue = queue.value.queue;
               this.emit('changed');
             }).finally(() => {
@@ -633,15 +756,23 @@ export class DesktopBridge extends EventEmitter {
   startLiveSyncWait(entry) {
     if (!Number.isFinite(entry.liveSyncWaitStartedAt)) entry.liveSyncWaitStartedAt = performance.now();
     if (entry.liveSyncWaitTimer || this.closed || entry.liveSyncStatus === 'disconnected') return;
-    const elapsed = Math.max(0, performance.now() - entry.liveSyncWaitStartedAt);
-    const delay = Math.max(1, (Math.floor(elapsed / 5000) + 1) * 5000 - elapsed);
-    entry.liveSyncWaitTimer = setTimeout(() => {
+    const now = performance.now();
+    const elapsed = Math.max(0, now - entry.liveSyncWaitStartedAt);
+    const deadline = entry.liveSyncWaitStartedAt + (Math.floor(elapsed / 5000) + 1) * 5000;
+    const notify = () => {
       entry.liveSyncWaitTimer = null;
       if (this.closed || this.entries.get(entry.id) !== entry || entry.ready || entry.liveSyncStage !== 'snapshot' || entry.liveSyncStatus === 'disconnected') return;
-      this.emit('changed');
+      // A timer can wake just before the boundary. Retry that same deadline
+      // instead of publishing the old value and scheduling the following bucket.
+      const remaining = deadline - performance.now();
+      if (remaining > 0) {
+        entry.liveSyncWaitTimer = setTimeout(notify, Math.ceil(remaining)).unref();
+        return;
+      }
       this.startLiveSyncWait(entry);
-    }, delay);
-    entry.liveSyncWaitTimer.unref();
+      this.emit('changed');
+    };
+    entry.liveSyncWaitTimer = setTimeout(notify, Math.max(1, Math.ceil(deadline - now))).unref();
   }
   stopLiveSyncWaitTimer(entry) {
     clearTimeout(entry.liveSyncWaitTimer);
@@ -653,6 +784,7 @@ export class DesktopBridge extends EventEmitter {
   }
   snapshotEntry(entry) {
     const state = entry.store.state;
+    const writable = !!entry.writable && !state?.unconfirmedTail;
     const queueSupported = !!this.client?.refreshQueue || !!this.historyReader?.queuedMessages;
     const queueResumeSupported = typeof this.client?.resumeQueue === 'function' && this.client.queueResumeAvailable !== false;
     const historyEditSupported = this.client?.historyEditAvailable === true;
@@ -678,7 +810,7 @@ export class DesktopBridge extends EventEmitter {
       && cached.historyLength === historyLength
       && last.ready === entry.ready
       && last.name === name
-      && last.writable === !!entry.writable
+      && last.writable === writable
       && last.historyReady === !!entry.historyReady
       && cached.queueEpoch === (entry.queueEpoch || 0)
       && cached.nativeQueue === entry.nativeQueue
@@ -699,11 +831,16 @@ export class DesktopBridge extends EventEmitter {
     }
     const stateTurns = getTurns(state);
     const latestStateTurn = stateTurns.at(-1);
-    const liveTurn = entry.ready && latestStateTurn?.status === 'inProgress' ? latestStateTurn : null;
+    const liveTurn = entry.ready && !state?.unconfirmedTail && latestStateTurn?.status === 'inProgress' ? latestStateTurn : null;
     if (!entry._turnSummaryCache || cached?.uploadRevision !== uploadRevision) entry._turnSummaryCache = new WeakMap();
     entry._mergedTurns ??= new WeakMap();
     const summary = summarizeThread(state, entry._turnSummaryCache, stateTurns);
-    const turns = new Map((entry.history || []).map(turn => [turn.id, turn]));
+    // After a replacement even matching IDs can refer to pre-edit bodies.
+    const turns = new Map();
+    if (!state?.historyReplaced && historyLength) {
+      for (const turn of entry.history) turns.set(turn.id, turn);
+    }
+    const mayIncludeHistoryOnly = turns.size > 0 && !state?.canonicalWindow;
     // A complete owner window can shrink after a desktop edit. Keep cached
     // bodies for matching IDs only, even if a slow history read finishes later.
     if (turns.size && state?.canonicalWindow) {
@@ -711,7 +848,9 @@ export class DesktopBridge extends EventEmitter {
       for (const id of turns.keys()) if (!liveIds.has(id)) turns.delete(id);
     }
     for (const turn of summary.turns) {
-      const previous = turns.get(turn.id);
+      const cachedTurn = turns.get(turn.id);
+      const previous = cachedTurn?.startedAtMs && turn.startedAtMs && !turn.startEstimated &&
+        !cachedTurn.startEstimated && turn.startedAtMs !== cachedTurn.startedAtMs ? undefined : cachedTurn;
       const usage = entry.turnMetrics?.get(turn.id) || previous?.usage;
       // Replacing a Map value preserves its old insertion position. Reinsert
       // live turns in canonical order so late history hydration cannot leave
@@ -723,9 +862,12 @@ export class DesktopBridge extends EventEmitter {
         turns.set(turn.id, prior.value);
         continue;
       }
+      // A pending body may have just failed the owner's local-history checks.
+      const sameFailure = !turn.replyPending && turn.status === 'failed' && previous?.status === 'failed'
+        && (turn.failureReason === previous.failureReason || turn.failureReason === 'failed');
       const merged = Object.freeze({
         ...turn,
-        failureDetail: turn.failureDetail || (turn.status === 'failed' ? previous?.failureDetail : '') || '',
+        failureDetail: turn.failureDetail || (sameFailure ? previous.failureDetail : '') || '',
         input: turn.input || previous?.input,
         agentMessages: turn.agentMessages?.length ? turn.agentMessages : previous?.agentMessages || [],
         timeline: turn.timeline?.length ? turn.timeline : previous?.timeline || [],
@@ -734,6 +876,18 @@ export class DesktopBridge extends EventEmitter {
       });
       entry._mergedTurns.set(turn, { history: previous, usage, value: merged });
       turns.set(turn.id, merged);
+    }
+    // Live turns already carry usage and are frozen. Only a partial window
+    // can retain rows that came solely from history.
+    let recentTurns = [...turns.values()];
+    if (recentTurns.length > 50) recentTurns = recentTurns.slice(-50);
+    if (mayIncludeHistoryOnly) {
+      for (let i = 0; i < recentTurns.length; i++) {
+        const turn = recentTurns[i];
+        const usage = entry.turnMetrics?.get(turn.id);
+        if (Object.isFrozen(turn) && (!usage || usage === turn.usage)) continue;
+        recentTurns[i] = Object.freeze(usage ? { ...turn, usage } : { ...turn });
+      }
     }
     const value = {
       id: entry.id,
@@ -745,10 +899,12 @@ export class DesktopBridge extends EventEmitter {
       ...(tasksSupported ? {tasksSupported,tasks:projectTasks(state, entry._reports ??= new WeakMap()).tasks} : {}),
       queueResumeSupported,
       continueSupported,
-      ownerPending: !!state?.ownerPending,
+      ownerPending: !!(state?.ownerPending || state?.unconfirmedTail),
+      ...(state?.editEpoch ? {historyRevision:state.editEpoch} : {}),
       ownerWorking: entry.ready && summary.runtimeStatus === 'active' && !latestStateTurn?.ownerEnded,
       queuedMessages: (entry.nativeQueue || []).slice(0, 100).map(message => {
-        const text = String(message.prompt || message.context?.prompt || '').slice(0, 16000);
+        // The phone also uses this value for editing and restoring a queued draft.
+        const text = String(message.prompt || message.context?.prompt || '');
         return { id: message.id, text, files: messageFiles(text), status: message.submission?.status || 'queued' };
       }),
       model: state?.latestThreadSettings?.model || state?.latestModel || entry.modelSettings?.model || '',
@@ -756,7 +912,7 @@ export class DesktopBridge extends EventEmitter {
       requestStatus,
       serviceTier: state?.latestThreadSettings?.serviceTier ?? 'default',
       activity: entry.ready ? summary.activity : undefined,
-      writable: !!entry.writable,
+      writable,
       historyReady: !!entry.historyReady,
       liveSyncStatus,
       liveSyncStage: entry.liveSyncStage || '',
@@ -769,11 +925,7 @@ export class DesktopBridge extends EventEmitter {
       activeTurnId: liveTurn?.turnId ?? '',
       revision,
       runtimeStatus: summary.runtimeStatus || 'unavailable',
-      turns: [...turns.values()].slice(-50).map(turn => {
-        const usage = entry.turnMetrics?.get(turn.id);
-        if (Object.isFrozen(turn) && (!usage || usage === turn.usage)) return turn;
-        return Object.freeze(usage ? { ...turn, usage } : { ...turn });
-      }),
+      turns: recentTurns,
       questions: entry.ready ? pendingQuestions(state).map(q => ({ ...q, submitting: entry.consumed.has(JSON.stringify(['question', q.turnId, q.id])) })) : [],
       approvals: (() => {
         if (!liveTurn) return [];
@@ -837,14 +989,14 @@ export class DesktopBridge extends EventEmitter {
     if(!this.closed)void this.connect();
     return {reloaded:true};
   }
-  async command(threadId, command, serialized = false) {
+  async command(threadId, command, {serialized = false, authorized = () => true} = {}) {
     if(!serialized&&['queue','queue-remove','queue-resume','queue-send-now','queue-edit','plan-apply'].includes(command.op)){
       const entry=this.entries.get(threadId);if(!entry)throw Error('聊天尚未就绪，请等待重新连接');
-      const operation=(entry.queueOperation||Promise.resolve()).catch(()=>{}).then(()=>this.command(threadId,command,true));entry.queueOperation=operation;
+      const operation=(entry.queueOperation||Promise.resolve()).catch(()=>{}).then(()=>this.command(threadId,command,{serialized:true,authorized}));entry.queueOperation=operation;
       try{return await operation;}finally{if(entry.queueOperation===operation)delete entry.queueOperation;}
     }
     const entry = this.entries.get(threadId);
-    if (!entry || !entry.ready || !this.client.initialized) throw new Error('聊天尚未就绪，请等待重新连接');
+    if (!entry || !entry.ready || entry.store.state?.unconfirmedTail || !this.client.initialized) throw new Error('聊天尚未就绪，请等待重新连接');
     if (!entry.writable) throw new Error('此聊天仅允许读取，请在电脑授权后操作');
     const state = entry.store.state;
     const active = activeTurn(state);
@@ -921,18 +1073,32 @@ export class DesktopBridge extends EventEmitter {
       await this.client.editHistory(threadId, command);
       return { accepted:true };
     } else if (command.op === 'model') {
-      const {models}=await this.modelOptions(threadId);
+      const client=this.client, owner=entry.owner, generation=this.generation;
+      const models=await this.availableModels(true);
       const model=models.find(row=>row.model===command.model);
       if(!model || !model.efforts.includes(command.effort))throw Error('模型或思考强度不在电脑可用列表中，请刷新后选择');
       if(command.serviceTier!==undefined && command.serviceTier!=='default' && !(model.serviceTiers||[]).some(tier=>tier.id===command.serviceTier&&tier.id==='priority'))throw Error('此模型未提供所选速度');
-      const result=await this.client.updateModelSettings(threadId,command.model,command.effort,{ownerId:entry.owner,serviceTier:command.serviceTier});
-      if(!result?.applied)throw Error('电脑未应用模型设置，请刷新重试');
-      entry.modelSettings=await this.client.readModelSettings(threadId,entry.owner);
-      if(entry.modelSettings?.model!==command.model || entry.modelSettings?.reasoningEffort!==command.effort)throw Error('模型设置回执尚未确认，请刷新后核对');
+      const current=()=>this.isCurrentOwner(entry, client, generation, owner) && client.initialized &&
+        entry.ready && entry.writable && !entry.store.state?.unconfirmedTail;
+      if(!authorized())throw Object.assign(Error('设备授权已撤销'),{status:401});
+      if(!current())throw Error('聊天或授权已变化，请刷新后选择');
+      const unconfirmed=()=>Object.assign(Error('模型设置回执尚未确认，请刷新后核对'),{reason:'OUTCOME_UNCONFIRMED'});
+      let result;
+      try {
+        result=await client.updateModelSettings(threadId,command.model,command.effort,{ownerId:owner,serviceTier:command.serviceTier});
+      } catch(error) {
+        if(error.reason!=='OUTCOME_UNCONFIRMED' && (error.reason || error.stage==='bridge-http' || error.status===403))throw error;
+        throw unconfirmed();
+      }
+      if(!current() || !result?.applied)throw unconfirmed();
+      // The modern adapter already verified a fresh observation. IPC still needs an owner read.
+      const settings=result.verifiedSettings ?? await client.readModelSettings(threadId,owner).catch(()=>null);
+      if(!current() || settings?.model!==command.model || settings?.reasoningEffort!==command.effort)throw unconfirmed();
       if(command.serviceTier!==undefined){
         for(let i=0;i<20&&(entry.store.state?.latestThreadSettings?.serviceTier??'default')!==command.serviceTier;i++)await new Promise(resolve=>setTimeout(resolve,50));
-        if((entry.store.state?.latestThreadSettings?.serviceTier??'default')!==command.serviceTier)throw Error('电脑速度设置尚未确认，请刷新后核对');
+        if(!current() || (entry.store.state?.latestThreadSettings?.serviceTier??'default')!==command.serviceTier)throw unconfirmed();
       }
+      this.rememberModelSettings(entry, settings);
       this.emit('changed');
     } else if(command.op==='queue'){
       if(!this.client.refreshQueue&&!this.historyReader?.queuedMessages)throw Error('桌面排队状态暂不可读，请更新电脑插件');
@@ -941,7 +1107,9 @@ export class DesktopBridge extends EventEmitter {
       const id=randomUUID(),message={id,prompt:attachmentText(command.text,command.attachments),attachments:command.attachments||[],createdAt:Date.now(),cwd:state.cwd,submissionIntent:'queue',
         context:{prompt:command.text,addedFiles:[],fileAttachments:[],imageAttachments:[],commentAttachments:[],ideContext:null,messageThreadId:randomUUID()},
         submission:{hostId:'local',status:'queued',queueModeOverride:'queue'}};
-      await this.client.setQueuedFollowUps(threadId,[...(entry.nativeQueue||[]),message],{ownerId:entry.owner});this.emit('changed');return {accepted:true,queued:true,messageId:id};
+      const outcome=await this.client.setQueuedFollowUps(threadId,[...(entry.nativeQueue||[]),message],{ownerId:entry.owner});
+      this.emit('changed');
+      return {accepted:true,queued:true,messageId:id,...(outcome?.queueRefreshPending?{queueRefreshPending:true}:{})};
     } else if(command.op==='continue'){
       const last=getTurns(state).at(-1);
       if(active || entry.requestStatus || state.threadRuntimeStatus?.type==='active' || entry.nativeQueue?.length ||
@@ -988,9 +1156,13 @@ export class DesktopBridge extends EventEmitter {
       const queue=entry.nativeQueue||[];
       const index=queue.findIndex(row=>row.id===command.messageId);
       if(index<0)throw Error('排队消息已变化，请刷新');
-      const nextText=command.text.trim();
+      const nextText=command.text;
       if(typeof this.client.editQueuedMessage==='function'){
-        await this.client.editQueuedMessage(threadId,command.messageId,nextText,entry.owner);
+        const outcome=await this.client.editQueuedMessage(threadId,command.messageId,nextText,entry.owner);
+        if(outcome?.queueRefreshPending){
+          this.emit('changed');
+          return {accepted:true,queueRefreshPending:true};
+        }
       } else {
         const updated=queue.map((row,i)=>i===index?{...row,prompt:nextText,context:{...(row.context||{}),prompt:nextText}}:row);
         await this.client.setQueuedFollowUps(threadId,updated,{ownerId:entry.owner});
@@ -1041,12 +1213,25 @@ export class DesktopBridge extends EventEmitter {
     } else throw new Error('不支持的操作');
     return { accepted: true };
   }
-  async modelOptions(threadId){
-    const entry=this.entries.get(threadId);
-    if(!entry?.ready)throw Error('桌面聊天尚未就绪');
+  async modelOptions(threadId) {
+    const entry = this.entries.get(threadId);
+    if (!entry?.ready || !this.client?.initialized) throw Error('桌面聊天尚未就绪');
+    const client = this.client, generation = this.generation, owner = entry.owner;
+    const checkOwner = () => {
+      if (!this.isCurrentOwner(entry, client, generation, owner) || !client.initialized || !entry.ready)
+        throw Error('聊天或连接已变化，请刷新后选择');
+    };
     const models = await this.availableModels(true);
-    entry.modelSettings=await this.client.readModelSettings(threadId,entry.owner);
-    return {models,current:{model:entry.modelSettings?.model||'',effort:entry.modelSettings?.reasoningEffort||'',serviceTier:entry.store.state?.latestThreadSettings?.serviceTier??'default'}};
+    checkOwner();
+    const version = ++this.modelSettingsSequence;
+    const settings = await client.readModelSettings(threadId, owner);
+    checkOwner();
+    this.rememberModelSettings(entry, settings, version);
+    return {models, current: {
+      model: entry.modelSettings?.model || '',
+      effort: entry.modelSettings?.reasoningEffort || '',
+      serviceTier: entry.store.state?.latestThreadSettings?.serviceTier ?? 'default',
+    }};
   }
   async listPrompts() {
     if (!this.promptStore) throw Error('当前版本不支持提示词管理');

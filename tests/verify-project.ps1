@@ -45,6 +45,8 @@ try {
     Reject 'not supported in Quick' { & $verify -Mode Quick -AllowDownloads }
     Reject 'not supported in Standard' { & $verify -Mode Standard -Baseline HEAD }
     Reject 'not supported in Compatibility' { & $verify -Mode Compatibility -ReleaseDir $fixture }
+    Reject 'not supported in Quick' { & $verify -Mode Quick -PackageRoot $work }
+    Reject 'must not be blank' { & $verify -Mode Package -PackageRoot '  ' }
     Reject 'conflicts' { & $verify -Mode Package -Offline -AllowDownloads }
     Reject 'conflicts' { & $verify -Mode Package -AllowDownloads -ReuseInstalledPlugin $fixture }
     Reject 'must not be blank' { & $verify -Mode Package -ReuseInstalledPlugin '  ' }
@@ -60,6 +62,24 @@ try {
     Reject 'do not accept signing' { & $build -TestOnly -SigningKey "$fixture/missing.keystore" }
     Reject 'do not accept signing' { & $build -TestOnly -CreateLocalDebugKey }
     if (Test-Path -LiteralPath "$fixture/missing.keystore") { throw 'Missing identity was silently created.' }
+
+    # A file at the default root distinguishes directory selection from the later JDK preflight.
+    $rootCheck = @{NodePath=$NodePath; JavaPath=$jdk; GradleUserHome=(Join-Path $fixture 'verification-cache')}
+    $blockedRoot = Join-Path $rootCheck.GradleUserHome 'codex-lan-builds'
+    Fixture-File $blockedRoot
+    $previousVerifyRoot = $env:CODEX_LAN_VERIFY_ROOT
+    try {
+        $env:CODEX_LAN_VERIFY_ROOT = $null
+        foreach ($mode in 'Standard','Compatibility') {
+            Reject '-WorkRoot must be a directory' { & $verify -Mode $mode @rootCheck }
+        }
+        $env:CODEX_LAN_VERIFY_ROOT = $work
+        Reject 'Missing JDK 17' { & $verify -Mode Standard @rootCheck }
+        $env:CODEX_LAN_VERIFY_ROOT = $blockedRoot
+        Reject 'Missing JDK 17' { & $verify -Mode Compatibility @rootCheck -WorkRoot $work }
+    } finally {
+        $env:CODEX_LAN_VERIFY_ROOT = $previousVerifyRoot
+    }
 
     Reject 'Missing JDK 17' { & $verify -Mode Standard @android @run }
     foreach ($file in 'bin/java.exe','bin/javac.exe','bin/keytool.exe') { Fixture-File "$jdk/$file" }
@@ -103,7 +123,39 @@ try {
     Fixture-File "$fixture/node_modules/qrcode-generator/dist/qrcode.js"
     Reject 'Offline: missing desktop dependency' { & $verify -Mode Package -Offline @run }
     Reject 'Offline: missing desktop dependency' { & "$scripts/build-desktop-plugin.ps1" -NodePath $NodePath }
-    if ($downloads -or (Test-Path -LiteralPath "$fixture/.local/releases")) { throw 'Offline preflight attempted a download or created an output.' }
+    $packageRoot = Join-Path $work 'package output'
+    Reject '-PackageRoot must be a directory' { & $verify -Mode Package -PackageRoot $verify @run }
+    Reject '-PackageRoot must be a directory' { & "$scripts/build-desktop-plugin.ps1" -PackageRoot $verify -NodePath $NodePath }
+    Reject 'Offline: missing desktop dependency' { & $verify -Mode Package -Offline -PackageRoot $packageRoot @run }
+    if ($downloads -or (Test-Path -LiteralPath "$fixture/.local/releases") -or (Test-Path -LiteralPath $packageRoot)) {
+        throw 'Offline preflight attempted a download or created an output.'
+    }
+
+    # Reach real staging, then stop on the first source check before copying any runtime.
+    $version = & $NodePath -p 'process.version'
+    Fixture-File "$fixture/.local/toolchain/easytier-desktop-2.6.4/easytier-windows-x86_64-v2.6.4.zip"
+    foreach ($file in "Node-$version-LICENSE.txt",'EasyTier-2.6.4-LICENSE.txt','wintun-0.14.1.zip') {
+        Fixture-File "$fixture/.local/toolchain/desktop-dependencies/$file"
+    }
+    $null = [IO.Directory]::CreateDirectory("$scripts/install-desktop-plugin.ps1")
+    $sourceError = 'Expected a regular file: scripts/install-desktop-plugin.ps1'
+    $previousVerifyRoot = $env:CODEX_LAN_VERIFY_ROOT
+    Push-Location -LiteralPath $work
+    try {
+        $env:CODEX_LAN_VERIFY_ROOT = $null
+        Reject $sourceError { & $verify -Mode Package -Offline -NodePath $NodePath -PackageRoot 'package output' }
+        Reject $sourceError { & $verify -Mode Package -Offline -PackageRoot $packageRoot @run }
+    } finally {
+        Pop-Location
+        $env:CODEX_LAN_VERIFY_ROOT = $previousVerifyRoot
+    }
+    if (@(Get-ChildItem -LiteralPath $packageRoot -Directory -Filter 'desktop-*').Count -ne 2 -or
+        @(Get-ChildItem -LiteralPath $packageRoot -Directory -Filter 'verify-*').Count -ne 1 -or
+        (Test-Path -LiteralPath "$fixture/.local/releases")) { throw 'Unexpected package or verification output location.' }
+    Reject $sourceError { & $verify -Mode Package -Offline @run }
+    if (@(Get-ChildItem -LiteralPath "$fixture/.local/releases" -Directory -Filter 'desktop-*').Count -ne 1 -or $downloads) {
+        throw 'Default package output changed or an offline build attempted a download.'
+    }
     Write-Output "$tests verification entry and offline checks passed."
 } finally {
     $actual = (Resolve-Path -LiteralPath $fixture).ProviderPath

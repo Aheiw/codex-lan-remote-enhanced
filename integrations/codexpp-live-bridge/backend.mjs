@@ -13,12 +13,39 @@ export const allowedMethods = new Set([
   'lan/task-state','lan/answer',
 ]);
 
+// The renderer may resend an exchange after losing its acknowledgement.
+function readQueuePart(entry, {index,total,queuePart}) {
+  const size = 128 * 1024;
+  const invalid = () => Error('排队消息分段无效，请刷新后确认');
+  if (entry.method !== 'thread/queue/list' || !entry.delivered ||
+      !Number.isInteger(total) || total < 2 || total > 64 ||
+      !Number.isInteger(index) || index < 0 || index >= total ||
+      typeof queuePart !== 'string' || !queuePart.length || queuePart.length > size ||
+      (index < total - 1 && queuePart.length !== size)) throw invalid();
+  entry.parts ??= {total, data:[]};
+  const parts = entry.parts.data;
+  if (entry.parts.total !== total || index > parts.length) throw invalid();
+  if (index < parts.length) {
+    if (parts[index] !== queuePart) throw invalid();
+    return;
+  }
+  parts.push(queuePart);
+  if (parts.length !== total) return;
+  const json = parts.join('');
+  if (Buffer.byteLength(json) > 8 * 1024 * 1024) throw invalid();
+  const result = JSON.parse(json);
+  if (!Array.isArray(result?.data)) throw invalid();
+  return result;
+}
+
 export default async function createBridge({root:overrideRoot}={}) {
   const root = overrideRoot || path.join(process.env.LOCALAPPDATA, 'CodexLAN');
   const descriptor = path.join(root, 'secrets', 'live-bridge.local.json');
   const token = randomBytes(32).toString('hex');
   const authorization = Buffer.from('Bearer ' + token);
   const watched = new Set(), watchers = new Map(), pending = new Map();
+  const eventLimit = 2048;
+  const acceptedBatches = new Set();
   let events = [], sequence = 0, heartbeat = 0, reason='等待桌面接口', requestLogs = [], historyEdit = false;
   let tasks = false;
   let reloadRequest, reloadReceipt, canReload = false;
@@ -86,6 +113,11 @@ export default async function createBridge({root:overrideRoot}={}) {
   fs.writeFileSync(descriptor,JSON.stringify({origin:`http://127.0.0.1:${server.address().port}`,token,pid:process.pid}),{mode:0o600});
   process.on('exit',() => {try{if(JSON.parse(fs.readFileSync(descriptor)).pid===process.pid)fs.unlinkSync(descriptor);}catch{}});
   return {
+    // A wake-up alone proves neither renderer readiness nor command delivery.
+    waitForRetry({delayMs}={}) {
+      const delay = [150,300,600,1200].includes(delayMs) ? delayMs : 150;
+      return new Promise(resolve => setTimeout(() => resolve({waited:true}), delay));
+    },
     exchange(input={}) {
       if(input.ready) heartbeat=Date.now(); else heartbeat=0;
       historyEdit = input.historyEdit === true;
@@ -96,19 +128,45 @@ export default async function createBridge({root:overrideRoot}={}) {
       if (Array.isArray(input.requestLogs)) requestLogs = input.requestLogs.slice(0, 100);
       for(const result of input.results||[]) {
         const entry=pending.get(result.id);if(!entry)continue;
+        try {
+          if(result.error)throw Error(String(result.error));
+          if(entry.parts || result.queuePart !== undefined) {
+            const queue = readQueuePart(entry,result);
+            if (!queue) continue;
+            if (!watched.has(entry.params.threadId)) throw Error('聊天已取消跟随');
+            authorizeThread(entry.params.threadId);
+            entry.resolve(queue);
+          } else entry.resolve(result.result);
+        } catch {
+          entry.reject(Error(result.error ? String(result.error) : '排队消息分段未确认，请刷新后核对'));
+        }
         pending.delete(result.id);clearTimeout(entry.timer);
-        if(result.error)entry.reject(Error(String(result.error)));else entry.resolve(result.result);
       }
-      for(const event of input.events||[]) {
-        const id=event.params?.threadId;
-        if(watched.has(id))events.push({sequence:++sequence,method:event.method,params:event.params});
+      // Only deduplicate the event list. Results and new commands in a retry
+      // have their own receipts, and identical text can be a genuine next delta.
+      const batchId = input.eventBatchId;
+      if (input.events?.length && !acceptedBatches.has(batchId)) {
+        for (const event of input.events) {
+          const id = event.params?.threadId;
+          if (watched.has(id)) events.push({sequence:++sequence,method:event.method,params:event.params});
+        }
+        if (typeof batchId === 'string' && batchId.length && batchId.length <= 64) {
+          acceptedBatches.add(batchId);
+          if (acceptedBatches.size > eventLimit) acceptedBatches.delete(acceptedBatches.values().next().value);
+        }
+        if (events.length > eventLimit) events = events.slice(-eventLimit);
       }
-      if(events.length>2048)events=events.slice(-2048);
       const commands=[];
       for(const entry of pending.values())if(input.ready&&!entry.delivered){entry.delivered=true;commands.push({id:entry.id,method:entry.method,params:entry.params});}
       const reload=input.ready&&canReload&&reloadRequest?.expires>Date.now()&&!pending.size ? reloadRequest.id : undefined;
       if(reload)reloadRequest=undefined;
-      return {commands,watched:[...watched],reload};
+      const work = {commands,watched:[...watched],reload,queueParts:true};
+      if (input.background !== true) return work;
+      // Hidden pages may stop running their timers. Pace the next exchange here,
+      // but only an actual renderer call above can renew the heartbeat.
+      work.paced = true;
+      if (commands.length || reload) return work;
+      return new Promise(resolve => setTimeout(() => resolve(work), 150));
     },
     async dispose(){for(const entry of pending.values()){clearTimeout(entry.timer);entry.reject(Error('实时桥已停止'));}pending.clear();await new Promise(resolve=>server.close(resolve));try{if(JSON.parse(fs.readFileSync(descriptor)).pid===process.pid)fs.unlinkSync(descriptor);}catch{}},
   };

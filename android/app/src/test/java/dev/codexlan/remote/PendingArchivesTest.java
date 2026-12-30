@@ -1,6 +1,8 @@
 package dev.codexlan.remote;
 
 import static org.junit.Assert.*;
+import java.util.HashSet;
+import java.util.Set;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
@@ -17,6 +19,26 @@ public class PendingArchivesTest {
         assertFalse(pending.begin("pc", ""));
         pending.clear();
         assertTrue(pending.begin("other", "a"));
+    }
+
+    @Test public void hiddenSnapshotIsReusedOnlyForTheSameCatalogIntersection() {
+        Set<String> catalog = new HashSet<>(Set.of("a", "b"));
+        pending.begin("pc", "a");
+        pending.begin("pc", "c");
+        Set<String> first = pending.hiddenIn("pc", catalog, Set.of());
+        assertEquals(Set.of("a"), first);
+        pending.begin("pc", "outside");
+        assertSame(first, pending.hiddenIn("pc", catalog, first));
+
+        catalog.remove("a");
+        catalog.add("c");
+        Set<String> next = pending.hiddenIn("pc", catalog, first);
+        assertEquals(Set.of("c"), next);
+        assertEquals(Set.of("a"), first);
+        assertTrue(pending.hiddenIn("other", catalog, next).isEmpty());
+        pending.finish("c");
+        assertTrue(pending.hiddenIn("pc", catalog, next).isEmpty());
+        assertEquals(Set.of("c"), next);
     }
 
     @Test public void failedRequestRestoresRowWithoutChangingCatalogOrSelection() throws Exception {

@@ -1,5 +1,7 @@
 package dev.codexlan.remote;
 
+import java.util.function.IntToLongFunction;
+
 /** Reading intent survives asynchronous row measurement; geometry alone cannot change it. */
 final class TranscriptAnchor {
     boolean following=true;
@@ -11,11 +13,11 @@ final class TranscriptAnchor {
         for(int i=0;i<tops.length;i++)if(tops[i]>=paddingTop)return i;
         return 0;
     }
-    int resolve(long[] ids){
-        if(ids.length==0)return -1;
-        if(following)return ids.length-1;
-        for(int i=0;i<ids.length;i++)if(ids[i]==id)return i;
+    int resolve(int count, IntToLongFunction idAt){
+        if(count==0)return -1;
+        if(following)return count-1;
+        for(int i=0;i<count;i++)if(idAt.applyAsLong(i)==id)return i;
         // A trimmed or replaced item stays near its former position, never defaults to history start.
-        return Math.min(position,ids.length-1);
+        return Math.min(position,count-1);
     }
 }

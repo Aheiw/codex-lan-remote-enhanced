@@ -35,6 +35,7 @@ final class SettingsDialogs {
         void onComposerSettingsChanged();
         void onOpenPrompts();
         void onClearPairing();
+        void onClearPreviewCache();
         void onExportDiagnostics();
     }
 
@@ -163,13 +164,8 @@ final class SettingsDialogs {
             host::onOpenVoiceModels
         );
         section(items, "关于与支持");
-        ui.settingRow(items,"传输任务","正在传输和最近的文件",()->TransferActions.list(activity));
-        ui.settingRow(items,"清理预览缓存","保留草稿和未完成的下载",()->{
-            java.io.File[] files=new java.io.File(activity.getCacheDir(),"previews").listFiles();
-            int count=0;
-            if(files!=null)for(java.io.File file:files)if(file.isFile()&&!file.getName().endsWith(".tmp")&&file.delete())count++;
-            ui.toast("已清理 "+count+" 个缓存文件");
-        });
+        ui.settingRow(items,"传输任务","正在传输和最近的文件",()->TransferActions.list(ui));
+        ui.settingRow(items, "清理预览缓存", "保留草稿、未完成的下载和正在保存的文件", host::onClearPreviewCache);
         syncLabel=ui.settingRow(items,"检测 Obsidian 同步通道",checkingSync?"正在检测…":LiveSyncBridge.summary(),this::checkSync);
         ui.settingRow(items, "分享诊断日志", "分享、保存文件或复制摘要", host::onExportDiagnostics);
         ui.settingRow(items, "检测更新", "Codex LAN · " + appVersion(), host.appUpdates()::open);
@@ -249,16 +245,16 @@ final class SettingsDialogs {
                 checkingSync=false;
                 if(syncLabel==null||activity.isDestroyed()||activity.isFinishing())return;
                 syncLabel.setText(LiveSyncBridge.summary());
-                new AlertDialog.Builder(activity).setTitle("Obsidian 同步通道")
+                ui.showChatDialog(new AlertDialog.Builder(activity).setTitle("Obsidian 同步通道")
                     .setMessage((error==null?result:"检测失败")+"\n\nLiveSync 本机地址\nhttp://127.0.0.1:15984")
                     .setPositiveButton("知道了",null)
-                    .setNeutralButton("诊断日志",(d,w)->host.onExportDiagnostics()).show();
+                    .setNeutralButton("诊断日志",(d,w)->host.onExportDiagnostics()));
             }));
     }
 
     private void reload(RemoteApi current) {
         if(reloading)return;
-        new AlertDialog.Builder(activity).setTitle("重载 Codex++ 扩展？")
+        ui.showChatDialog(new AlertDialog.Builder(activity).setTitle("重载 Codex++ 扩展？")
             .setMessage("将刷新电脑上的 Codex 页面，重新加载已启用的扩展。连接会短暂中断，电脑上未保存的输入可能丢失。")
             .setNegativeButton("取消",null)
             .setPositiveButton("刷新并重载",(dialog,which)->{
@@ -284,7 +280,7 @@ final class SettingsDialogs {
                     ui.toast(ok?"电脑页面已重载，兼容桥已就绪":message==null?"重载未确认":message);
                     if(ok)host.onPollNow();
                 }));
-            }).show();
+            }));
     }
 
     private void connections(LinearLayout items) {
@@ -312,15 +308,14 @@ final class SettingsDialogs {
         });
         if (currentApi != null) {
             ui.settingRow(items, "清除本机配对", "删除本机连接信息，重新配对电脑", () ->
-                new AlertDialog.Builder(activity)
+                ui.showChatDialog(new AlertDialog.Builder(activity)
                     .setTitle("清除本机配对？")
                     .setMessage("手机上的连接信息将删除。电脑端的授权记录仍需在电脑撤销；EasyTier 配置保留。")
                     .setNegativeButton("返回", null)
                     .setPositiveButton("清除", (d, w) -> {
                         close();
                         host.onClearPairing();
-                    })
-                    .show()
+                    }))
             );
         }
 
@@ -451,7 +446,7 @@ final class SettingsDialogs {
             {22.54, 114.06}, {30.57, 104.07}, {30.27, 120.15},
             {30.59, 114.31}, {34.34, 108.94}, {43.83, 87.62}
         };
-        new AlertDialog.Builder(activity)
+        ui.showChatDialog(new AlertDialog.Builder(activity)
             .setTitle("日出日落所在城市")
             .setItems(cities, (d, index) -> {
                 if (index < points.length) {
@@ -490,9 +485,8 @@ final class SettingsDialogs {
                         ui.toast("请输入有效的经纬度");
                     }
                 }));
-                custom.show();
-            })
-            .show();
+                ui.showChatDialog(custom);
+            }));
     }
 
     private void notificationSettings(LinearLayout items) {

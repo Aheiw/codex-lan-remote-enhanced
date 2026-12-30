@@ -23,6 +23,23 @@ public class ProcessRowsTest {
             .put("timeline", new JSONArray().put(item(id, "message")));
     }
 
+    @Test public void fallbackKeysDistinguishMissingAndExplicitIds() throws Exception {
+        JSONArray timeline = new JSONArray();
+        for (String type : List.of("user", "reasoningSummary", "tool", "plan", "contextCompaction", "reasoningSummary", "message")) {
+            timeline.put(new JSONObject().put("type", type).put("text", type));
+        }
+        JSONObject missing = new JSONObject().put("status","completed").put("timeline", timeline);
+        JSONObject explicit = completed("").put("timeline", new JSONArray()
+            .put(item("", "user").put("text", "question")).put(item("a", "message").put("id", 7)));
+        JSONObject chat = new JSONObject().put("id", "chat").put("turns", new JSONArray().put(missing).put(explicit));
+        var rendered = ChatRows.build(chat, new ChatRows.History());
+        assertEquals(List.of("chat:turn-0:item-0", "chat:turn-0:summary-initial", "chat:turn-0:tool:2",
+            "chat:turn-0:plan:3", "chat:turn-0:compaction-4", "chat:turn-0:summaries:item-5",
+            "chat:turn-0:item-6", "chat::", "chat::7"), rendered.stream().map(row -> row.key).toList());
+        assertEquals("", rendered.get(0).data.getString("turnId"));
+        assertEquals("", rendered.get(2).data.getString("turnId"));
+    }
+
     @Test public void replySignaturesShareTextButCompareBodyAttachmentsAndStreaming() throws Exception {
         String text = "line\n\"example\":".repeat(4096);
         JSONObject reply = item("r","message").put("text",text);
@@ -43,6 +60,51 @@ public class ProcessRowsTest {
         timeline.put(item("next","message"));
         assertNotEquals(original.signature, ChatRows.build(thread).get(0).signature);
         assertEquals(text,original.data.getString("text"));
+    }
+
+    @Test public void userSignaturesShareRawTextAndTrackEditsFilesAndDelivery() throws Exception {
+        String text = "# Files mentioned by the user:\n\n## My request:\n" + "原文\n\"example\"".repeat(4096);
+        JSONObject user = item("u", "user").put("text", text);
+        JSONObject turn = new JSONObject().put("id", "t").put("timeline", new JSONArray().put(user));
+        JSONObject pending = new JSONObject().put("id", "p").put("text", text).put("delivery", "发送中");
+        JSONObject queued = new JSONObject().put("id", "q").put("text", text);
+        JSONObject thread = new JSONObject().put("id", "chat").put("turns", new JSONArray().put(turn))
+            .put("confirmedMessages", new JSONArray().put(pending)).put("queuedMessages", new JSONArray().put(queued));
+        String before = thread.toString();
+        var original = ChatRows.build(thread);
+        assertEquals(before, thread.toString());
+        assertEquals(List.of("chat:t:u", "chat:sent:p", "chat:queued:q"), original.stream().map(row -> row.key).toList());
+        var repeat = ChatRows.build(thread);
+        for (int i = 0; i < original.size(); i++) {
+            ChatRows.Row row = original.get(i);
+            assertEquals("user", row.type);
+            assertSame(text, row.data.getString("text"));
+            assertSame(text, row.signature.body());
+            assertFalse(row.signature.fields().contains("example"));
+            assertEquals(row.signature, repeat.get(i).signature);
+        }
+        user.put("text", text + "!");
+        pending.put("delivery", "发送状态待确认");
+        queued.put("files", new JSONArray().put(new JSONObject().put("id", "file")));
+        var changed = ChatRows.build(thread);
+        for (int i = 0; i < original.size(); i++) assertNotEquals(original.get(i).signature, changed.get(i).signature);
+        queued.put("status", "outcome-unknown");
+        assertNotEquals(changed.get(2).signature, ChatRows.build(thread).get(2).signature);
+    }
+
+    @Test public void userSignaturesDistinguishMissingAndEmptyBodiesAndSupportLegacyInput() throws Exception {
+        JSONObject user = new JSONObject().put("type", "user").put("files", new JSONArray().put(new JSONObject()));
+        JSONArray timeline = new JSONArray().put(user);
+        ChatRows.Row attachment = rows(timeline).get(0);
+        assertFalse(attachment.data.has("text"));
+        user.put("text", "");
+        ChatRows.Row empty = rows(timeline).get(0);
+        assertEquals("", empty.data.getString("text"));
+        assertNotEquals(attachment.signature, empty.signature);
+        String input = "旧版提问\n".repeat(1000);
+        JSONObject turn = new JSONObject().put("id", "t").put("input", input);
+        ChatRows.Row legacy = ChatRows.build(new JSONObject().put("turns", new JSONArray().put(turn))).get(0);
+        assertSame(input, legacy.signature.body());
     }
 
     @Test public void streamingWhitespaceDoesNotCopyOrChangeTheBody() throws Exception {
@@ -124,6 +186,81 @@ public class ProcessRowsTest {
         assertEquals("other:t1:t1", other.key);
         ChatRows.build(new JSONObject().put("id", "other"), history);
         assertNotSame(other, ChatRows.build(chat, history).get(1));
+    }
+
+    @Test public void pagedRowsReuseOnlyCompletedSnapshotsFromTheSameChat() throws Exception {
+        ChatRows.History history = new ChatRows.History();
+        JSONObject old = completed("old");
+        old.getJSONArray("timeline").put(item("summary", "reasoningSummary")).put(item("tool", "tool"));
+        JSONArray turns = new JSONArray().put(old);
+        for (int i = 1; i < 75; i++) turns.put(completed("t" + i));
+        JSONObject chat = new JSONObject().put("id", "chat").put("historyPartial", true)
+            .put("ready", true).put("turns", turns);
+        var first = ProcessRows.prepare(ChatRows.build(chat, history));
+        turns.put(74, completed("latest"));
+        var streamed = ProcessRows.prepare(ChatRows.build(chat, history));
+        assertSame(first.get(0), streamed.get(0));
+        assertSame(first.get(1), streamed.get(1));
+        assertEquals("latest", streamed.get(streamed.size() - 1).data.getString("text"));
+
+        chat.put("activeTurnId", "old");
+        assertNotSame(first.get(0), ChatRows.build(chat, history).get(0));
+        chat.remove("activeTurnId");
+        JSONObject edited = completed("old");
+        edited.getJSONArray("timeline").getJSONObject(0).put("text", "changed");
+        turns.put(0, edited);
+        var after = ChatRows.build(chat, history);
+        assertEquals(75, after.size());
+        assertEquals("changed", after.get(0).data.getString("text"));
+        assertSame(after.get(0), ChatRows.build(chat, history).get(0));
+        assertEquals("other:old:old", ChatRows.build(chat.put("id", "other"), history).get(0).key);
+        chat.put("id", "chat").put("historyPartial", false);
+        ChatRows.Row uncached = ChatRows.build(chat, history).get(0);
+        assertNotSame(uncached, ChatRows.build(chat, history).get(0));
+    }
+
+    @Test public void pagedCacheBoundsTurnsAndRowsWithoutEvictingTheRecentWindow() throws Exception {
+        ChatRows.History history = new ChatRows.History();
+        JSONArray turns = new JSONArray();
+        for (int i = 0; i < 2100; i++) turns.put(completed("t" + i));
+        JSONObject chat = new JSONObject().put("id", "chat").put("historyPartial", true).put("turns", turns);
+        var first = ChatRows.build(chat, history);
+        var next = ChatRows.build(chat, history);
+        assertNotSame(first.get(0), next.get(0));
+        assertSame(first.get(1), next.get(1));
+        assertSame(first.get(2098), next.get(2098));
+        assertNotSame(first.get(2099), next.get(2099));
+
+        JSONArray steps = new JSONArray();
+        for (int i = 0; i < 4097; i++) steps.put(item("step" + i, "tool"));
+        JSONArray wide = new JSONArray().put(completed("a").put("timeline", steps))
+            .put(completed("b").put("timeline", steps));
+        for (int i = 0; i < 51; i++) wide.put(completed("r" + i));
+        first = ChatRows.build(chat.put("turns", wide), history);
+        next = ChatRows.build(chat, history);
+        assertSame(first.get(0), next.get(0));
+        assertNotSame(first.get(4097), next.get(4097));
+        assertSame(first.get(8194), next.get(8194));
+        assertEquals(first.size(), next.size());
+    }
+
+    @Test public void shrinkingAPageRetainsRecentIdentitiesButNeverBringsBackRemovedRows() throws Exception {
+        ChatRows.History history = new ChatRows.History();
+        JSONArray turns = new JSONArray();
+        for (int i = 0; i < 300; i++) turns.put(completed("turn" + i));
+        JSONObject chat = new JSONObject().put("id", "chat").put("historyPartial", true).put("turns", turns);
+        ChatRows.build(chat, history);
+        var full = ChatRows.build(chat, history);
+        JSONArray shortPage = new JSONArray().put(turns.get(298)).put(turns.get(299));
+        var shortRows = ChatRows.build(chat.put("turns", shortPage), history);
+        assertSame(full.get(298), shortRows.get(0));
+        var restored = ChatRows.build(chat.put("turns", turns), history);
+        assertNotSame(full.get(0), restored.get(0));
+        assertSame(shortRows.get(0), restored.get(298));
+        ChatRows.build(chat.put("turns", new JSONArray()), history);
+        var afterEmpty = ChatRows.build(chat.put("turns", turns), history);
+        assertNotSame(restored.get(0), afterEmpty.get(0));
+        assertNotSame(restored.get(298), afterEmpty.get(298));
     }
 
     @Test public void historyDoesNotRecoverEvictedRowsAfterTwoMoreFrames() throws Exception {

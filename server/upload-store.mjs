@@ -9,18 +9,32 @@ const MAX_ACTIVE_UPLOADS=2;
 const MAX_WAITING_UPLOADS=8;
 const CHUNK = 1024 * 1024, MAX_BATCH = 32 * CHUNK;
 
+class UploadProgress {
+  constructor(session, threadId) {
+    this.session = session;
+    this.threadId = threadId;
+    this.receivedBytes = 0;
+  }
+  received(size) {
+    if (!size) return;
+    this.receivedBytes += size;
+    this.lastRead = performance.now();
+  }
+}
+
 async function metadataAt(file) {
   try { return JSON.parse(await readFile(file, 'utf8')); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
 
 // A batch uses one buffer. Never publish its last block until the HTTP body ends cleanly.
-async function readBlocks(stream, length, authorized, checkpoint) {
+async function readBlocks(stream, length, authorized, progress, checkpoint) {
   const block = Buffer.allocUnsafe(Math.min(CHUNK, length));
   let received = 0, used = 0;
   for await (const bytes of stream) {
     if (!authorized()) throw fail(401,'设备授权已撤销');
     if (received + bytes.length > length) throw fail(413, '分片过大');
+    progress.received(bytes.length);
     for (let pos = 0; pos < bytes.length;) {
       const n = Math.min(bytes.length - pos, block.length - used);
       block.set(bytes.subarray(pos, pos + n), used);
@@ -34,6 +48,33 @@ async function readBlocks(stream, length, authorized, checkpoint) {
   if (received !== length) throw fail(400, '分片不完整');
   return block.subarray(0, used);
 }
+
+async function digestUpload(file, lastBlock) {
+  // All writes have settled. Reuse the private receive buffer, even on a resumed upload.
+  const minSize = 256 * 1024;
+  const buffer = lastBlock.length >= minSize ? lastBlock : Buffer.allocUnsafe(minSize);
+  const middle = Math.floor(buffer.length / 2);
+  const first = buffer.subarray(0, middle);
+  const second = buffer.subarray(middle);
+  const hash = createHash('sha256');
+  const input = await open(file, 'r');
+  try {
+    let current = await input.read(first);
+    while (current.bytesRead) {
+      // Read ahead into the other half while hashing only the bytes returned.
+      const next = input.read(current.buffer === first ? second : first);
+      try {
+        hash.update(current.buffer.subarray(0, current.bytesRead));
+      } finally {
+        current = await next;
+      }
+    }
+  } finally {
+    await input.close();
+  }
+  return hash.digest('hex');
+}
+
 async function fileKind(name,partial){
   const prefix=await open(partial,'r');
   let magic=Buffer.alloc(16);
@@ -52,7 +93,9 @@ export function safeFilename(value){
 }
 export class UploadStore {
   #checkpoints = new Map();
-  constructor(root){this.root=path.resolve(root);this.records=new Map();this.inflight=new Set();this.activeUploads=0;this.uploadWaiters=[];this.used=0;this.ready=this.load();}
+  #active = new Set();
+  get activeUploads(){return this.#active.size;}
+  constructor(root){this.root=path.resolve(root);this.records=new Map();this.inflight=new Set();this.uploadWaiters=[];this.used=0;this.ready=this.load();}
   async load(){
     await mkdir(this.root,{recursive:true,mode:0o700});
     for(const entry of await readdir(this.root,{withFileTypes:true})){
@@ -75,9 +118,22 @@ export class UploadStore {
     }
   }
   public(value){return{id:value.id,name:value.name,size:value.size,mime:value.mime,kind:value.kind};}
-  #uploadLease(){
+  // Only active request bodies for this pairing and chat. A local file copy or
+  // folder reference occupies a slot but is not an upload from the phone.
+  activeFor(session, threadId) {
+    const now = performance.now(), result = [];
+    for (const upload of this.#active) {
+      if (!(upload instanceof UploadProgress) || upload.session !== session || upload.threadId !== threadId) continue;
+      result.push({idleMs:Math.max(0,Math.floor(now - upload.lastRead)), receivedBytes:upload.receivedBytes});
+    }
+    return result;
+  }
+  #uploadLease(upload){
+    this.#active.add(upload);
+    // Legacy chunks release the read slot and reacquire a write slot with the same progress.
+    upload.lastRead ??= performance.now();
     let released=false;
-    return()=>{if(released)return;released=true;this.#releaseUploadSlot();};
+    return()=>{if(released)return;released=true;this.#active.delete(upload);this.#releaseUploadSlot();};
   }
   #releaseUploadSlot(){
     const waiting=this.uploadWaiters.length;
@@ -86,20 +142,19 @@ export class UploadStore {
       if(waiter.signal?.aborted){waiter.signal.removeEventListener('abort',waiter.onAbort);waiter.reject(fail(499,'上传连接已中断'));continue;}
       if(!waiter.ready()){this.uploadWaiters.push(waiter);continue;}
       waiter.signal?.removeEventListener('abort',waiter.onAbort);
-      waiter.resolve(this.#uploadLease());
+      waiter.resolve(this.#uploadLease(waiter.upload));
       return;
     }
-    this.activeUploads=Math.max(0,this.activeUploads-1);
   }
-  #acquireUploadSlot(signal,ready=()=>true){
+  #acquireUploadSlot(upload,signal,ready=()=>true){
     if(signal?.aborted)throw fail(499,'上传连接已中断');
     if(this.activeUploads<MAX_ACTIVE_UPLOADS&&ready()){
-      this.activeUploads++;
-      return Promise.resolve(this.#uploadLease());
+      return Promise.resolve(this.#uploadLease(upload));
     }
-    if(this.uploadWaiters.length>=MAX_WAITING_UPLOADS)throw fail(429,'电脑上传队列已满，请稍后重试');
+    if(this.uploadWaiters.length>=MAX_WAITING_UPLOADS)
+      throw Object.assign(fail(429,'电脑上传队列已满，请稍后重试'),{reason:'UPLOAD_CAPACITY'});
     return new Promise((resolve,reject)=>{
-      const waiter={resolve,reject,signal,ready,onAbort:null};
+      const waiter={resolve,reject,upload,signal,ready,onAbort:null};
       waiter.onAbort=()=>{
         const index=this.uploadWaiters.indexOf(waiter);
         if(index<0)return;
@@ -112,11 +167,11 @@ export class UploadStore {
       this.uploadWaiters.push(waiter);
     });
   }
-  async #begin(session,threadId,key,signal){
+  async #begin(upload,key,signal){
     if(!/^[a-zA-Z0-9-]{16,80}$/.test(key||''))throw fail(400,'缺少有效上传编号');
-    const id=createHash('sha256').update(JSON.stringify([session,threadId,key])).digest('hex');
-    const releaseSlot=await this.#acquireUploadSlot(signal,()=>!this.inflight.has(id));
-    if(this.inflight.has(id)){releaseSlot();return this.#begin(session,threadId,key,signal);}
+    const id=createHash('sha256').update(JSON.stringify([upload.session,upload.threadId,key])).digest('hex');
+    const releaseSlot=await this.#acquireUploadSlot(upload,signal,()=>!this.inflight.has(id));
+    if(this.inflight.has(id)){releaseSlot();return this.#begin(upload,key,signal);}
     this.inflight.add(id);
     let released=false;
     return{id,release:()=>{if(released)return;released=true;this.inflight.delete(id);releaseSlot();}};
@@ -124,7 +179,7 @@ export class UploadStore {
   // Only metadata belongs to the store. A directory never enters the download registry.
   async referenceDirectory({session,threadId,key,name,target,identity,authorized=()=>true}) {
     await this.ready;
-    const operation = await this.#begin(session,threadId,key);
+    const operation = await this.#begin({session,threadId},key);
     const {id}=operation;
     const directory = path.join(this.root,id);
     try {
@@ -149,7 +204,7 @@ export class UploadStore {
       } finally { operation.release(); }
     }
   }
-  async receive(stream,{session,threadId,name,mime,key,authorized=()=>true}){
+  async receive(stream,{session,threadId,name,mime,key,local=false,authorized=()=>true}){
     await this.ready;
     name=safeFilename(name);mime=String(mime||'application/octet-stream').slice(0,160);
     const aborted=new AbortController();
@@ -159,7 +214,8 @@ export class UploadStore {
     stream.once?.('close',onClose);
     if(stream.aborted)onAborted();
     let operation;
-    try{operation=await this.#begin(session,threadId,key,aborted.signal);}
+    const progress = local ? {session,threadId} : new UploadProgress(session,threadId);
+    try{operation=await this.#begin(progress,key,aborted.signal);}
     catch(error){stream.removeListener?.('aborted',onAborted);stream.removeListener?.('close',onClose);throw error;}
     const {id}=operation;
     const prior=this.records.get(id),directory=path.join(this.root,id);
@@ -167,7 +223,13 @@ export class UploadStore {
     try{
       if(!prior){await mkdir(directory,{recursive:true,mode:0o700});handle=await open(path.join(directory,'content.partial'),'w',0o600);}
       const hash=createHash('sha256');let size=0;
-      for await(const chunk of stream){size+=chunk.length;if(!authorized())throw fail(401,'设备授权已撤销');hash.update(chunk);if(handle){let offset=0;while(offset<chunk.length){const {bytesWritten}=await handle.write(chunk,offset,chunk.length-offset);offset+=bytesWritten;}}}
+      for await(const chunk of stream){
+        if(!authorized())throw fail(401,'设备授权已撤销');
+        if(!local)progress.received(chunk.length);
+        size+=chunk.length;
+        hash.update(chunk);
+        if(handle){let offset=0;while(offset<chunk.length){const {bytesWritten}=await handle.write(chunk,offset,chunk.length-offset);offset+=bytesWritten;}}
+      }
       if(!authorized())throw fail(401,'设备授权已撤销');
       const digest=hash.digest('hex');
       if(prior){if(prior.digest!==digest||prior.name!==name||prior.mime!==mime)throw fail(409,'上传编号已被另一文件使用');return this.public(prior);}
@@ -206,12 +268,13 @@ export class UploadStore {
     stream.once?.('aborted',onAborted);
     if(stream.aborted)onAborted();
     let operation, data;
+    const progress = new UploadProgress(session,threadId);
     try{
       if (!batch) {
-        const release=await this.#acquireUploadSlot(aborted.signal);
-        try { data=await readBlocks(stream,length,authorized); } finally { release(); }
+        const release=await this.#acquireUploadSlot(progress,aborted.signal);
+        try { data=await readBlocks(stream,length,authorized,progress); } finally { release(); }
       }
-      operation=await this.#begin(session,threadId,key,aborted.signal);
+      operation=await this.#begin(progress,key,aborted.signal);
     }finally{stream.removeListener?.('aborted',onAborted);}
     const {id}=operation, directory=path.join(this.root,id), partial=path.join(directory,'content.partial'), metadataPath=path.join(directory,'metadata.json');
     let handle, uncheckpointed=false;
@@ -221,7 +284,10 @@ export class UploadStore {
       const prior=this.records.get(id);
       if (prior) {
         if (prior.name!==name||prior.mime!==mime||prior.size!==total||prior.digest!==digest) throw fail(409,'上传编号已被另一文件使用');
-        if (batch) for await (const _ of stream) if (!authorized()) throw fail(401,'设备授权已撤销');
+        if (batch) for await (const bytes of stream) {
+          if (!authorized()) throw fail(401,'设备授权已撤销');
+          progress.received(bytes.length);
+        }
         return {done:true,offset:prior.size,file:this.public(prior)};
       }
       const old=await metadataAt(metadataPath);
@@ -260,7 +326,7 @@ export class UploadStore {
         // block while its predecessor's atomic rename completes. Never queue more than one.
         let checkpoint;
         try {
-          data=await readBlocks(stream,length,authorized,async block => {
+          data=await readBlocks(stream,length,authorized,progress,async block => {
             await write(block);
             await checkpoint;
             checkpoint=save(position, []);
@@ -278,9 +344,7 @@ export class UploadStore {
         await save(received,pending);
         return {done:false,offset:received,file:null};
       }
-      const hash=createHash('sha256'), input=await open(partial,'r');
-      try { for await (const data of input.createReadStream({highWaterMark:256*1024})) hash.update(data); } finally { await input.close(); }
-      const actual=hash.digest('hex');
+      const actual = await digestUpload(partial, data);
       if (actual!==digest.toLowerCase()) {
         await rm(directory,{recursive:true,force:true});
         throw fail(409,'上传校验失败，请重试');

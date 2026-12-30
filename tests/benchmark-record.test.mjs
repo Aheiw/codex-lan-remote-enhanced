@@ -52,8 +52,11 @@ test('metadata cost benchmark separates provider, construction and semantic comp
     const result = JSON.parse(output.trim());
     assert.equal(result.statusCalls.legacy, 160000);
     assert.equal(result.statusCalls.optimized, 80000);
+    assert.equal(result.statusCalls.cached, 1);
+    assert.equal(result.statusCalls.fast, 0);
     assert.equal(result.statusCalls.construction, 0);
-    assert.deepEqual(Object.keys(result.mediansMs).sort(), ['addressCompare', 'construction', 'legacy', 'networkCompare', 'optimized']);
+    assert.deepEqual(Object.keys(result.mediansMs).sort(),
+      ['addressCompare', 'cached', 'construction', 'fast', 'legacy', 'networkCompare', 'optimized', 'sharedCompare', 'sharedRowsCompare']);
     assert.ok(Object.values(result.mediansMs).every(value => Number.isFinite(value) && value > 0));
   } finally {
     rmSync(dir, { recursive: true, force: true });

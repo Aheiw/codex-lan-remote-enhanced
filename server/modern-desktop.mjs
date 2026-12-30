@@ -5,16 +5,32 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {DesktopIpcClient,DEFAULT_PIPE} from './desktop-ipc.mjs';
-import {visibleSummary} from './turn-timeline.mjs';
+import {turnStart,userText,visibleSummary} from './turn-timeline.mjs';
 import {attachmentInput} from './attachment-input.mjs';
 import {taskFailureDetail} from './task-failure.mjs';
 import {taskEvent,goalChange,projectTasks} from './thread-tasks.mjs';
 
+// Match the loopback RPC body budget in codexpp-live-bridge/backend.mjs.
+const bridgeRequestBytes = 8 * 1024 * 1024;
+
 export function createDesktopClient(options) {
   return existsSync(DEFAULT_PIPE) ? new DesktopIpcClient(options) : new ModernDesktopClient(options);
 }
+function sameAttempt(a,b) {
+  const start=turnStart(a), other=turnStart(b);
+  return !start || !other || start===other;
+}
+function observedModel(response) {
+  const settings = response.threadSettings ?? response.settings ?? {};
+  const tier = settings.serviceTier === undefined ? response.serviceTier : settings.serviceTier;
+  return {
+    model:settings.model || response.model || response.thread?.model,
+    reasoningEffort:settings.reasoningEffort ?? settings.effort ?? response.reasoningEffort ?? response.thread?.reasoningEffort,
+    serviceTier:tier === null ? 'default' : tier,
+  };
+}
 export function normalizeTurn(turn) {
-  return {...turn,turnId:turn.turnId||turn.id,turnStartedAtMs:turn.turnStartedAtMs??(turn.startedAt?turn.startedAt*1000:undefined),status:turn.status?.type||turn.status,items:turn.items||[]};
+  return {...turn,turnId:turn.turnId||turn.id,turnStartedAtMs:turnStart(turn),status:turn.status?.type||turn.status,items:turn.items||[]};
 }
 function requestRelayLabel(value) {
   const label = typeof value === 'string' ? value.trim() : '';
@@ -30,6 +46,9 @@ function cacheRequestStateSignature(state, signature) {
   Object.defineProperty(state, 'requestStateSignature', {value:signature, writable:true, configurable:true});
 }
 function preserveSummary(previous, item) {
+  if (previous?.type === item.type && (item.type === 'agentMessage' || item.type === 'plan') &&
+      previous.text && (!item.text || (item.type==='agentMessage' && item.text.length<previous.text.length &&
+        previous.text.startsWith(item.text)))) item = {...item, text:previous.text};
   if (previous?.type === item.type && item.type === 'commandExecution' && previous.command && !item.command) {
     item = {...item, command:previous.command};
   }
@@ -50,25 +69,108 @@ function preserveSummary(previous, item) {
   return item;
 }
 
+// A completion read is supplementary. A persisted prefix can lag the owner
+// even when the turn ID and its terminal status already match.
+function missingReply(live, saved, supplementary=false) {
+  // Saved history may fill gaps, but it must contain the visible replies in order.
+  let cursor=0;
+  for(const {type,id,text} of live){
+    if(type!=='agentMessage' || !text)continue;
+    while(cursor<saved.length && (saved[cursor].type!=='agentMessage' || saved[cursor].id!==id))cursor++;
+    const body=saved[cursor++]?.text;
+    if(!body || (supplementary ? !body.startsWith(text) : body.length<text.length && text.startsWith(body)))return true;
+  }
+  return false;
+}
+
+function stopAfterCompletion(live,next) {
+  return live?.status==='completed' && !live.error && !next.error &&
+    (next.status==='interrupted' || next.status==='cancelled');
+}
+
+// A stale stop can arrive as either a window or a sparse turn notification.
+// A replacement answer, changed input or complete stop is still authoritative.
+function lostFinalReply(live,next) {
+  const final=live.items.findLast(item=>item.type==='agentMessage' && item.text);
+  if(!final?.id || (next.replyId && next.replyId!==final.id))return false;
+  const input=next.items.findLast(item=>item.type==='userMessage');
+  if(input){
+    const prior=live.items.findLast(item=>item.type==='userMessage');
+    if(prior && (prior.id!==input.id || userText(prior.content)!==userText(input.content)))return false;
+  }
+  const last=next.items.findLast(item=>item.type==='agentMessage');
+  if(!last)return true;
+  if(last.id===final.id)return !last.text || (last.text.length<final.text.length && final.text.startsWith(last.text));
+  // A window can end on earlier commentary with the final message missing.
+  return live.items.some(item=>item.type==='agentMessage' && item.id===last.id && item.text===last.text) &&
+    !next.items.some(item=>item.type==='agentMessage' && item.id===final.id);
+}
+
+// The owner may have more text from the outage between the old prefix and
+// the deltas seen on the new watch. Accept a complete body, never splice guesses.
+function extendsReply(stored, live, turnId, boundary) {
+  if(stored?.type!=='agentMessage' || !live.text || !(stored.text?.length>live.text.length))return false;
+  if(stored.text.startsWith(live.text))return true;
+  return boundary?.turnId===turnId && boundary.id===live.id && live.text.length>boundary.length &&
+    stored.text.startsWith(live.text.slice(0,boundary.length)) && stored.text.endsWith(live.text.slice(boundary.length));
+}
+
+function matchesLargeTurn(owner, stored) {
+  if(!stored || stored.id!==owner.id || !Array.isArray(stored.items) || stored.items.length!==owner.itemCount)return false;
+  const reply=stored.items.findLast(item=>item.type==='agentMessage');
+  return reply?.id===owner.replyId && reply?.text?.length===owner.replyLength;
+}
+
+function hydrateLocalTurn(turn,local,prior,afterEdit) {
+  // The owner supplies status; a terminal notification may precede completion.
+  // An explicit replacement must not inherit data from the pre-edit attempt.
+  if(!afterEdit && prior && sameAttempt(turn,prior)){
+    turn.turnStartedAtMs??=turnStart(prior);
+    if(turn.status==='failed' && !turn.error && prior.error && !prior.error.willRetry &&
+        (prior.status==='failed' || prior.status==='inProgress'))turn.error=prior.error;
+  }
+  const stored=local && sameAttempt(turn,local) ? local : undefined;
+  const legacy=turn.itemCount===undefined;
+  turn.replyPending=!matchesLargeTurn(turn,stored) && (!afterEdit || !legacy);
+  turn.items=stored?.items || [];
+  if(turn.status!=='failed' || turn.error || !stored?.error || stored.error.willRetry ||
+      (stored.status?.type||stored.status)!=='failed')return;
+  // Legacy bridges omit the shape proof. Check the visible replies instead.
+  if(legacy ? afterEdit || !prior || !missingReply(prior.items,turn.items,true) : !turn.replyPending){
+    turn.error=stored.error;
+  }
+}
+
 export function applyNativeEvent(state,method,params) {
   const task=taskEvent(state,method,params);
   if(task!==undefined) {
     if(task && method==='serverRequest/resolved') cacheRequestStateSignature(state,JSON.stringify(state.requests));
     return task;
   }
-  if(method==='error'&&!params.willRetry&&state.compaction?.status==='inProgress')state.compaction={status:'failed'};
   if(method==='thread/settings/updated') {state.latestThreadSettings={...params.threadSettings};state.latestModel=params.threadSettings?.model;return true;}
   if(method==='thread/status/changed') {state.threadRuntimeStatus=params.status;return true;}
   if(method==='error') {
-    const turnId=params.turnId||params.turn?.id;
-    const turn=(turnId&&state.turns.find(row=>row.turnId===turnId))||state.turns.at(-1);
+    const turnId=params.turnId||params.turn?.id||params.turn?.turnId;
+    const latest=state.turns.at(-1);
+    const turn=turnId?state.turns.find(row=>row.turnId===turnId):latest;
+    if(turn && params.turn && !sameAttempt(turn,params.turn))return false;
+    const compact=state.compaction;
+    const failedCompact=!params.willRetry && compact?.status==='inProgress' &&
+      (!turnId || (compact.turnId ? compact.turnId===turnId : turn===latest && !!turn));
+    if(failedCompact)state.compaction={...compact,status:'failed'};
+    // Only an unscoped error can fall back to the tip. Its explicit target
+    // may have left the window, even while its compaction is still pending.
+    if(turnId && !turn)return failedCompact;
+    // A retry or terminal error can arrive while the owner history is in flight.
+    state.timelineEpoch=(state.timelineEpoch||0)+1;
+    if(turn)turn.activityEpoch=state.timelineEpoch;
     const err=params.error&&typeof params.error==='object'?params.error:{message:String(params.message||params.error||'error')};
     if(params.willRetry===true) {
       const retryError={...err,willRetry:true};
-      state.liveError=retryError;
+      if(turn===latest)state.liveError=retryError;
       if(turn)turn.liveError=retryError;
     } else {
-      state.liveError=null;
+      if(turn===latest)state.liveError=null;
       if(turn) {
         delete turn.liveError;
         turn.error={...err,willRetry:false};
@@ -79,34 +181,68 @@ export function applyNativeEvent(state,method,params) {
   const turnId=params.turnId||params.turn?.id;
   if(!turnId)return false;
   let turn=state.turns.find(row=>row.turnId===turnId);
+  // A replay outside the retained window must not be appended as a new tip.
+  if(!turn && params.turn && (state.resuming || state.unconfirmedTail) && state.turns.length &&
+      turnStart(params.turn)<turnStart(state.turns.at(-1)))return false;
   if(method==='turn/started'||method==='turn/completed') {
     const next=normalizeTurn(params.turn);
-    if(method==='turn/started'&&next.turnStartedAtMs===undefined)next.turnStartedAtMs=Date.now();
+    // A newer start owns a fresh row at the same position. A replay from
+    // before it must not reopen or finish that row.
+    if(turn && !sameAttempt(turn,next)){
+      if(turnStart(next)<turnStart(turn))return false;
+      const index=state.turns.indexOf(turn);
+      turn={};
+      state.turns[index]=turn;
+    }
+    if(method==='turn/started' && turn?.ownerEnded)return false;
+    if(method==='turn/completed' && stopAfterCompletion(turn,next) && lostFinalReply(turn,next))return false;
+    if(turn)next.turnStartedAtMs??=turnStart(turn);
+    if(method==='turn/started' && next.turnStartedAtMs===undefined){
+      next.turnStartedAtMs=turn?.turnStartedAtMs??Date.now();
+      next.startEstimated=true;
+    }
+    if(!turn || turn===state.turns.at(-1))state.liveError=null;
     if(method==='turn/completed'){
-      state.liveError=null;
+      if(turn && next.items.some(item=>item.type==='agentMessage' && item.text))delete turn.replyPending;
       if(state.compaction?.status==='inProgress'&&
           (state.compaction.turnId===turnId||next.items.some(item=>item.type==='contextCompaction'))){
         state.compaction={turnId,status:next.status==='completed'?'completed':'failed'};
       }
       if (next.status === 'failed' && !next.error && turn?.error) next.error = turn.error;
-      // Completion notifications can carry only the final assistant message.
-      // Preserve earlier user/tool items while the canonical turn is re-read.
-      if(turn?.items?.length){
-        const items=new Map(turn.items.map(item=>[item.id,item]));
-        for(const item of next.items)items.set(item.id,preserveSummary(items.get(item.id),item));
-        next.items=[...items.values()];
-      }
+      if (next.status === 'completed' && turn && !next.error) delete turn.error;
     }
-    if(turn){delete turn.liveError;Object.assign(turn,next);}else state.turns.push(next);
+    // A repeated start can follow the first delta, and completion can contain
+    // only the final message. Neither notification is a replacement window.
+    if(turn?.items?.length){
+      const [first,second]=method==='turn/started'?[next.items,turn.items]:[turn.items,next.items];
+      const items=new Map(first.map(item=>[item.id,item]));
+      for(const item of second)items.set(item.id,preserveSummary(items.get(item.id),item));
+      next.items=[...items.values()];
+    }
+    if(turn){
+      delete turn.liveError;
+      if(!next.startEstimated)delete turn.startEstimated;
+      Object.assign(turn,next);
+    }else state.turns.push(next);
     state.turns=state.turns.slice(-50);return true;
   }
-  if(!turn){turn={turnId,turnStartedAtMs:Date.now(),status:'inProgress',items:[]};state.turns.push(turn);}
+  // Item notifications can update an attempt, but cannot replace an existing one.
+  if(turn && params.turn && !sameAttempt(turn,params.turn))return false;
+  if(!turn){
+    const start=params.turn ? turnStart(params.turn) : undefined;
+    turn={turnId,turnStartedAtMs:start??Date.now(),status:'inProgress',items:[]};
+    if(start===undefined)turn.startEstimated=true;
+    state.turns.push(turn);
+  }
   if(method==='item/started'||method==='item/completed') {
     if (!params.item?.id) return false;
-    delete turn.liveError;state.liveError=null;
+    delete turn.liveError;
+    if(turn===state.turns.at(-1))state.liveError=null;
     const index=turn.items.findIndex(row=>row.id===params.item.id);
     const next = { ...params.item };
-    if(method==='item/started'&&index>=0&&turn.items[index].status==='completed')return false;
+    if(method==='item/completed' && next.type==='agentMessage' && next.text)delete turn.replyPending;
+    if(method==='item/started'&&index>=0&&(turn.items[index].status==='completed'||
+        (next.type==='agentMessage'&&turn.items[index].text)))return false;
     if(next.type==='plan'||next.type==='agentMessage')next.status=method==='item/completed'?'completed':'inProgress';
     if(next.type==='contextCompaction')state.compaction={turnId,status:next.status||(method==='item/started'?'inProgress':'completed')};
     if(next.type==='collabAgentToolCall')for(const id of Object.keys(next.agentsStates||{}))state.agentUpdates?.delete(id);
@@ -124,7 +260,11 @@ export function applyNativeEvent(state,method,params) {
     if(!type)return false;
     item={id:params.itemId,type,text:'',summary:[],status:'inProgress'};turn.items.push(item);
   }
-  if(method==='item/agentMessage/delta'){delete turn.liveError;state.liveError=null;item.text=(item.text||'')+(params.delta||'');}
+  if(method==='item/agentMessage/delta'){
+    delete turn.liveError;
+    if(turn===state.turns.at(-1))state.liveError=null;
+    item.text=(item.text||'')+(params.delta||'');
+  }
   else if(method==='item/plan/delta'&&item.status!=='completed')item.text=(item.text||'')+(params.delta||'');
   else if(method==='item/reasoning/summaryTextDelta') {
     const index=params.summaryIndex??0;
@@ -178,13 +318,24 @@ export class ModernDesktopClient extends EventEmitter {
   }
   async connect(){
     await this.readEndpoint();
-    const health=await this.http('/health',undefined,{timeoutMs:Math.min(this.timeoutMs,3000),extraTimeoutMs:0});if(!health.ready)throw Error('Codex++ 实时聊天兼容桥尚未就绪');
+    const health=await this.readPoll('/health');
+    if(this.closed)return;
+    if(!health.ready)throw Error('Codex++ 实时聊天兼容桥尚未就绪');
     this.archiveAvailable=health.methods?.includes('thread/archive')===true;
     this.tasksAvailable=health.tasks===true;
     this.statusOnlyAvailable=health.statusOnly===true;
     this.historyEditAvailable=health.methods?.includes('lan/history-edit')===true;
     this.queueResumeAvailable=Array.isArray(health.methods)&&health.methods.includes('thread/queue/start');
-    this.initialized=true;this.closed=false;void this.poll();
+    // Establish the event boundary before any watch can buffer the old bridge
+    // backlog. Those deltas may already be in the last displayed timeline.
+    // Even older helpers return the current cursor when the filter matches no rows.
+    const boundary=await this.readPoll('/events?after='+Number.MAX_SAFE_INTEGER);
+    if(this.closed)return;
+    if(!Number.isSafeInteger(boundary.cursor) || boundary.cursor<0)throw Error('实时桥事件游标无效');
+    this.lastEventSequence=this.cursor=boundary.cursor;
+    this.checkedAt=Date.now();
+    this.initialized=true;
+    this.schedulePoll();
     this.proxyTimer=setInterval(()=>void this.refreshProxyStatus(),1200);
     this.proxyTimer.unref();
   }
@@ -256,6 +407,8 @@ export class ModernDesktopClient extends EventEmitter {
       error.status=response.status;
       error.route=safeRoute;
       error.stage='bridge-http';
+      if (body?.method === 'thread/settings/update' && result?.error?.startsWith?.('桌面操作超时'))
+        error.reason='OUTCOME_UNCONFIRMED';
       throw error;
     }
     return result;
@@ -329,23 +482,45 @@ export class ModernDesktopClient extends EventEmitter {
   }
   applyWatchedEvent(id,state,event){
     const {method,params}=event;
+    if (method==='turn/started' || method==='turn/completed') {
+      const turnId = params.turn?.turnId || params.turn?.id;
+      if (!turnId || (params.turnId && params.turnId!==turnId) ||
+          (params.turn.items != null && !Array.isArray(params.turn.items))) {
+        throw Error('实时轮次通知不完整');
+      }
+    }
     if(method==='lan/refresh'||method==='thread/reverted'){
-      void this.refreshAfterEdit(id).catch(()=>{});
+      // Oversized events also request a refresh, without replacing history.
+      const replaced=method==='thread/reverted'||params.historyReplaced===true;
+      void this.refreshAfterEdit(id,replaced).catch(()=>{
+        if(replaced && this.states.get(id)===state && !state.resuming)this.emit('protocolMismatch',{conversationId:id});
+      });
       return false;
     }
-    if(method==='thread/settings/updated')this.captureSettings(id,params);
+    if(method==='thread/settings/updated'){
+      this.captureSettings(id,params);
+      this.emit('modelSettings',id,state,params);
+    }
     if(method==='thread/queue/changed'){
       void this.refreshQueue(id).catch(()=>{});
       return false;
     }
+    const becameIdle=method==='thread/status/changed' && params.status?.type==='idle' &&
+      state.threadRuntimeStatus?.type!=='idle';
     const applied=applyNativeEvent(state,method,params);
     const latest=state.turns.at(-1);
     if(applied && latest && latest.turnId===(params.turnId||params.turn?.id) &&
-        (method==='turn/started'||method==='turn/completed'||method==='item/started'||method.endsWith('/delta'))){
+        (method==='turn/started'||method==='turn/completed'||method==='item/started'||method==='item/completed'||method.endsWith('/delta'))){
       if(method==='turn/started'||method==='turn/completed')latest.ownerEnded=method==='turn/completed';
-      if(!latest.ownerEnded && ['interrupted','cancelled'].includes(latest.status))latest.status='inProgress';
+      if(method!=='item/completed' && !latest.ownerEnded && ['interrupted','cancelled'].includes(latest.status))latest.status='inProgress';
       latest.activityEpoch=(state.timelineEpoch||0)+1;
       delete latest.confirmStop;
+      delete state.unconfirmedTail;
+    }
+    if(becameIdle && state.unconfirmedTail){
+      // A read started while active cannot certify a later idle window.
+      state.unconfirmedTail={anchor:state.unconfirmedTail.anchor,epoch:state.timelineEpoch};
+      this.confirmMissingTail(id,state);
     }
     if(applied&&this.tasksAvailable&&method==='item/completed'&&params.item?.type==='collabAgentToolCall'){
       void this.readChildren(id,state,false);
@@ -359,7 +534,7 @@ export class ModernDesktopClient extends EventEmitter {
     }
     return applied;
   }
-  async followThread(id){
+  async followThread(id,owner,retained){
     const operation={};
     this.watchOperations.set(id,operation);
     this.wantedWatches.add(id);
@@ -391,16 +566,54 @@ export class ModernDesktopClient extends EventEmitter {
       if(!isCurrent()){await cleanupIfUnwanted();return;}
       this.captureSettings(id,resumed);
       const thread=resumed.thread;
-      if(!thread?.id)throw Error('桌面未确认聊天已加载');
+      if(thread?.id!==id)throw Error('桌面未确认聊天已加载');
       if(['notLoaded','unloaded'].includes(thread.status?.type))throw Error('桌面聊天仍未加载');
       const state={id,cwd:thread.cwd,turns:[],requests:[],ownerPending:true,threadRuntimeStatus:thread.status,latestThreadSettings:this.settings.get(id),latestModel:this.settings.get(id)?.model};
+      // Reopening a watched chat can race events applied during thread/read.
+      // Keep only this subscription's timeline, never its previous permissions.
+      const current=this.states.get(id);
+      const previous=current || (retained?.id===id && (retained.replacementPending || retained.canonicalWindow ||
+        (retained.ownerPending && retained.turns?.length)) ? retained : null);
+      if(previous){
+        // A new transport owns no requests or controls from the old one.
+        // Its event handlers mutate turns, so the bridge's snapshot must stay independent.
+        state.turns=current ? previous.turns : structuredClone(previous.turns);
+        state.timelineEpoch=previous.timelineEpoch;
+        state.canonicalWindow=previous.canonicalWindow;
+        state.historyReplaced=previous.historyReplaced;
+        state.editEpoch=previous.editEpoch;
+        state.replacementPending=previous.replacementPending;
+        if(previous.unconfirmedTail){
+          // Carry the read-only boundary, not the old watch's timer or retry flags.
+          state.unconfirmedTail={anchor:previous.unconfirmedTail.anchor,epoch:state.timelineEpoch};
+        }
+        if(!current || current.resuming || current.unconfirmedTail){
+          state.resuming=true;
+          state.resumeEpoch=previous.resumeEpoch ?? previous.timelineEpoch ?? 0;
+          const tip=previous.turns.at(-1);
+          const reply=tip?.items?.findLast(item=>item.type==='agentMessage' && item.text);
+          if(reply)state.resumeReply=previous.resumeReply ?? {turnId:tip.turnId,id:reply.id,length:reply.text.length};
+        }
+      }
       state.accessMode=resumed.accessMode;
       this.states.set(id,state);
       this.initializing.delete(id);
       const pending=this.pendingEvents.get(id)||[];
       this.pendingEvents.delete(id);
-      for(const event of pending)this.applyWatchedEvent(id,state,event);
-      if(this.pendingEventOverflows.delete(id))this.emit('protocolMismatch',{conversationId:id});
+      let repair = this.pendingEventOverflows.delete(id);
+      for (const event of pending) {
+        try { this.applyWatchedEvent(id,state,event); }
+        catch { repair = true; }
+      }
+      if (repair) {
+        this.emit('protocolMismatch',{conversationId:id});
+        return;
+      }
+      // The bridge may display new text while the watch is still read-only.
+      if(state.resuming){
+        this.publish(id);
+        await this.refresh(id);
+      }
     } catch(error) {
       if(!isCurrent()){await cleanupIfUnwanted();return;}
       this.initializing.delete(id);
@@ -408,9 +621,9 @@ export class ModernDesktopClient extends EventEmitter {
       throw error;
     }
     if(!isCurrent())return;
-    this.publish(id);
+    if(this.states.get(id)?.ownerPending)this.publish(id);
     if(this.tasksAvailable)void this.readGoal(id).catch(()=>{});
-    void this.refresh(id).catch(()=>{});
+    if(this.states.get(id)?.ownerPending)void this.refresh(id).catch(()=>{});
   }
   async archiveThread(id){
     this.guard(id);
@@ -427,68 +640,179 @@ export class ModernDesktopClient extends EventEmitter {
   captureSettings(id,response){
     const settings=response.threadSettings||response.settings||{};
     const previous=this.settings.get(id)||{};
-    const model=settings.model||response.model||response.thread?.model;
-    if(model)this.settings.set(id,{...previous,...settings,model,reasoningEffort:settings.reasoningEffort??settings.effort??response.reasoningEffort??response.thread?.reasoningEffort??previous.reasoningEffort,effort:settings.effort??settings.reasoningEffort??response.reasoningEffort??response.thread?.reasoningEffort??previous.effort,serviceTier:settings.serviceTier??response.serviceTier??previous.serviceTier??'default'});
+    const {model,reasoningEffort,serviceTier}=observedModel(response);
+    if(model)this.settings.set(id,{...previous,...settings,model,
+      reasoningEffort:reasoningEffort??previous.reasoningEffort,effort:settings.effort??reasoningEffort??previous.effort,
+      serviceTier:serviceTier??previous.serviceTier??'default'});
   }
   async refreshCompletedTurn(id,turnId){
     const state=this.states.get(id);
+    const turn=state?.turns.find(row=>row.turnId===turnId);
+    if(!turn)return;
+    const epoch=state.timelineEpoch, edit=state.editEpoch;
     const result=await this.rpc('thread/turns/list',{threadId:id,limit:1,sortDirection:'desc',itemsView:'full'});
     let latest=result.data?.[0];
-    if(latest?.id!==turnId)return;
+    if(latest?.id!==turnId || normalizeTurn(latest).status!==turn.status || !sameAttempt(turn,latest))return;
     if(latest.localItems && this.historyReader?.rawTurns){
-      [latest]=await this.historyReader.rawTurns(id,1);
+      const [stored]=await this.historyReader.rawTurns(id,1);
+      if(!stored || !sameAttempt(latest,stored) || !sameAttempt(turn,stored) ||
+          (latest.itemCount!==undefined && !matchesLargeTurn(latest,stored)))return;
+      latest=latest.error?{...stored,error:latest.error}:stored;
     }
-    if(this.states.get(id)!==state || latest?.id!==turnId || !latest.items?.length)return;
-    const turn=state.turns.find(row=>row.turnId===turnId);
-    if(!turn || normalizeTurn(latest).status!==turn.status)return;
-    if (latest.error) turn.error = latest.error;
+    if(this.states.get(id)!==state || state.timelineEpoch!==epoch || state.editEpoch!==edit ||
+        !state.turns.includes(turn) || latest?.id!==turnId || !latest.items?.length ||
+        normalizeTurn(latest).status!==turn.status || missingReply(turn.items,latest.items,true))return;
+    if (turn.status === 'failed' && !turn.error && latest.error && !latest.error.willRetry) turn.error = latest.error;
     const streamed=new Map(turn.items.map(item=>[item.id,item]));
     turn.items=latest.items.map(item=>preserveSummary(streamed.get(item.id),item));
     this.publish(id);
   }
-  async refresh(id){
+  confirmMissingTail(id,state){
+    const pending=state.unconfirmedTail;
+    if(pending.scheduled || (pending.checkedActive && state.threadRuntimeStatus?.type!=='idle'))return;
+    pending.scheduled=true;
+    setTimeout(async()=>{
+      if(this.states.get(id)!==state || state.unconfirmedTail!==pending)return;
+      await this.loads.get(id)?.catch(()=>{});
+      if(this.closed || this.states.get(id)!==state || state.unconfirmedTail!==pending)return;
+      pending.scheduled=false;
+      if(state.threadRuntimeStatus?.type!=='idle')pending.checkedActive=true;
+      try {
+        await this.refresh(id,pending);
+      } catch (error) {
+        if(this.closed || this.states.get(id)!==state || state.unconfirmedTail!==pending)return;
+        // A quiet chat may have no further events to wake a failed read.
+        // Retry once, then let the bridge repair only this subscription.
+        if(pending.retried || (error.status>=400 && error.status<500)){
+          this.emit('protocolMismatch',{conversationId:id});
+          return;
+        }
+        pending.retried=true;
+        pending.checkedActive=false;
+        this.confirmMissingTail(id,state);
+      }
+    },3000).unref();
+  }
+  async refresh(id,confirmation){
     const state=this.states.get(id);
     if(!state)return;
     if(this.loads.has(id)&&this.loadStates.get(id)===state)return this.loads.get(id);
     let operation;
     operation=(async()=>{
-      const epoch=state.timelineEpoch;
-      const initial=new Set(state.turns.map(turn=>turn.turnId));
+      const afterEdit=state.replacementPending===true;
+      const epoch=afterEdit ? state.timelineEpoch : state.resumeEpoch ?? state.timelineEpoch;
+      const edit=state.editEpoch;
+      const initial=new Map(state.turns.map(turn=>[turn.turnId,turn]));
       let result;
       try{result=await this.rpc('thread/turns/list',{threadId:id,limit:50,sortDirection:'desc',itemsView:'full'});}
       catch(error){if(!/not materialized yet.*before first user message/.test(error.message))throw error;result={data:[]};}
-      if(this.states.get(id)!==state)return;
-      const rows=result.data||[];
-      if(rows.some(turn=>turn.localItems)&&this.historyReader?.rawTurns){
-        const saved=await this.historyReader.rawTurns(id,rows.length).catch(()=>[]);
-        if(this.states.get(id)!==state)return;
+      if(this.states.get(id)!==state || edit!==state.editEpoch)return;
+      // The same exchange can deliver a history response and queue its last
+      // delta. Drain that page against the retained prefix before installing it.
+      if(state.resuming && this.pollTimer){
+        if(this.polling)await this.polling;
+        if(this.initialized)await this.poll();
+        if(!this.initialized || this.states.get(id)!==state || edit!==state.editEpoch)return;
+      }
+      const loaded=(result.data||[]).slice().reverse().map(normalizeTurn);
+      if(loaded.some(turn=>turn.localItems)){
+        const saved=await this.historyReader?.rawTurns?.(id,loaded.length).catch(()=>[]) || [];
+        if(this.states.get(id)!==state || edit!==state.editEpoch)return;
         const byId = new Map(saved.map(turn => [turn.id, turn]));
-        for (const turn of rows) if (turn.localItems) {
-          const stored = byId.get(turn.id);
-          turn.items = stored?.items || [];
-          if (stored?.error && turn.status === 'failed') turn.error = stored.error;
+        for (const turn of loaded) if (turn.localItems) {
+          hydrateLocalTurn(turn,byId.get(turn.id),initial.get(turn.turnId),afterEdit);
         }
       }
-      const loaded=rows.slice().reverse().map(normalizeTurn);
-      if(epoch!==state.timelineEpoch){
-        // A slow history reply may predate a new turn or the last streamed plan delta.
+      if(state.turns.length){
         const byId=new Map(loaded.map(row=>[row.turnId,row]));
-        for(const live of state.turns){
+        const tip=loaded.at(-1);
+        const oldTip=tip ? state.turns.findIndex(turn=>turn.turnId===tip.turnId) : -1;
+        // On the first read, buffered notifications can be the entire live
+        // window. They need not share any IDs with the preceding history.
+        const firstWindow=state.ownerPending && !state.canonicalWindow && oldTip<0;
+        const earlierTip=oldTip>=0 && oldTip<state.turns.length-1 && sameAttempt(state.turns[oldTip],tip);
+        const recovering=state.resuming || !!state.unconfirmedTail;
+        // A reused ID can still point to an earlier attempt. With no shared ID,
+        // compare the incoming tip to the oldest retained turn.
+        const boundary=state.turns[oldTip<0 ? 0 : oldTip];
+        const olderWindow=recovering && tip && turnStart(tip)<turnStart(boundary);
+        const lagging=!afterEdit && (!tip || firstWindow || earlierTip || olderWindow);
+        // Earlier turns can still receive tool results. They invalidate an
+        // idle confirmation but cannot establish that the missing tip is live.
+        const tailUpdated=state.turns.at(-1).activityEpoch>(epoch??0);
+        const anchor=state.unconfirmedTail?.anchor;
+        const sameBoundary=anchor && tip ? anchor.turnId===tip.turnId && sameAttempt(anchor,tip) : anchor===tip;
+        const confirmed=confirmation && state.unconfirmedTail===confirmation &&
+          state.threadRuntimeStatus?.type==='idle' && confirmation.epoch===state.timelineEpoch && sameBoundary;
+        if(!lagging || confirmed || tailUpdated)delete state.unconfirmedTail;
+        else if(recovering){
+          if(!state.unconfirmedTail || !sameBoundary){
+            state.unconfirmedTail={anchor:tip && {turnId:tip.turnId,turnStartedAtMs:turnStart(tip)}};
+          }
+          state.unconfirmedTail.epoch=state.timelineEpoch;
+        }
+        for(const [index,live] of state.turns.entries()){
           const saved=byId.get(live.turnId);
+          const newer=live.activityEpoch>(epoch||0) || !initial.has(live.turnId);
           if(!saved){
-            if(!initial.has(live.turnId)||live.activityEpoch>(epoch||0))loaded.push(live);
+            if(newer || (lagging && !confirmed && index>oldTip &&
+                (live.activityEpoch || live.status==='inProgress' || live.status==='completed' || recovering)))loaded.push(live);
             continue;
           }
-          const items=new Map(saved.items.map(item=>[item.id,item]));
-          for(const item of live.items)if(!items.has(item.id)||item.type==='plan'||live.status==='inProgress')items.set(item.id,item);
-          saved.items=[...items.values()];
-          if(live.activityEpoch>(epoch||0)||(saved.status==='inProgress'&&live.status!=='inProgress'))saved.status=live.status;
+          if(!sameAttempt(live,saved)){
+            // Different attempts cannot supply each other's items or outcome.
+            const confirmedTip=confirmed && saved===tip;
+            if(!afterEdit && (newer || (recovering && !confirmedTip)) && turnStart(live)>turnStart(saved)){
+              loaded[loaded.indexOf(saved)]=live;
+            }
+            continue;
+          }
+          if(!afterEdit)saved.turnStartedAtMs??=turnStart(live);
+          const protect=!afterEdit &&
+            (recovering || live.activityEpoch || live.status==='inProgress' || live.status==='completed' || saved.replyPending);
+          const stop=protect && stopAfterCompletion(live,saved);
+          const incomplete=protect && (stop ? lostFinalReply(live,saved) : missingReply(live.items,saved.items,saved.replyPending));
+          if(!newer && !incomplete)continue;
+          if(incomplete){
+            // Appending a missing early message after the final reply would
+            // make it the visible tail. Keep the known live sequence intact.
+            saved.items=live.items;
+          }else{
+            const items=new Map(saved.items.map(item=>[item.id,item]));
+            for(const item of live.items){
+              const stored=items.get(item.id);
+              if(item.type==='agentMessage' && extendsReply(stored,item,live.turnId,state.resumeReply))continue;
+              if(!stored || item.type==='plan' || live.status==='inProgress' || item.type==='agentMessage')items.set(item.id,item);
+            }
+            saved.items=[...items.values()];
+          }
+          saved.activityEpoch=live.activityEpoch;
+          if(newer || (stop && incomplete) || (saved.status==='inProgress'&&live.status!=='inProgress')){
+            // A late read cannot pair the live outcome with a different attempt's error.
+            saved.status=live.status;
+            saved.turnStartedAtMs??=turnStart(live);
+            if(live.error)saved.error=live.error;
+            else delete saved.error;
+            if(live.liveError)saved.liveError=live.liveError;
+            else delete saved.liveError;
+          }
         }
       }
       // A persisted interrupt can briefly precede the next owner event. Confirm
       // once, without delaying a real turn/completed, a failure or an edit.
       const last=loaded.at(-1), prior=state.turns.at(-1);
-      if(last && last.turnId===prior?.turnId){
+      const sameTip=last && prior && last.turnId===prior.turnId && sameAttempt(last,prior) &&
+        (!afterEdit || prior.activityEpoch>(epoch||0));
+      if(last?.replyPending && last.itemCount!==undefined && !(sameTip && prior.replyPending)){
+        // One read-only catch-up per missing tip, never retry a command.
+        setTimeout(async()=>{
+          if(this.states.get(id)!==state)return;
+          await this.loads.get(id)?.catch(()=>{});
+          if(!this.closed && this.states.get(id)===state && state.turns.at(-1)===last && last.replyPending)
+            void this.refresh(id).catch(()=>{});
+        },900).unref();
+      }
+      if(sameTip){
         last.ownerEnded=prior.ownerEnded;
         if(prior.status==='inProgress' && ['interrupted','cancelled'].includes(last.status) &&
             !prior.ownerEnded && !last.error && (!prior.confirmStop||Date.now()<prior.confirmStop)){
@@ -501,7 +825,16 @@ export class ModernDesktopClient extends EventEmitter {
           },2250).unref();
         }
       }
+      if(!sameTip || loaded.at(-1)?.status!=='inProgress')state.liveError=null;
       state.turns=loaded.slice(-50);
+      if(afterEdit){
+        state.historyReplaced=true;
+        delete state.replacementPending;
+      }
+      delete state.resuming;
+      delete state.resumeEpoch;
+      delete state.resumeReply;
+      if(state.unconfirmedTail)this.confirmMissingTail(id,state);
       state.ownerPending=false;
       state.canonicalWindow=true;
       if(this.tasksAvailable){
@@ -520,16 +853,40 @@ export class ModernDesktopClient extends EventEmitter {
     return operation;
   }
   publish(id, urgent = false){
-    const state=this.states.get(id);if(!state||this.closed)return;
+    const state=this.states.get(id);if(!state||state.replacementPending||this.closed)return;
     const revision=(this.revisions.get(id)||0)+1;this.revisions.set(id,revision);
     this.emit('threadState',{conversationId:id,urgent,change:{type:'snapshot',revision,conversationState:state}});
   }
   flush(){if(this.flushTimer)return;this.flushTimer=setTimeout(()=>{this.flushTimer=null;for(const id of this.dirty)this.publish(id);this.dirty.clear();},75);this.flushTimer.unref();}
-  async poll(){
+  async readPoll(route) {
+    try {
+      const result=await this.http(route,undefined,{timeoutMs:Math.min(this.timeoutMs,3000),extraTimeoutMs:0});
+      // An expired heartbeat has no explicit renderer failure reason.
+      if(route!=='/health' || result.ready!==false || result.reason)return result;
+    } catch(error) {
+      const brokenBody=error.stage==='bridge-response' && error.status>=200 && error.status<300;
+      if(error.stage!=='bridge-connect' && !brokenBody && !(error.status>=500 && error.status<600))throw error;
+    }
+    // Only retry this GET, never a whole event batch or a desktop command.
+    await delay(400);
     if(this.closed)return;
+    return this.http(route,undefined,{timeoutMs:Math.min(this.timeoutMs,2000),extraTimeoutMs:0});
+  }
+  poll(){
+    if(this.closed)return;
+    if(!this.polling){
+      clearTimeout(this.pollTimer);
+      this.polling=this.pollOnce().finally(()=>{this.polling=null;});
+    }
+    return this.polling;
+  }
+  async pollOnce(){
     try{
-      const batch=await this.http('/events?after='+this.cursor);this.cursor=batch.cursor;
-      const transitions = new Set(), replies = new Set();
+      const batch=await this.readPoll('/events?after='+this.cursor);
+      if(this.closed)return;
+      if(!Number.isSafeInteger(batch.cursor) || batch.cursor<this.cursor)throw Error('实时桥事件游标无效');
+      this.cursor=batch.cursor;
+      const transitions = new Set(), replies = new Set(), repairs = new Set();
       for(const event of batch.events||[]){
         // The bridge assigns a monotonic sequence to every native event. A
         // repeated page (or a duplicated row in a recovered batch) must not
@@ -540,20 +897,33 @@ export class ModernDesktopClient extends EventEmitter {
           if(sequence<=this.lastEventSequence)continue;
           this.lastEventSequence=sequence;
         }
-        const id=event.params?.threadId,state=this.states.get(id);
+        const id=event?.params?.threadId;
+        if (!id) continue;
+        const state=this.states.get(id);
         if(['thread/status/changed','turn/started','turn/completed'].includes(event.method))this.statusReads.delete(id);
         if(!state){
-          if(id&&(this.initializing.has(id)||this.watching.has(id)))this.bufferPendingEvent(id,event);
+          if(this.initializing.has(id)||this.watching.has(id))this.bufferPendingEvent(id,event);
           continue;
         }
-        if(this.applyWatchedEvent(id,state,event)){
-          const type = event.params.item?.type;
-          if (event.method === 'item/agentMessage/delta') replies.add(id);
-          if (event.method === 'turn/completed' || (event.method === 'item/completed' && type === 'agentMessage') ||
-              (event.method === 'item/started' || event.method === 'item/completed') &&
-              ['commandExecution','fileChange','imageView','contextCompaction'].includes(type)) transitions.add(id);
-          this.dirty.add(id);
+        try {
+          if (!this.applyWatchedEvent(id,state,event)) continue;
+        } catch {
+          // The cursor covers the entire page. Drain other chats and repair only this watch.
+          repairs.add(id);
+          continue;
         }
+        const type = event.params.item?.type;
+        if (event.method === 'item/agentMessage/delta') replies.add(id);
+        if (event.method === 'turn/completed' || (event.method === 'item/completed' && type === 'agentMessage') ||
+            (event.method === 'item/started' || event.method === 'item/completed') &&
+            ['commandExecution','fileChange','imageView','contextCompaction'].includes(type)) transitions.add(id);
+        this.dirty.add(id);
+      }
+      for (const id of repairs) {
+        this.dirty.delete(id);
+        replies.delete(id);
+        transitions.delete(id);
+        this.emit('protocolMismatch',{conversationId:id});
       }
       // A native poll already batches tokens. Leave the final pacing to the phone stream.
       for (const id of replies) {
@@ -567,7 +937,10 @@ export class ModernDesktopClient extends EventEmitter {
       }
       if (this.dirty.size) this.flush();
       if(batch.gap||!this.checkedAt||Date.now()-this.checkedAt>5000){
-        this.checkedAt=Date.now();const health=await this.http('/health');if(!health.ready)throw Error('Codex 实时桥已离线');
+        this.checkedAt=Date.now();
+        const health=await this.readPoll('/health');
+        if(this.closed)return;
+        if(!health.ready)throw Error('Codex 实时桥已离线');
         // Repair missed notifications after an interrupted page/RPC connection.
         const changed=(this.tasksAvailable===true)!==(health.tasks===true);
         this.tasksAvailable=health.tasks===true;
@@ -581,14 +954,18 @@ export class ModernDesktopClient extends EventEmitter {
         void this.http('/usage-metrics').then(res=>{if(Array.isArray(res?.requestLogs))this.requestLogs=res.requestLogs;}).catch(()=>{});
       }
     }catch(error){if(!this.closed){this.statusReads.clear();this.initialized=false;this.emit('transportError',error);this.emit('disconnected');}return;}
+    this.schedulePoll();
+  }
+  schedulePoll(){
     const active = [...this.states.values()].some(state => state.turns.at(-1)?.status === 'inProgress');
     this.pollTimer=setTimeout(()=>void this.poll(),active ? 60 : 180);this.pollTimer.unref();
   }
   // Readiness is published from thread/read; history remains pending until
   // the canonical turn window is loaded independently.
   async loadHistory(id){
-    if(!this.states.has(id))throw Error('桌面未加载此会话');
-    await this.refresh(id);
+    const state=this.states.get(id);
+    if(!state)throw Error('桌面未加载此会话');
+    if(state.ownerPending || !state.canonicalWindow)await this.refresh(id);
     return {loaded:true};
   }
   async readModelSettings(id){return this.settings.get(id)||{};}
@@ -612,12 +989,46 @@ export class ModernDesktopClient extends EventEmitter {
   }
   async updateModelSettings(id,model,effort,{serviceTier}={}){
     this.guard(id);
-    await this.rpc('thread/settings/update',{threadId:id,model,effort,...serviceTier===undefined?{}:{serviceTier:serviceTier==='default'?null:serviceTier}});
-    // Re-read the desktop's effective settings; do not fabricate an applied ack.
-    const resumed=await this.rpc('thread/read',{threadId:id,includeTurns:false});this.captureSettings(id,resumed);
-    const actual=this.settings.get(id);const state=this.states.get(id);
-    if(state){state.latestThreadSettings=actual;state.latestModel=actual?.model;this.publish(id);}
-    return{applied:actual?.model===model&&actual?.reasoningEffort===effort};
+    const state=this.states.get(id);
+    if(!state)throw Error('桌面未加载此会话');
+    const current=()=>!this.closed && this.states.get(id)===state;
+    const matches=actual=>actual.model===model && actual.reasoningEffort===effort &&
+      (serviceTier===undefined || actual.serviceTier===serviceTier);
+    // A notification can arrive before the RPC reply, or while thread/read is stalled.
+    // Only fields from one fresh observation count, never inherited cache values.
+    const confirmed=Promise.withResolvers();
+    let notification, timer;
+    const observe=(threadId,source,params)=>{
+      if(threadId!==id || source!==state || params.threadId!==id)return;
+      notification=observedModel(params);
+      if(matches(notification))confirmed.resolve();
+    };
+    this.on('modelSettings',observe);
+    try {
+      await this.rpc('thread/settings/update',{threadId:id,model,effort,...serviceTier===undefined?{}:{serviceTier:serviceTier==='default'?null:serviceTier}});
+      if(!current())return {applied:false};
+      if(!notification || !matches(notification)){
+        const before=notification;
+        const read=this.rpc('thread/read',{threadId:id,includeTurns:false}).catch(()=>null);
+        const response=await Promise.race([read,confirmed.promise]);
+        if(!current())return {applied:false};
+        if(response?.thread?.id===id && before===notification && matches(observedModel(response))){
+          this.captureSettings(id,response);
+          notification=observedModel(response);
+        }
+        if(!notification || !matches(notification)){
+          await Promise.race([confirmed.promise,new Promise(resolve=>{timer=setTimeout(resolve,1000);})]);
+        }
+      }
+      if(!current() || !notification || !matches(notification))return {applied:false};
+      state.latestThreadSettings=this.settings.get(id);
+      state.latestModel=state.latestThreadSettings.model;
+      this.publish(id,true);
+      return {applied:true,verifiedSettings:state.latestThreadSettings};
+    } finally {
+      clearTimeout(timer);
+      this.off('modelSettings',observe);
+    }
   }
   async readChildren(id,state,restore){
     if(!this.historyReader?.childSummary)return;
@@ -716,11 +1127,26 @@ export class ModernDesktopClient extends EventEmitter {
     }
     return this.rpc('turn/start',params);
   }
-  async refreshAfterEdit(id) {
+  async refreshAfterEdit(id,replaced=true) {
     // A read started before a history replacement can still be in flight.
+    const state=this.states.get(id);
+    if(!state)return false;
+    if(replaced){
+      state.editEpoch=(state.editEpoch||0)+1;
+      state.replacementPending=true;
+      // The bridge holds the last published snapshot. Start incoming events
+      // on a fresh timeline so reused IDs cannot append to pre-edit text.
+      state.turns=[];
+      delete state.resumeReply;
+      delete state.unconfirmedTail;
+      this.emit('historyReplacing',{conversationId:id,editEpoch:state.editEpoch});
+    }
     const pending = this.loads.get(id);
     if (pending) await pending.catch(() => {});
-    if (!this.closed && this.states.has(id)) await this.refresh(id);
+    if (this.closed || this.states.get(id)!==state) return false;
+    const edit = state.editEpoch;
+    await this.refresh(id);
+    return !this.closed && this.states.get(id)===state && state.editEpoch===edit;
   }
   async editHistory(id, {turnId, messageId, latestTurnId, text}) {
     this.guard(id);
@@ -748,7 +1174,13 @@ export class ModernDesktopClient extends EventEmitter {
     if(additions.length!==1)throw Error('队列已变化，请刷新后重试');
     const row=additions[0],attachments=row.attachments||[];
     const text=row.context?.prompt??row.prompt??row.text??'';
-    await this.rpc('thread/queue/add',{threadId:id,clientUserMessageId:row.id,input:attachmentInput(text,attachments)});await this.refreshQueue(id);
+    await this.rpc('thread/queue/add',{threadId:id,clientUserMessageId:row.id,input:attachmentInput(text,attachments)});
+    return this.refreshAfterQueueWrite(id);
+  }
+  async refreshAfterQueueWrite(id){
+    // The owner already confirmed the mutation. Never report a failed read as a failed write.
+    try { return await this.refreshQueue(id); }
+    catch { return {queueRefreshPending:true}; }
   }
   async removeQueuedMessage(id,messageId){this.guard(id);await this.rpc('thread/queue/delete',{threadId:id,queuedSubmissionId:messageId});await this.refreshQueue(id);}
   async editQueuedMessage(id,messageId,text){
@@ -756,17 +1188,21 @@ export class ModernDesktopClient extends EventEmitter {
     const current=await this.refreshQueue(id),index=current.findIndex(row=>row.id===messageId);
     if(index<0)throw Error('排队消息已变化，请刷新');
     const tail=current.slice(index);
-    for(let i=tail.length-1;i>=0;i--)await this.rpc('thread/queue/delete',{threadId:id,queuedSubmissionId:tail[i].id});
-    for(let i=0;i<tail.length;i++){
-      const item=tail[i];
+    // Validate the entire replacement before the first destructive request.
+    const replacements=tail.map((item,i)=>{
       let nextInput=item.input;
       if(i===0){
         const preserved=(Array.isArray(item.input)?item.input:[]).filter(part=>part&&part.type!=='text');
         nextInput=[{type:'text',text},...preserved];
       }
-      await this.rpc('thread/queue/add',{threadId:id,clientUserMessageId:item.clientUserMessageId||item.id,input:Array.isArray(nextInput)&&nextInput.length?nextInput:attachmentInput(i===0?text:item.prompt,[])});
-    }
-    return this.refreshQueue(id);
+      const params={threadId:id,clientUserMessageId:item.clientUserMessageId||item.id,input:Array.isArray(nextInput)&&nextInput.length?nextInput:attachmentInput(item.prompt,[])};
+      if(Buffer.byteLength(JSON.stringify({method:'thread/queue/add',params}))>bridgeRequestBytes)
+        throw Error('排队消息请求过大，未修改队列，请改用文本附件');
+      return params;
+    });
+    for(let i=tail.length-1;i>=0;i--)await this.rpc('thread/queue/delete',{threadId:id,queuedSubmissionId:tail[i].id});
+    for(const params of replacements)await this.rpc('thread/queue/add',params);
+    return this.refreshAfterQueueWrite(id);
   }
   async continueTurn(id,turnId){
     this.guard(id);

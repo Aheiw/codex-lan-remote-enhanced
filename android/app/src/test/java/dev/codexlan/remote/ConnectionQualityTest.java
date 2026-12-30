@@ -51,6 +51,18 @@ public class ConnectionQualityTest {
         assertEquals("<1 B/s · 刚刚", quality.snapshot(true).download());
     }
 
+    @Test public void transferRatesRoundHalfUpAfterChoosingTheUnit() {
+        quality.transfer(true, 21 * 1024, 0, 20_000_000_000L, 0);
+        quality.transfer(false, 201 * 1024 * 1024, 0, 200_000_000_000L, 0);
+        assertEquals("1.1 KiB/s · 刚刚", quality.snapshot(true).upload());
+        assertEquals("1.01 MiB/s · 刚刚", quality.snapshot(true).download());
+
+        quality.transfer(true, 1023, 0, 1_000_000_000L, 0);
+        quality.transfer(false, 1024 * 1024 - 1, 0, 1_000_000_000L, 0);
+        assertEquals("1023 B/s · 刚刚", quality.snapshot(true).upload());
+        assertEquals("1024.0 KiB/s · 刚刚", quality.snapshot(true).download());
+    }
+
     @Test public void invalidMeasurementsCannotCreateOrReplaceACompletedTransfer() {
         quality.transfer(false, 10, -1, 1, 0);
         quality.transfer(false, 10, 10, 1, 0);

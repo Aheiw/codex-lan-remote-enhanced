@@ -9,6 +9,8 @@ import android.widget.*;
 import org.json.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.util.concurrent.*;
 
 /** Lazy native previews; file traffic has its own pool and cancellation channel. */
@@ -16,6 +18,7 @@ final class ChatFiles {
     private static final int HTML_PREVIEW_LIMIT=8*1024*1024;
     private static final java.util.regex.Pattern UNSAFE_NAME = java.util.regex.Pattern.compile("[^\\p{L}\\p{N}._ -]");
     private final Activity activity;
+    private final UiKit kit;
     private final android.util.LruCache<String, Bitmap> sentThumbnails = new android.util.LruCache<>(48);
     void rememberThumbnail(String uploadId, Bitmap thumbnail) {
         sentThumbnails.put(uploadId, thumbnail);
@@ -30,6 +33,7 @@ final class ChatFiles {
         boolean running;
         volatile int generation;
         final TransferActions.Retry retry=new TransferActions.Retry();
+        final DownloadDialogs dialogs = new DownloadDialogs();
         final CompletableFuture<File> result=new CompletableFuture<>();
         final RemoteApi original;
         final String chat,job,key;
@@ -63,10 +67,12 @@ final class ChatFiles {
             notice.pause(!notice.paused);
             persist();
             if(notice.paused)interrupt();else start();
+            dialogs.refresh();
         }
         void cancel(){
             if(canceled||result.isDone()||closed)return;
             canceled=true;
+            dialogs.close();
             queue.edit().remove(job).apply();
             notice.finish("取消");
             interrupt();
@@ -97,7 +103,12 @@ final class ChatFiles {
             running=false;channel=null;
             if(canceled){finish(null,new InterruptedIOException());return;}
             if(file!=null){finish(file,null);return;}
-            if(attempt!=generation){start();return;}
+            if (attempt != generation) {
+                // A read already in flight can report its last bytes after the pause.
+                if (notice.paused) dialogs.refresh();
+                else start();
+                return;
+            }
             if(ReconnectPolicy.transportFailed(failure) && !(failure instanceof FileNotFoundException)
                 && (++retries<=6||failure instanceof java.net.SocketException||failure instanceof java.net.UnknownHostException
                     ||failure instanceof java.net.SocketTimeoutException)){
@@ -108,6 +119,7 @@ final class ChatFiles {
             finish(null,failure);
         }
         void finish(File file,Exception failure){
+            dialogs.close();
             loading.remove(key,this);
             queue.edit().remove(job).apply();
             Object source=file!=null&&file.getName().matches("(?i).*\\.html?$")
@@ -135,9 +147,7 @@ final class ChatFiles {
                     ()->closed||canceled||notice.paused,this);
             }else api.downloadTo(temporary,chat,ref.optString("id"),false,this,ref.optBoolean("computer")?"&computer=1":"");
             if(canceled||closed)throw new InterruptedIOException();
-            if(!temporary.renameTo(local))throw new FileNotFoundException("保存预览失败");
-            trimCache(root,local);
-            return local;
+            return publishPreview(temporary, local, -1);
         }
         volatile long received;
         volatile long total = -1;
@@ -182,14 +192,14 @@ final class ChatFiles {
             }catch(Exception invalid){queue.edit().remove(entry.getKey()).apply();}
         }
     }
-    ChatFiles(Activity activity){this.activity=activity;}
+    ChatFiles(UiKit kit){this.kit=kit;this.activity=kit.activity;}
     private int dp(int value){return Math.round(value*activity.getResources().getDisplayMetrics().density);}
     private TextView label(String value,int size){TextView text=new TextView(activity);text.setText(value);text.setTextSize(size);text.setTextColor(UiPalette.of(activity).foreground);return text;}
     private void ui(Runnable runnable){activity.runOnUiThread(()->{if(!closed&&!activity.isDestroyed())runnable.run();});}
     private void error(Throwable error){ui(()->Toast.makeText(activity,error.getCause()!=null?error.getCause().getMessage():error.getMessage(),Toast.LENGTH_LONG).show());}
     private void showFolder(JSONObject file) {
         String path = file.optString("path");
-        new AlertDialog.Builder(activity)
+        kit.showChatDialog(new AlertDialog.Builder(activity)
             .setTitle(file.optString("name", "电脑文件夹"))
             .setMessage(path)
             .setPositiveButton("关闭", null)
@@ -197,7 +207,7 @@ final class ChatFiles {
                 ClipboardManager clipboard = activity.getSystemService(ClipboardManager.class);
                 clipboard.setPrimaryClip(ClipData.newPlainText("电脑文件夹", path));
                 if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(activity, "路径已复制", Toast.LENGTH_SHORT).show();
-            }).show();
+            }));
     }
     void downloadSelection(RemoteApi api,String chat,java.util.Collection<JSONObject> rows){
         if(rows.size()==1&&!rows.iterator().next().optBoolean("directory")){
@@ -219,17 +229,87 @@ final class ChatFiles {
             boolean showPreview = progress.isShowing();
             progress.dismiss();
             if(transfer.canceled)return;
-            if (failure != null) new AlertDialog.Builder(activity).setTitle("下载失败")
+            if (failure != null) kit.showChatDialog(new AlertDialog.Builder(activity).setTitle("下载失败")
                 .setMessage(failure.getCause()==null?"连接已中断":failure.getCause().getMessage())
-                .setPositiveButton("重试",(d,w)->openLink(api,chat,ref)).setNegativeButton("关闭",null).show();
+                .setPositiveButton("重试",(d,w)->openLink(api,chat,ref)).setNegativeButton("关闭",null));
             else if(showPreview&&ref.has("selection"))save(local);
             else if (showPreview) preview(local, ref,api,chat);
             else Toast.makeText(activity, "已缓存，再次点击链接即可打开", Toast.LENGTH_SHORT).show();
         }));
     }
 
+    // Main thread only. Opening the same file twice shares one transfer, but each dialog has its own timer.
+    static final class DownloadDialogs {
+        interface Tick extends Runnable {
+            void stop();
+        }
+
+        private final java.util.ArrayList<Tick> timers = new java.util.ArrayList<>(1);
+        private boolean closed;
+
+        void show(Tick tick) {
+            if (closed || timers.contains(tick)) return;
+            timers.add(tick);
+            tick.run();
+        }
+
+        void refresh() {
+            for (Tick tick : timers) {
+                tick.stop();
+                tick.run();
+            }
+        }
+
+        void dismiss(Tick tick) {
+            if (timers.remove(tick)) tick.stop();
+        }
+
+        void close() {
+            closed = true;
+            for (Tick tick : timers) tick.stop();
+            timers.clear();
+        }
+    }
+
+    // Each dialog owns its formatted sizes. A folder transfer can change totals between entries.
+    static final class DownloadDisplay {
+        private final java.util.function.LongFunction<String> formatSize;
+        private long bytes = -1, total = -1;
+        private String label, receivedSize, totalSize;
+        private boolean paused;
+        int progress;
+        String percent, detail;
+
+        DownloadDisplay(java.util.function.LongFunction<String> formatSize) {
+            this.formatSize = formatSize;
+        }
+
+        boolean update(long bytes, long total, String label, boolean paused) {
+            if (bytes == this.bytes && total == this.total && paused == this.paused && label.equals(this.label)) {
+                return false;
+            }
+            if (total > 0 && total != this.total) totalSize = formatSize.apply(total);
+            if (bytes != this.bytes) receivedSize = null;
+            if (receivedSize == null && (bytes > 0 || total > 0)) receivedSize = formatSize.apply(bytes);
+            if (total > 0) {
+                int next = (int) Math.min(1000, bytes * 1000.0 / total);
+                if (this.total <= 0 || next / 10 != progress / 10) percent = (next / 10) + "%";
+                progress = next;
+                detail = receivedSize + " / " + totalSize + "\n" + label;
+            } else {
+                progress = 0;
+                percent = "";
+                detail = bytes > 0 ? "已下载 " + receivedSize : label;
+            }
+            this.bytes = bytes;
+            this.total = total;
+            this.label = label;
+            this.paused = paused;
+            return true;
+        }
+    }
+
     private Dialog fileDialog(String name, Transfer transfer, File apk) {
-        UiKit kit = new UiKit(activity, UiPalette.of(activity));
         Dialog dialog = new Dialog(activity);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         ScrollView panel = new ScrollView(activity);
@@ -269,32 +349,35 @@ final class ChatFiles {
             size.setPadding(0, dp(9), 0, dp(6));
             card.addView(size);
             Button toggle=kit.secondaryButton(transfer.notice.paused?"继续":"暂停");
-            Runnable tick = new Runnable() {
+            DownloadDisplay display = new DownloadDisplay(this::formatSize);
+            DownloadDialogs.Tick tick = new DownloadDialogs.Tick() {
+                @Override public void stop() { bar.removeCallbacks(this); }
+
                 @Override public void run() {
-                    if (!dialog.isShowing()) return;
+                    if (transfer.dialogs.closed || !dialog.isShowing()) return;
                     long bytes = transfer.received;
                     long total = transfer.total;
-                    boolean waiting=transfer.notice.label.startsWith("等待网络");
-                    bar.setIndeterminate(total <= 0&&!transfer.notice.paused&&!waiting);
-                    title.setText(transfer.notice.paused?"已暂停":waiting?"等待网络恢复":"正在下载文件");
-                    toggle.setText(transfer.notice.paused?"继续":"暂停");
-                    if (total > 0) {
-                        int value = (int) Math.min(1000, bytes * 1000.0 / total);
-                        bar.setProgress(value);
-                        percent.setText((value / 10) + "%");
-                        size.setText(formatSize(bytes) + " / " + formatSize(total)+"\n"+transfer.notice.label);
-                    } else if (bytes > 0) {
-                        size.setText("已下载 " + formatSize(bytes));
-                    } else size.setText(transfer.notice.label);
-                    bar.postDelayed(this, 120);
+                    String label = transfer.notice.label;
+                    boolean paused = transfer.notice.paused;
+                    if (display.update(bytes, total, label, paused)) {
+                        boolean waiting = label.startsWith("等待网络");
+                        boolean busy = total <= 0 && !paused && !waiting;
+                        if (bar.isIndeterminate() != busy) bar.setIndeterminate(busy);
+                        if (!busy && bar.getProgress() != display.progress) bar.setProgress(display.progress);
+                        UiKit.setPlainText(title, paused ? "已暂停" : waiting ? "等待网络恢复" : "正在下载文件");
+                        UiKit.setPlainText(toggle, paused ? "继续" : "暂停");
+                        UiKit.setPlainText(percent, display.percent);
+                        UiKit.setPlainText(size, display.detail);
+                    }
+                    if (!paused) bar.postDelayed(this, 120);
                 }
             };
-            dialog.setOnShowListener(ignored -> tick.run());
-            dialog.setOnDismissListener(ignored -> bar.removeCallbacks(tick));
+            dialog.setOnShowListener(ignored -> transfer.dialogs.show(tick));
+            dialog.setOnDismissListener(ignored -> transfer.dialogs.dismiss(tick));
             Button background = kit.secondaryButton("后台下载");
             background.setOnClickListener(v -> dialog.dismiss());
             card.addView(background);
-            toggle.setOnClickListener(v->{transfer.notice.toggle.run();toggle.setText(transfer.notice.paused?"继续":"暂停");});
+            toggle.setOnClickListener(v -> transfer.notice.toggle.run());
             card.addView(toggle);
             Button cancel=kit.secondaryButton("取消下载");
             cancel.setOnClickListener(v->{transfer.notice.cancel.run();dialog.dismiss();});
@@ -612,21 +695,151 @@ final class ChatFiles {
         task.start();
         return task;
     }
-    private static void trimCache(File root,File local){
-        File[] old=root.listFiles((dir,entry)->!entry.endsWith(".tmp"));
-        if(old==null)return;
-        java.util.Arrays.sort(old,java.util.Comparator.comparingLong(File::lastModified).reversed());
-        long total=0;
-        for(int i=0;i<old.length;i++){
-            total+=old[i].length();
-            if(!old[i].equals(local)&&(i>=48||total>96L*1024*1024))old[i].delete();
+    private static final int PREVIEW_CACHE_LIMIT = 48;
+    private static final long PREVIEW_CACHE_BYTES = 96L * 1024 * 1024;
+    private static final Object PREVIEW_LOCK = new Object();
+    private static final java.util.regex.Pattern PREVIEW_PREFIX = java.util.regex.Pattern.compile("^[a-f0-9]{64}-");
+    // A copy can outlive its activity. Two saves of the same file each own one entry.
+    private static final CopyOnWriteArrayList<String> ACTIVE_SAVES = new CopyOnWriteArrayList<>();
+    // Only writePreview creates unique, read-only files. Downloads and drafts can replace a path.
+    private final java.util.LinkedHashMap<String, CacheFile> generatedPreviews = new java.util.LinkedHashMap<>();
+
+    private static final class CacheFile {
+        final String name;
+        final long modified;
+        final long size;
+
+        CacheFile(String name, long modified, long size) {
+            this.name = name;
+            this.modified = modified;
+            this.size = size;
+        }
+    }
+
+    private SharedPreferences exportPreferences() {
+        return activity.getSharedPreferences("previewExport", Context.MODE_PRIVATE);
+    }
+
+    private boolean saving(String name) {
+        // The UI can move protection from a generated file to the picker, then to a copy
+        // while cleanup reads the preference. Check the in-memory owners on both sides.
+        if (ACTIVE_SAVES.contains(name)) return true;
+        return name.equals(exportPreferences().getString("file", "")) || ACTIVE_SAVES.contains(name);
+    }
+
+    // A completed attachment can itself have the .tmp extension.
+    private static String[] previewNames(File root) {
+        return root.list((dir, name) -> !name.endsWith(".tmp") || PREVIEW_PREFIX.matcher(name).find());
+    }
+
+    // Publish completed files and trim on workers. Keep the actual transfer outside the lock.
+    File publishPreview(File temporary, File local, long generatedBytes) throws FileNotFoundException {
+        synchronized (PREVIEW_LOCK) {
+            File root = local.getParentFile();
+            if (generatedBytes < 0 && saving(local.getName())) {
+                // A fresh download must not replace the bytes selected in the document picker.
+                String name = PREVIEW_PREFIX.matcher(local.getName()).replaceFirst("");
+                local = new File(root, previewName(java.util.UUID.randomUUID().toString(), name));
+            }
+            // A long download can finish after Android has removed the cache directory.
+            if (!temporary.renameTo(local)) {
+                if (!root.mkdirs() && !root.isDirectory()) throw new FileNotFoundException("无法建立预览缓存");
+                if (!temporary.renameTo(local)) throw new FileNotFoundException("保存预览失败");
+            }
+            if (generatedBytes >= 0) {
+                String name = local.getName();
+                generatedPreviews.put(name, new CacheFile(name, local.lastModified(), generatedBytes));
+            }
+            trimCache(root, local);
+            if (generatedPreviews.size() > PREVIEW_CACHE_LIMIT) {
+                generatedPreviews.remove(generatedPreviews.keySet().iterator().next());
+            }
+            return local;
+        }
+    }
+
+    int clearPreviewCache() {
+        synchronized (PREVIEW_LOCK) {
+            File root = new File(activity.getCacheDir(), "previews");
+            String[] names = previewNames(root);
+            int count = 0;
+            if (names != null) {
+                for (String name : names) {
+                    if (saving(name)) continue;
+                    File file = new File(root, name);
+                    if ((generatedPreviews.containsKey(name) || file.isFile()) && file.delete()) count++;
+                }
+            }
+            generatedPreviews.clear();
+            return count;
+        }
+    }
+
+    void trimCache(File root, File local) {
+        trimCacheFiles(previewNames(root), local, name -> new File(root, name));
+    }
+
+    void trimCacheFiles(String[] names, File local, java.util.function.Function<String, File> resolve) {
+        if (names == null || names.length == 0) {
+            generatedPreviews.clear();
+            return;
+        }
+        // Resolve paths only for unknown files and eviction candidates.
+        long[] sizes = null;
+        if (names.length <= PREVIEW_CACHE_LIMIT) {
+            sizes = new long[names.length];
+            int reused = 0;
+            long total = 0;
+            for (int i = 0; i < names.length; i++) {
+                CacheFile known = generatedPreviews.get(names[i]);
+                if (known != null) reused++;
+                sizes[i] = known == null ? resolve.apply(names[i]).length() : known.size;
+                total += sizes[i];
+            }
+            if (total <= PREVIEW_CACHE_BYTES) {
+                forgetMissing(names, reused);
+                return;
+            }
+        }
+        CacheFile[] entries = new CacheFile[names.length];
+        int reused = 0;
+        for (int i = 0; i < names.length; i++) {
+            String name = names[i];
+            CacheFile known = generatedPreviews.get(name);
+            if (known != null) {
+                entries[i] = known;
+                reused++;
+            } else {
+                File file = resolve.apply(name);
+                entries[i] = new CacheFile(name, file.lastModified(), sizes == null ? file.length() : sizes[i]);
+            }
+        }
+        forgetMissing(names, reused);
+        java.util.Arrays.sort(entries, java.util.Comparator.comparingLong((CacheFile entry) -> entry.modified).reversed());
+        String current = local == null ? null : local.getName();
+        long total = 0;
+        for (int i = 0; i < entries.length; i++) {
+            CacheFile entry = entries[i];
+            total += entry.size;
+            if (i < PREVIEW_CACHE_LIMIT && total <= PREVIEW_CACHE_BYTES) continue;
+            if (entry.name.equals(current) || saving(entry.name)) continue;
+            File file = resolve.apply(entry.name);
+            if (!generatedPreviews.containsKey(entry.name) && file.isDirectory()) continue;
+            if (file.delete()) generatedPreviews.remove(entry.name);
+        }
+    }
+
+    private void forgetMissing(String[] names, int reused) {
+        // The system or another activity may reclaim files between scans.
+        if (reused < generatedPreviews.size()) {
+            generatedPreviews.keySet().retainAll(java.util.Arrays.asList(names));
         }
     }
     void openCached(File local,JSONArray source){
         if(!local.isFile()){Toast.makeText(activity,"缓存已清理，请重新下载",Toast.LENGTH_SHORT).show();return;}
         if(local.getName().endsWith("-电脑文件.zip"))save(local);
         else try{
-            String name=local.getName().replaceFirst("^[a-f0-9]{64}-","");
+            String name=PREVIEW_PREFIX.matcher(local.getName()).replaceFirst("");
             String type=mime(local);
             String kind=type!=null&&type.startsWith("image/")?"image":type!=null&&type.startsWith("text/")?"text":"file";
             JSONObject ref=new JSONObject().put("name",name).put("kind",kind);
@@ -641,14 +854,19 @@ final class ChatFiles {
     File uploadPreview(File draft,String name){
         return new File(new File(activity.getCacheDir(),"previews"),previewName(draft.getName(),name));
     }
-    void retainSentUpload(File draft,String name){
-        File local=uploadPreview(draft,name);
-        File root=local.getParentFile();
-        root.mkdirs();
-        // The draft is no longer needed after send. Reuse its storage for recent transfers.
-        if(draft.length()<=96L*1024*1024 && draft.renameTo(local)){
-            worker.execute(()->trimCache(root,local));
-        }else draft.delete();
+    void retainSentUpload(File draft, String name) {
+        // A sent draft is no longer needed, even if the activity closes before publication.
+        CompletableFuture.runAsync(() -> {
+            if (draft.length() <= PREVIEW_CACHE_BYTES) {
+                try {
+                    publishPreview(draft, uploadPreview(draft, name), -1);
+                    return;
+                } catch (FileNotFoundException ignored) {
+                    // The recent-transfer cache is optional.
+                }
+            }
+            draft.delete();
+        });
     }
     void openDraft(File draft,String name){
         worker.execute(()->{
@@ -659,11 +877,11 @@ final class ChatFiles {
                     File temp=File.createTempFile("preview-",".tmp",local.getParentFile());
                     try{
                         java.nio.file.Files.copy(draft.toPath(),temp.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                        if(!temp.renameTo(local))throw new IOException("保存预览失败");
+                        local = publishPreview(temp, local, -1);
                     }finally{temp.delete();}
-                    trimCache(local.getParentFile(),local);
                 }
-                ui(()->openCached(local,null));
+                File preview = local;
+                ui(()->openCached(preview,null));
             }catch(Exception error){error(error);}
         });
     }
@@ -708,8 +926,7 @@ final class ChatFiles {
         previewCard(local, content, width, height, cleanup, null, null);
     }
     private void previewCard(File local, View content, int width, int height, Runnable cleanup, String title, Runnable remove) {
-        UiKit ui = new UiKit(activity, UiPalette.of(activity));
-        Dialog dialog = ui.fullscreenDialog();
+        Dialog dialog = kit.fullscreenDialog();
         Window window = dialog.getWindow();
         if (window == null) return;
         window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
@@ -717,7 +934,7 @@ final class ChatFiles {
         shade.setBackgroundColor(0x73000000);
         shade.setOnClickListener(v -> dialog.dismiss());
         FrameLayout card = new FrameLayout(activity);
-        android.graphics.drawable.GradientDrawable background = ui.rounded(ui.surface(35, 35, 35), 24);
+        android.graphics.drawable.GradientDrawable background = kit.rounded(kit.surface(35, 35, 35), 24);
         card.setBackground(background);
         card.setClipToOutline(true);
         card.setClickable(true);
@@ -757,7 +974,19 @@ final class ChatFiles {
         dialog.show();
     }
     private ImageButton overlay(String icon,String description){ImageButton button=new ImageButton(activity);button.setImageDrawable(new UiIcon(icon,Color.WHITE));button.setPadding(dp(9),dp(9),dp(9),dp(9));android.graphics.drawable.GradientDrawable background=new android.graphics.drawable.GradientDrawable();background.setColor(0x99000000);background.setShape(android.graphics.drawable.GradientDrawable.OVAL);button.setBackground(background);button.setContentDescription(description);return button;}
-    private void text(String name,String value,File local){TextView content=label(value,13);content.setTypeface(Typeface.MONOSPACE);content.setTextIsSelectable(true);content.setPadding(dp(16),dp(12),dp(16),dp(12));HorizontalScrollView horizontal=new HorizontalScrollView(activity);horizontal.addView(content);ScrollView scroll=new ScrollView(activity);scroll.addView(horizontal);AlertDialog.Builder dialog=new AlertDialog.Builder(activity).setTitle(name).setView(scroll).setPositiveButton("关闭",null);if(local!=null)dialog.setNeutralButton("其他应用打开",(d,w)->external(local));dialog.show();}
+    private void text(String name, String value, File local) {
+        TextView content = label(value, 13);
+        content.setTypeface(Typeface.MONOSPACE);
+        content.setTextIsSelectable(true);
+        content.setPadding(dp(16), dp(12), dp(16), dp(12));
+        HorizontalScrollView horizontal = new HorizontalScrollView(activity);
+        horizontal.addView(content);
+        ScrollView scroll = new ScrollView(activity);
+        scroll.addView(horizontal);
+        AlertDialog.Builder dialog = new AlertDialog.Builder(activity).setTitle(name).setView(scroll).setPositiveButton("关闭", null);
+        if (local != null) dialog.setNeutralButton("其他应用打开", (d, w) -> external(local));
+        kit.showChatDialog(dialog);
+    }
     private void document(File local,String value,boolean rich){
         UiPalette palette=UiPalette.of(activity);TextView content=label("",15);content.setLineSpacing(dp(4),1.12f);content.setTextIsSelectable(true);content.setPadding(dp(20),dp(56),dp(20),dp(24));
         content.setText(rich?DocumentStyle.render(value,palette.accent,palette.muted):value);
@@ -767,18 +996,68 @@ final class ChatFiles {
         RichMessageView web=new RichMessageView(activity,source,false);
         previewCard(local,web,previewWidth(),(int)(activity.getResources().getDisplayMetrics().heightPixels*.72f),web::dispose);
     }
-    void saveGenerated(String name,String base64){worker.execute(()->{try{byte[] bytes=android.util.Base64.decode(base64,android.util.Base64.DEFAULT);if(bytes.length>12*1024*1024)throw new IOException("图形文件过大");File root=new File(activity.getCacheDir(),"previews");root.mkdirs();File target=new File(root,java.util.UUID.randomUUID()+"-"+name);try(FileOutputStream output=new FileOutputStream(target)){output.write(bytes);}ui(()->save(target));}catch(Exception error){error(error);}});}
-    File writeExport(String name,String content) throws IOException {
-        String safe=name.replaceAll("[^\\p{L}\\p{N}._ -]","_").trim();
-        if(safe.isEmpty())safe="codex-chat.md";
-        if(safe.length()>120)safe=safe.substring(safe.length()-120);
-        File root=new File(activity.getCacheDir(),"previews");
-        if(!root.isDirectory()&&!root.mkdirs())throw new IOException("无法建立导出缓存");
-        File target=new File(root,Digests.sha256(java.util.UUID.randomUUID().toString())+"-"+safe);
-        try(FileOutputStream output=new FileOutputStream(target)){output.write(content.getBytes(StandardCharsets.UTF_8));}
-        return target;
+    private File previewTarget(String name) {
+        File root = new File(activity.getCacheDir(), "previews");
+        return new File(root, previewName(java.util.UUID.randomUUID().toString(), name));
     }
-    void saveFile(File local){save(local);}
+
+    private File writePreview(File target, byte[] bytes) throws IOException {
+        File root = target.getParentFile();
+        if (!root.isDirectory() && !root.mkdirs() && !root.isDirectory()) throw new IOException("无法建立预览缓存");
+        File temporary = new File(root, "preview-" + java.util.UUID.randomUUID() + ".tmp");
+        OutputStream output = Files.newOutputStream(temporary.toPath(), StandardOpenOption.CREATE_NEW);
+        try {
+            try (output) {
+                // Bound the channel's temporary buffer even for large images.
+                for (int offset = 0; offset < bytes.length; ) {
+                    int count = Math.min(64 * 1024, bytes.length - offset);
+                    output.write(bytes, offset, count);
+                    offset += count;
+                }
+            }
+            publishPreview(temporary, target, bytes.length);
+            return target;
+        } catch (IOException | RuntimeException error) {
+            temporary.delete();
+            throw error;
+        }
+    }
+
+    void saveGenerated(String name, String base64) {
+        worker.execute(() -> {
+            try {
+                byte[] bytes = android.util.Base64.decode(base64, android.util.Base64.DEFAULT);
+                if (bytes.length > 12 * 1024 * 1024) throw new IOException("图形文件过大");
+                activity.runOnUiThread(prepareGeneratedSave(name, bytes, null));
+            } catch (Exception failure) {
+                error(failure);
+            }
+        });
+    }
+
+    File writeExport(String name, String content) throws IOException {
+        String trimmed = name.trim();
+        File target = previewTarget(trimmed.isEmpty() ? "codex-chat.md" : trimmed);
+        return writePreview(target, content.getBytes(StandardCharsets.UTF_8));
+    }
+
+    Runnable prepareGeneratedSave(String name, byte[] bytes, String type) throws IOException {
+        File target = previewTarget(name);
+        // A clear can run after publication but before the picker reaches the UI thread.
+        PreviewSave pending = new PreviewSave(target.getName());
+        try {
+            writePreview(target, bytes);
+        } catch (IOException | RuntimeException failure) {
+            pending.close();
+            throw failure;
+        }
+        return () -> {
+            try (pending) {
+                if (!closed && !activity.isDestroyed() && !activity.isFinishing()) save(target, type);
+            }
+        };
+    }
+
     void shareFile(File local,String title){
         Uri uri=new Uri.Builder().scheme("content").authority(activity.getPackageName()+".previews").appendPath(local.getName()).build();
         String type=mime(local);
@@ -811,7 +1090,7 @@ final class ChatFiles {
                 }finally{connection.disconnect();}
             }
             if(bytes==null)throw new IOException("图片链接跳转次数过多");boolean svg=mime.toLowerCase(java.util.Locale.ROOT).contains("svg");String extension=svg?"svg":mime.contains("png")?"png":mime.contains("webp")?"webp":mime.contains("gif")?"gif":"jpg";
-            File root=new File(activity.getCacheDir(),"previews");root.mkdirs();File target=new File(root,java.util.UUID.randomUUID()+"-image."+extension);try(FileOutputStream output=new FileOutputStream(target)){output.write(bytes);}
+            File target = writePreview(previewTarget("image." + extension), bytes);
             if(svg){String source=new String(bytes,StandardCharsets.UTF_8);ui(()->markdown(target,"```svg\n"+source+"\n```"));}
             else{Bitmap bitmap=decode(target,2400);if(bitmap==null)throw new IOException("图片格式暂不支持");ui(()->imagePreview(target,bitmap,null,null));}
         }catch(Exception error){error(error);}});
@@ -889,14 +1168,13 @@ final class ChatFiles {
         PdfPages pages=new PdfPages(activity,local,width,status);body.addView(new PdfZoom(activity,pages),new FrameLayout.LayoutParams(-1,-1));body.addView(status,new FrameLayout.LayoutParams(-1,-1));previewCard(local,body,width,height);
     }
     private void previewMenu(File local, View anchor, Dialog dialog, boolean fullscreen, Runnable toggle, String title, Runnable remove) {
-        UiKit ui = new UiKit(activity, UiPalette.of(activity));
-        LinearLayout panel = ui.vertical();
+        LinearLayout panel = kit.vertical();
         panel.setPadding(dp(6), dp(6), dp(6), dp(6));
-        panel.setBackground(ui.rounded(ui.surface(43, 43, 43), 18));
+        panel.setBackground(kit.rounded(kit.surface(43, 43, 43), 18));
         panel.setClipToOutline(true);
         PopupWindow[] popup = new PopupWindow[1];
         if (title != null) {
-            TextView info = ui.text(title, 12, ui.muted);
+            TextView info = kit.text(title, 12, kit.muted);
             info.setPadding(dp(12), dp(6), dp(12), dp(6));
             panel.addView(info);
         }
@@ -906,7 +1184,7 @@ final class ChatFiles {
                 row.setGravity(Gravity.CENTER_VERTICAL);
                 row.setPadding(dp(12), 0, dp(12), 0);
                 ImageView icon = new ImageView(activity);
-                icon.setImageDrawable(new UiIcon(symbol, ui.accent));
+                icon.setImageDrawable(new UiIcon(symbol, kit.accent));
                 row.addView(icon, new LinearLayout.LayoutParams(dp(20), dp(20)));
                 TextView label = label(text, 14);
                 label.setGravity(Gravity.CENTER_VERTICAL);
@@ -926,18 +1204,112 @@ final class ChatFiles {
         }
         popup[0] = AnchoredMenu.below(activity, anchor, panel, dp(220));
     }
-    private void save(File local){
-        activity.getSharedPreferences("previewExport",Context.MODE_PRIVATE).edit().putString("file",local.getName()).apply();
-        Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(mime(local)).putExtra(Intent.EXTRA_TITLE,local.getName().replaceFirst("^[a-f0-9]{64}-",""));
-        try{activity.startActivityForResult(intent,208);}catch(ActivityNotFoundException e){Toast.makeText(activity,"手机未提供文件保存界面",Toast.LENGTH_LONG).show();}
+
+    // Picker callbacks run on the main thread. The app has one persistent picker slot.
+    private static String activePickerId;
+    private String pickerId;
+
+    String pickerId() {
+        return pickerId;
     }
-    boolean saveResult(int request,int result,Intent data){
-        if(request!=208)return false;String name=activity.getSharedPreferences("previewExport",Context.MODE_PRIVATE).getString("file","");activity.getSharedPreferences("previewExport",Context.MODE_PRIVATE).edit().remove("file").apply();
-        if(result!=Activity.RESULT_OK||data==null||data.getData()==null)return true;Uri target=data.getData();
-        worker.execute(()->{try{File root=new File(activity.getCacheDir(),"previews"),source=new File(root,name);if(!source.getCanonicalFile().getParentFile().equals(root.getCanonicalFile())||!source.isFile())throw new IOException("缓存已移除，请重新打开文件后保存");try(InputStream input=new FileInputStream(source);OutputStream output=activity.getContentResolver().openOutputStream(target,"w")){if(output==null)throw new IOException("无法写入所选位置");byte[] bytes=new byte[16384];int n;while((n=input.read(bytes))!=-1)output.write(bytes,0,n);}ui(()->saved(target));}catch(Exception e){error(e);}});return true;
+
+    void restorePicker(String id) {
+        if (id != null && id.equals(exportPreferences().getString("picker", null))) {
+            activePickerId = id;
+            pickerId = id;
+        }
+    }
+
+    boolean beginPicker(String name) {
+        if (closed || activePickerId != null) return false;
+        String id = java.util.UUID.randomUUID().toString();
+        exportPreferences().edit().putString("file", name).putString("picker", id).apply();
+        activePickerId = id;
+        pickerId = id;
+        return true;
+    }
+
+    private void save(File local) {
+        save(local, null);
+    }
+
+    private void save(File local, String type) {
+        if (!beginPicker(local.getName())) {
+            kit.toast("请先选好上一个文件的保存位置");
+            return;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType(type != null ? type : mime(local))
+                .putExtra(Intent.EXTRA_TITLE, PREVIEW_PREFIX.matcher(local.getName()).replaceFirst(""));
+            activity.startActivityForResult(intent, 208);
+        } catch (RuntimeException e) {
+            finishPicker(false);
+            kit.toast("无法打开文件保存界面");
+        }
+    }
+
+    static final class PreviewSave implements AutoCloseable {
+        private final String name;
+
+        PreviewSave(String name) {
+            this.name = name;
+            ACTIVE_SAVES.add(name);
+        }
+
+        InputStream open(File root) throws IOException {
+            File source = new File(root, name);
+            if (!root.getCanonicalFile().equals(source.getCanonicalFile().getParentFile()) || !source.isFile()) {
+                throw new IOException("缓存已移除，请重新打开文件后保存");
+            }
+            return new FileInputStream(source);
+        }
+
+        @Override public void close() {
+            ACTIVE_SAVES.remove(name);
+        }
+    }
+
+    PreviewSave finishPicker(boolean accepted) {
+        SharedPreferences prefs = exportPreferences();
+        // Older versions stored only the file name. Never apply their result to a new picker.
+        if (!java.util.Objects.equals(pickerId, prefs.getString("picker", null))) return null;
+        String name = prefs.getString("file", "");
+        // Transfer protection before removing the persistent picker state.
+        PreviewSave save = accepted && !name.isEmpty() ? new PreviewSave(name) : null;
+        prefs.edit().remove("file").remove("picker").apply();
+        activePickerId = null;
+        pickerId = null;
+        return save;
+    }
+
+    boolean saveResult(int request, int result, Intent data) {
+        if (request != 208) return false;
+        Uri target = result == Activity.RESULT_OK && data != null ? data.getData() : null;
+        PreviewSave save = finishPicker(target != null);
+        if (save == null) {
+            if (target != null) kit.toast("保存请求已失效，请重新选择文件");
+            return true;
+        }
+        // The activity's download pool may be stopped while this copy is still queued.
+        CompletableFuture.runAsync(() -> {
+            try (save;
+                 InputStream input = save.open(new File(activity.getCacheDir(), "previews"));
+                 OutputStream output = activity.getContentResolver().openOutputStream(target, "w")) {
+                if (output == null) throw new IOException("无法写入所选位置");
+                byte[] bytes = new byte[16384];
+                int n;
+                while ((n = input.read(bytes)) != -1) output.write(bytes, 0, n);
+            } catch (Exception e) {
+                error(e);
+                return;
+            }
+            ui(() -> saved(target));
+        });
+        return true;
     }
     private void saved(Uri target){
-        new AlertDialog.Builder(activity).setTitle("文件已保存").setPositiveButton("完成",null)
+        kit.showChatDialog(new AlertDialog.Builder(activity).setTitle("文件已保存").setPositiveButton("完成",null)
             .setNeutralButton("打开所在文件夹",(d,w)->{
                 try{
                     String id=android.provider.DocumentsContract.getDocumentId(target);
@@ -950,11 +1322,25 @@ final class ChatFiles {
                     try{activity.startActivity(new Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS));}
                     catch(ActivityNotFoundException e){Toast.makeText(activity,"请在文件管理器中查看",Toast.LENGTH_SHORT).show();}
                 }
-            }).show();
+            }));
     }
     private String mime(File local){Uri uri=new Uri.Builder().scheme("content").authority(activity.getPackageName()+".previews").appendPath(local.getName()).build();return activity.getContentResolver().getType(uri);}
     private void external(File local){Uri uri=new Uri.Builder().scheme("content").authority(activity.getPackageName()+".previews").appendPath(local.getName()).build();String mime=activity.getContentResolver().getType(uri);Intent intent=new Intent(Intent.ACTION_VIEW).setDataAndType(uri,mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);intent.setClipData(ClipData.newRawUri("文件",uri));try{activity.startActivity(Intent.createChooser(intent,"打开文件"));}catch(ActivityNotFoundException e){Toast.makeText(activity,"手机尚未安装支持此格式的查看器",Toast.LENGTH_LONG).show();}}
-    void close(){closed=true;for(Transfer task:loading.values())task.notice.finish("");for(RemoteApi channel:channels)channel.cancel();worker.shutdownNow();}
+    void close() {
+        closed = true;
+        if (pickerId != null) {
+            if (activity.isFinishing()) finishPicker(false);
+            // Keep the saved binding for restoration. A discarded task must not block new exports.
+            else if (pickerId.equals(activePickerId)) activePickerId = null;
+            pickerId = null;
+        }
+        for (Transfer task : loading.values()) {
+            task.dialogs.close();
+            task.notice.finish("");
+        }
+        for (RemoteApi channel : channels) channel.cancel();
+        worker.shutdownNow();
+    }
     static final class ZoomImage extends View {
         final Bitmap bitmap;final Paint paint=new Paint(3);final ScaleGestureDetector pinch;final GestureDetector gestures;float zoom=1,x,y,lastX,lastY;
         ZoomImage(Activity context,Bitmap bitmap){super(context);this.bitmap=bitmap;setMinimumHeight(Math.round(380*getResources().getDisplayMetrics().density));pinch=new ScaleGestureDetector(context,new ScaleGestureDetector.SimpleOnScaleGestureListener(){public boolean onScale(ScaleGestureDetector detector){zoom=Math.max(1,Math.min(6,zoom*detector.getScaleFactor()));if(zoom==1)x=y=0;invalidate();return true;}});gestures=new GestureDetector(context,new GestureDetector.SimpleOnGestureListener(){public boolean onDown(MotionEvent e){return true;}public boolean onDoubleTap(MotionEvent e){zoom=zoom>1?1:2.5f;x=y=0;invalidate();return true;}});}

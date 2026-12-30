@@ -109,14 +109,24 @@ public final class EasyTierProfile {
         return config.append("\n[flags]\nenable_encryption = true\nenable_ipv6 = false\nenable_kcp_proxy = ")
             .append(kcpProxy).append('\n').toString();
     }
-    public EasyTierProfile assigned(org.json.JSONObject value) throws Exception {
+    public EasyTierProfile assigned(JSONObject value) throws Exception {
+        return assigned(value, dhcp ? address : null, 0);
+    }
+    // Before the first TUN, EasyTier can report its fallback network while
+    // routes are still missing peer IPv4s. Let native DHCP check again.
+    EasyTierProfile assigned(JSONObject value, String computerHost, long waitRemainingMs) throws Exception {
         String host = address(value.opt("address"));
-        int bits = (int) integer(value.opt("network_length"), "network_length");
+        long bits = integer(value.opt("network_length"), "network_length");
+        if (bits < 8 || bits > 30) throw new Exception("虚拟地址字段 network_length 超出范围");
         EasyTierProfile assigned = new EasyTierProfile(name,secret,host+"/"+bits,peers,false,kcpProxy);
-        if (assigned.prefix != prefix || !assigned.subnet.equals(subnet)) {
+        boolean wrongSubnet = assigned.prefix != prefix || !assigned.subnet.equals(subnet);
+        boolean conflict = host.equals(computerHost);
+        if (dhcp && waitRemainingMs > 0 && (wrongSubnet || conflict)) return null;
+        if (wrongSubnet) {
             throw new Exception("分配地址 " + assigned.address + "/" + assigned.prefix
-                + " 不在配置子网 " + subnet + "/" + prefix + " 内");
+                + " 不在配置子网 " + subnet + "/" + prefix + " 内，请检查电脑是否在线及两端组网配置");
         }
+        if (conflict) throw new Exception("分配地址与电脑虚拟地址重复，请检查电脑和组网节点");
         return assigned;
     }
 }

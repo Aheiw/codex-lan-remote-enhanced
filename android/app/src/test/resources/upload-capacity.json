@@ -1,0 +1,8 @@
+{
+  "error": "电脑上传队列已满，请稍后重试",
+  "reason": "UPLOAD_CAPACITY",
+  "activeUploads": [
+    { "idleMs": 8200, "receivedBytes": 16 },
+    { "idleMs": 8200, "receivedBytes": 16 }
+  ]
+}

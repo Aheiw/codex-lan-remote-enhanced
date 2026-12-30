@@ -10,6 +10,7 @@ import android.view.ViewGroup;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -39,9 +40,12 @@ final class ComputerFilePicker {
     private final HorizontalScrollView breadcrumbScroll;
     private final LinearLayout breadcrumbRow;
     private final CheckBox currentFolder;
+    private final EditText search;
     private final Button status, add;
     private final FileAdapter adapter = new FileAdapter();
-    private int generation;
+    private final Runnable filter;
+    private volatile int generation;
+    private volatile boolean closed;
     private boolean descending;
     private String query="";
 
@@ -57,7 +61,6 @@ final class ComputerFilePicker {
             if (event.getAction() == KeyEvent.ACTION_UP) back();
             return true;
         });
-        dialog.setOnDismissListener(d -> { generation++; channel.cancel(); });
         breadcrumbScroll = new HorizontalScrollView(activity);
         breadcrumbScroll.setHorizontalScrollBarEnabled(false);
         breadcrumbRow = new LinearLayout(activity);
@@ -66,9 +69,19 @@ final class ComputerFilePicker {
         LinearLayout.LayoutParams breadcrumbSpace = new LinearLayout.LayoutParams(-1, ui.dp(44));
         page.addView(breadcrumbScroll, breadcrumbSpace);
         LinearLayout tools=new LinearLayout(activity);
-        android.widget.EditText search=new android.widget.EditText(activity);
+        search = new EditText(activity);
         search.setSingleLine(true);search.setHint("搜索当前目录");search.setTextColor(ui.foreground);search.setHintTextColor(ui.muted);
-        Runnable filter=()->{query=search.getText().toString();load(0);};
+        filter=()->{
+            if (closed || !dialog.isShowing()) return;
+            query=search.getText().toString();
+            load(0);
+        };
+        dialog.setOnDismissListener(d -> {
+            closed = true;
+            generation++;
+            search.removeCallbacks(filter);
+            channel.retireReadChannel();
+        });
         search.addTextChangedListener(new android.text.TextWatcher(){
             public void beforeTextChanged(CharSequence s,int start,int count,int after){}
             public void onTextChanged(CharSequence s,int start,int before,int count){}
@@ -179,7 +192,10 @@ final class ComputerFilePicker {
     }
 
     private void load(int offset) {
+        if (closed || !dialog.isShowing()) return;
+        search.removeCallbacks(filter);
         int request = ++generation;
+        channel.cancel();
         String directory = folders.isEmpty() ? "" : folders.get(folders.size() - 1).optString("id");
         if (offset == 0) {
             entries.clear();
@@ -193,13 +209,14 @@ final class ComputerFilePicker {
         String filter=query;
         boolean reverse=descending;
         worker.execute(() -> {
+            if (request != generation || closed) return;
             try {
                 JSONObject body = new JSONObject().put("threadId", chat).put("id", directory).put("offset", offset)
                     .put("query",filter).put("descending",reverse);
                 JSONObject reply = channel.call("POST", "/v1/computer-files/list", body, null);
                 JSONArray rows = reply.getJSONArray("entries");
                 ui.activity.runOnUiThread(() -> {
-                    if (request != generation || !dialog.isShowing()) return;
+                    if (request != generation || closed || !dialog.isShowing()) return;
                     for (int i = 0; i < rows.length(); i++) {
                         JSONObject row = rows.optJSONObject(i);
                         if (row != null && !row.optString("id").isEmpty()) entries.add(row);
@@ -211,10 +228,11 @@ final class ComputerFilePicker {
                     else status.setVisibility(View.GONE);
                 });
             } catch (Exception error) {
+                if (request != generation || closed) return;
                 String message = error instanceof RemoteApi.ApiException && ((RemoteApi.ApiException) error).status == 404
                     ? "请更新电脑端手机连接插件" : ui.error(error);
                 ui.activity.runOnUiThread(() -> {
-                    if (request == generation && dialog.isShowing()) showAction(message + " · 重试", offset);
+                    if (request == generation && !closed && dialog.isShowing()) showAction(message + " · 重试", offset);
                 });
             }
         });

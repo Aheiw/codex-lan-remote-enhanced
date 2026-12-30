@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {hash} from 'node:crypto';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -7,7 +8,7 @@ import {DesktopBridge} from '../server/desktop-bridge.mjs';
 import {HistoryReader} from '../server/history-reader.mjs';
 import {applyNativeEvent,ModernDesktopClient} from '../server/modern-desktop.mjs';
 import {projectTasks,goalChange,planInstruction} from '../server/thread-tasks.mjs';
-import {prioritizeThreads,mobileStateWindow} from '../server/state-sync.mjs';
+import {compactLiveReply,prioritizeThreads,mobileStateWindow} from '../server/state-sync.mjs';
 import createBridge from '../integrations/codexpp-live-bridge/backend.mjs';
 
 const fresh=()=>({id:'main',requests:[],turns:[{turnId:'t',status:'inProgress',items:[]}]});
@@ -65,6 +66,35 @@ test('only a matching negotiated live reply can reuse a verified prefix', () => 
       assert.equal(next.timeline[0].text, (text + '2').slice(expected));
     }
   }
+});
+test('long live replies verify each new body across appends, edits and split surrogate boundaries', () => {
+  let baseline, prior, revision = 0;
+  function send(text) {
+    const item = {type:'message', id:'m', text};
+    const turn = {id:'t', status:'inProgress', timeline:[item], agentMessages:[text]};
+    const thread = {id:'main', ready:true, historyReady:true, activeTurnId:'t', revision:++revision, turns:[turn]};
+    const result = mobileStateWindow([thread], baseline, revision, String(revision - 1), true, 4096);
+    baseline = result.baseline;
+    prior = compactLiveReply(thread, result.payload, prior);
+    assert.equal(prior.sha256, hash('sha256', text));
+    assert.equal(prior.length, text.length);
+    return result.payload.threads[0];
+  }
+
+  const prefix = '文'.repeat(8191);
+  const initial = prefix + 'x';
+  send(initial);
+  // The old length now falls between the two halves of a new character.
+  const edited = prefix + '\u{20000}';
+  assert.equal(send(edited).replyAppend, undefined);
+  const suffix = '字'.repeat(4094) + '\u{20001}';
+  assert.deepEqual(send(edited + suffix).replyAppend, {
+    base:2, turn:'t', id:'m', length:edited.length, sha256:hash('sha256', edited), text:suffix,
+  });
+  assert.equal(send(edited + suffix + '!').replyAppend.text, '!');
+  const rewritten = '改' + edited.slice(1) + suffix + '!!';
+  assert.equal(send(rewritten).replyAppend, undefined);
+  assert.equal(send(rewritten + '尾').replyAppend.sha256, hash('sha256', rewritten));
 });
 test('report cache respects edits, streaming completion and native progress', () => {
   const state = fresh(), cache = new WeakMap();
@@ -196,6 +226,48 @@ test('goal events reject another conversation and an older snapshot, clear is ex
   assert.deepEqual(goalChange({objective:' hi ',status:'paused',tokenBudget:null}),{origin:'user',objective:'hi',status:'paused',tokenBudget:null});
   assert.throws(()=>goalChange({status:'complete'}));
   assert.throws(()=>goalChange({tokenBudget:0}));
+});
+
+test('compaction time comes only from the matching desktop item and changes the task delta',()=>{
+  const state=fresh(), completedAtMs=1_800_000_012_345;
+  const send=(previous,version)=>mobileStateWindow([{id:'main',tasks:tasks(state),turns:[]}],
+    previous,version,String(version-1));
+  applyNativeEvent(state,'thread/compacted',{turnId:'t'});
+  const initial=send(null,1);
+  assert.deepEqual(initial.payload.threads[0].tasks.compaction,{status:'completed',turnId:'t'});
+  const item={type:'contextCompaction',id:'c',privateText:'not projected'};
+  applyNativeEvent(state,'item/completed',{turnId:'t',item,completedAtMs});
+  applyNativeEvent(state,'thread/compacted',{turnId:'t'});
+  const updated=send(initial.baseline,2);
+  assert.deepEqual(updated.payload.threads[0].tasks.compaction,{status:'completed',turnId:'t',completedAtMs});
+  assert.equal(state.compaction.completedAtMs,undefined);
+  assert.equal(send(updated.baseline,3).payload.threads[0].tasksUnchanged,true);
+  applyNativeEvent(state,'turn/started',{turn:{id:'next',status:'inProgress'}});
+  applyNativeEvent(state,'thread/compacted',{turnId:'next'});
+  assert.equal(tasks(state).compaction.completedAtMs,undefined);
+  assert.equal(applyNativeEvent(state,'thread/compacted',{threadId:'other',turnId:'t'}),false);
+});
+
+test('compaction never reuses a previous time for a later incomplete, failed or untimed item',()=>{
+  const state=fresh(), turn=state.turns[0];
+  const item={type:'contextCompaction',status:'completed',completedAtMs:1_800_000_000_000};
+  turn.items=[item];
+  assert.equal(tasks(state).compaction.completedAtMs,item.completedAtMs);
+  turn.items=[{...item,status:undefined}];
+  assert.deepEqual(tasks(state).compaction,{turnId:'t',status:'completed',completedAtMs:item.completedAtMs});
+  for(const status of ['inProgress','failed','interrupted']){
+    state.compaction={turnId:'t',status};
+    assert.deepEqual(tasks(state).compaction,{turnId:'t',status});
+  }
+  state.compaction={turnId:'t',status:'completed'};
+  for(const completedAtMs of [undefined,null,0,-1,1_800_000_000,1e15,1_800_000_000_000.5,'1800000000000']){
+    turn.items=[item,{...item,completedAtMs}];
+    assert.equal(tasks(state).compaction.completedAtMs,undefined);
+  }
+  turn.items=[item,{...item,startedAtMs:item.completedAtMs+1}];
+  assert.equal(tasks(state).compaction.completedAtMs,undefined);
+  turn.items=[item,{...item,status:'failed'}];
+  assert.equal(tasks(state).compaction.completedAtMs,undefined);
 });
 
 test('newer native goal beats a pending get and compact rejects repeated submission',async t=>{

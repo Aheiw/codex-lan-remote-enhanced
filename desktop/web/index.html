@@ -26,4 +26,13 @@
 <div><section class="card" id="pairCard" hidden><h2>配对手机</h2><p id="pairHint" class="hint"></p><p id="phoneCidrRow" class="hint" hidden>手机地址 · DHCP 自动分配，避免手动填写重复地址。</p><div id="pairing" hidden><div id="qr"></div><p id="expires" class="hint"></p><details><summary>完整配对信息（请勿分享）</summary><textarea id="pairingJson" readonly rows="6" aria-label="手机配对信息"></textarea></details><button id="copy" class="secondary">复制完整配对信息</button></div><button id="pair">生成新的配对码</button></section>
 <section class="card" id="deviceCard" hidden><h2>已授权手机</h2><div id="devices" class="hint">服务启动后显示设备。</div></section><section class="card"><h2>运行记录</h2><div id="events" class="hint">暂无记录</div><div class="actions"><button type="button" id="exportLogs" class="secondary">导出诊断日志</button></div><p class="hint">日志包含连接状态、启动错误和最近事件，不包含组网密钥。停止连接只管理插件拥有的服务。</p></section></div></div>
 <footer>Codex LAN Remote · <span id="version"></span> · 设置页仅在本机开放。已有网络名称来自本机保存配置；全新安装不预填个人网络名称。</footer>
+<dialog id="workspaceDialog" aria-labelledby="workspaceTitle">
+  <form id="workspaceForm" autocomplete="off">
+    <h2 id="workspaceTitle">授权新建工作区</h2>
+    <div id="workspaceDevice"></div>
+    <label>已有父目录的完整路径<input id="workspacePath" required spellcheck="false" placeholder="D:\Projects"></label>
+    <p class="hint">允许这台手机在此目录下新建子目录并登记为 Codex 项目。停止服务即失效，不改变聊天权限。</p>
+    <div class="actions"><button type="button" class="secondary" id="workspaceCancel">取消</button><button type="submit">仅本次授权</button></div>
+  </form>
+</dialog>
 </main></body></html>

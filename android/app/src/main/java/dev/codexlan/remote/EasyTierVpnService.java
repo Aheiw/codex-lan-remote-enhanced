@@ -32,6 +32,7 @@ public final class EasyTierVpnService extends VpnService {
     private volatile boolean stopping;
     private volatile boolean cleanupComplete;
     private EasyTierProfile profile;
+    private String computerHost;
     private volatile EasyTierProfile assignedProfile;
     private static volatile long interfaceVersion;
     private static volatile long interfaceReadyAt;
@@ -43,6 +44,7 @@ public final class EasyTierVpnService extends VpnService {
             return isReady() && service != null && service.assignedProfile != null && service.assignedProfile.containsComputer(address);
         } catch (Exception invalid) { return false; }
     }
+    private static final long ADDRESS_TIMEOUT_MS = 60_000;
     private long startedAt;
     private String notifiedState = "";
     private String tunCidr = "";
@@ -90,10 +92,11 @@ public final class EasyTierVpnService extends VpnService {
                 if (saved == null) throw new Exception();
                 boolean dhcp = saved.optBoolean("dhcp");
                 profile = new EasyTierProfile(saved.getString("name"), saved.optString("secret"), saved.getString(dhcp?"networkCidr":"cidr"), EasyTierProfile.updatedPeers(saved.getString("peers")),dhcp,saved.optBoolean("kcpProxy",true));
+                computerHost = new java.net.URI(NetworkSettings.easyTierTarget(saved, "")).getHost();
                 if (stopping) return;
                 // Never log config or native error strings: they may contain network credentials.
                 if (EasyTierJNI.INSTANCE.parseConfig(profile.toml()) != 0 || EasyTierJNI.INSTANCE.runNetworkInstance(profile.toml()) != 0) throw new Exception();
-                nativeStarted = true; startedAt = System.currentTimeMillis(); status = Status.CONNECTING; state = "正在等待虚拟网络…";
+                nativeStarted = true; startedAt = android.os.SystemClock.elapsedRealtime(); status = Status.CONNECTING; state = "正在等待虚拟网络…";
                 checkNetwork();
             } catch (Throwable error) { stopNetwork(Status.ERROR, "EasyTier 启动失败，请检查配置和原生库兼容性"); }
         });
@@ -118,25 +121,37 @@ public final class EasyTierVpnService extends VpnService {
             }
         }
     }
+    static String waitingForAddress(String message, long elapsed) {
+        if (elapsed < 1000) return message + "…";
+        return message + " · 已等待 " + elapsed / 1000 + " 秒"
+            + (elapsed >= 10000 ? "，请检查电脑端手机连接服务是否运行" : "");
+    }
     private void monitor() {
         if (stopping) return;
         String stage = "读取网络状态";
         try {
             JSONObject map = new JSONObject(EasyTierJNI.INSTANCE.collectNetworkInfos()).optJSONObject("map");
             JSONObject instance = map == null ? null : map.optJSONObject(EasyTierProfile.INSTANCE);
+            long elapsed = android.os.SystemClock.elapsedRealtime() - startedAt;
             if (instance == null || !instance.optBoolean("running")) {
-                if (System.currentTimeMillis() - startedAt > 30000) { stopNetwork(Status.ERROR, "EasyTier 实例未就绪，请检查配置"); }
+                if (elapsed > 30000) { stopNetwork(Status.ERROR, "EasyTier 实例未就绪，请检查配置"); }
                 return;
             }
             JSONObject node = instance.optJSONObject("my_node_info");
-            if (node == null || node.optJSONObject("virtual_ipv4") == null) {
+            JSONObject address = node == null ? null : node.optJSONObject("virtual_ipv4");
+            if (address == null) {
                 status = Status.CONNECTING;
-                state=profile.dhcp?"正在自动分配虚拟 IP…":"正在等待虚拟地址…";
-                if(System.currentTimeMillis()-startedAt>60000)stopNetwork(Status.ERROR, "未获得虚拟地址，请检查网络节点及电脑是否在线");
+                state = waitingForAddress(profile.dhcp ? "正在自动分配虚拟 IP" : "正在等待虚拟地址", elapsed);
+                if (elapsed >= ADDRESS_TIMEOUT_MS) stopNetwork(Status.ERROR, "未获得虚拟地址，请检查电脑端手机连接服务和组网节点");
                 return;
             }
             stage = "校验虚拟地址";
-            EasyTierProfile assigned=profile.assigned(node.getJSONObject("virtual_ipv4"));
+            EasyTierProfile assigned = profile.assigned(address, computerHost, tun == null ? ADDRESS_TIMEOUT_MS - elapsed : 0);
+            if (assigned == null) {
+                status = Status.CONNECTING;
+                state = waitingForAddress("正在等待 EasyTier 分配 " + profile.subnet + "/" + profile.prefix + " 内的可用地址", elapsed);
+                return;
+            }
             String cidr=assigned.address+"/"+assigned.prefix;
             boolean changed = tun == null || !cidr.equals(tunCidr) || status != Status.CONNECTED;
             if (tun == null || !cidr.equals(tunCidr)) {
@@ -182,7 +197,11 @@ public final class EasyTierVpnService extends VpnService {
         else context.stopService(new Intent(context,EasyTierVpnService.class));
     }
     private synchronized void stopNetwork(Status nextStatus, String finalState){
-        if(stopping)return;stopping=true;running=false;status=nextStatus;
+        if(stopping)return;
+        stopping=true;
+        state=finalState;
+        status=nextStatus;
+        running=false;
         // Android binds active VPN services. Release the native-owned duplicate
         // and our TUN before stopSelf, otherwise onDestroy may never be called.
         worker.execute(()->{

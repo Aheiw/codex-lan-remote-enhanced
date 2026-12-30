@@ -55,9 +55,12 @@ public class RemoteApiUploadIntegrationTest {
         return headers;
     }
     private static void reply(SSLSocket socket, int code, String result) throws Exception {
+        reply(socket, code, result, 0);
+    }
+    private static void reply(SSLSocket socket, int code, String result, int missingBytes) throws Exception {
         byte[] bytes=result.getBytes(StandardCharsets.UTF_8);
         OutputStream output=socket.getOutputStream();
-        output.write(("HTTP/1.1 "+code+" Result\r\nContent-Length: "+bytes.length+
+        output.write(("HTTP/1.1 "+code+" Result\r\nContent-Length: "+(bytes.length + missingBytes)+
             "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
         output.write(bytes);
         output.flush();
@@ -93,12 +96,271 @@ public class RemoteApiUploadIntegrationTest {
         }
     }
 
+    @Test public void workspaceWritesSendOnlyTheAuthorizedIdAndNameAndNeverReplayAfterLostReceipts() throws Exception {
+        Path root = Files.createTempDirectory("remote-workspace-");
+        var worker = Executors.newSingleThreadExecutor();
+        String rootId = "12345678-1234-1234-1234-123456789abc", key = "integration-workspace-";
+        try (var server = TestServer.open(root)) {
+            var api = server.client();
+            assertThrows(RemoteApi.ApiException.class,()->api.createWorkspace("D:\\Projects","Notes",key+0));
+            assertThrows(RemoteApi.ApiException.class,()->api.createWorkspace(rootId,"../Notes",key+0));
+            Future<?> requests = worker.submit(()->{
+                for (int i=0;i<3;i++) {
+                    try (SSLSocket s=(SSLSocket)server.socket.accept()) {
+                        s.setSoTimeout(5000);
+                        InputStream in=s.getInputStream();
+                        assertTrue(readHttpLine(in).startsWith("POST /v1/workspaces/new HTTP/"));
+                        var fields=headers(in);
+                        assertEquals(key+i,fields.get("Idempotency-Key"));
+                        JSONObject body = new JSONObject(new String(in.readNBytes(Integer.parseInt(fields.get("Content-Length"))),StandardCharsets.UTF_8));
+                        assertEquals(2,body.length());
+                        assertEquals(rootId,body.getString("rootId"));
+                        assertEquals("项目"+i,body.getString("name"));
+                        if (i==2) reply(s,409,"{\"error\":\"already created\"}");
+                        else reply(s,200,"{\"incomplete\":");
+                    }
+                    if (i==2) break;
+                    for (int j=0;j<2;j++) try (SSLSocket s=(SSLSocket)server.socket.accept()) {
+                        s.setSoTimeout(5000);
+                        InputStream in=s.getInputStream();
+                        assertTrue(readHttpLine(in).startsWith("GET /v1/workspaces/receipt HTTP/"));
+                        assertEquals(key+i,headers(in).get("Idempotency-Key"));
+                        if (j==0) reply(s,200,"{\"state\":\"pending\"}");
+                        else reply(s,200,"{\"state\":\"complete\",\"id\":\""+key+"0\",\"result\":"
+                            + "{\"directoryCreated\":true,\"projectRegistered\":true,\"sidebarVisible\":false}}");
+                    }
+                }
+                server.socket.setSoTimeout(350);
+                assertThrows(java.net.SocketTimeoutException.class,server.socket::accept);
+                return null;
+            });
+            JSONObject receipt=api.createWorkspace(rootId,"项目0",key+0);
+            assertTrue(receipt.getBoolean("projectRegistered"));
+            assertFalse(receipt.getBoolean("sidebarVisible"));
+            assertThrows(org.json.JSONException.class,()->api.createWorkspace(rootId,"项目1",key+1));
+            assertEquals(409,assertThrows(RemoteApi.ApiException.class,()->api.createWorkspace(rootId,"项目2",key+2)).status);
+            requests.get(5,TimeUnit.SECONDS);
+        } finally {
+            worker.shutdownNow();
+            Files.deleteIfExists(root.resolve("test.p12"));
+            Files.deleteIfExists(root);
+        }
+    }
+
+    private static SSLSocket receive(TestServer server, String method, String path, String key, JSONObject body) throws Exception {
+        return receive(server, method, path, key, body, body == null ? null : "respond-async");
+    }
+
+    private static SSLSocket receive(TestServer server, String method, String path, String key, JSONObject body,
+                                     String preference) throws Exception {
+        SSLSocket socket = (SSLSocket) server.socket.accept();
+        socket.setSoTimeout(5000);
+        InputStream input = socket.getInputStream();
+        assertTrue(readHttpLine(input).startsWith(method + " " + path + " HTTP/"));
+        var fields = headers(input);
+        assertEquals("Bearer test", fields.get("Authorization"));
+        assertEquals(key, fields.get("Idempotency-Key"));
+        assertEquals(preference, fields.get("Prefer"));
+        if (body != null) {
+            byte[] data = input.readNBytes(Integer.parseInt(fields.get("Content-Length")));
+            assertEquals(body.toString(), new String(data, StandardCharsets.UTF_8));
+        }
+        return socket;
+    }
+
+    @Test public void pendingCreationAndLostModelResponseFollowOnlyTheirOwnLateReceipt() throws Exception {
+        Path root = Files.createTempDirectory("remote-late-receipt-");
+        var worker = Executors.newSingleThreadExecutor();
+        String create = "/v1/threads/new", model = "/v1/command";
+        String chatId = "integration-new-chat", modelId = "integration-model-1";
+        JSONObject target = new JSONObject().put("workspaceId", "work+1");
+        JSONObject settings = new JSONObject().put("threadId", "chat+1").put("op", "model")
+            .put("model", "two").put("effort", "high");
+        try (var server = TestServer.open(root)) {
+            var api = server.client();
+            Future<?> requests = worker.submit(() -> {
+                try (var socket = receive(server, "POST", create, chatId, target)) {
+                    reply(socket, 202, "{\"state\":\"pending\",\"id\":\"" + chatId + "\"}");
+                }
+                for (int i = 0; i < 5; i++) {
+                    try (var socket = receive(server, "GET", create + "/receipt?workspaceId=work%2B1", chatId, null, "wait=3")) {
+                        reply(socket, 200, i < 4 ? "{\"state\":\"pending\"}" :
+                            "{\"state\":\"complete\",\"id\":\"" + chatId + "\",\"result\":{\"id\":\"new-chat\"}}");
+                    }
+                }
+                try (var socket = receive(server, "POST", model, modelId, settings)) {
+                    reply(socket, 200, "{\"accepted\":");
+                }
+                for (int i = 0; i < 2; i++) {
+                    try (var socket = receive(server, "GET", model + "/receipt?threadId=chat%2B1", modelId, null,
+                            i == 0 ? null : "wait=3")) {
+                        reply(socket, 200, i == 0 ? "{\"state\":\"pending\"}" :
+                            "{\"state\":\"complete\",\"id\":\"" + modelId + "\",\"result\":{\"accepted\":true}}");
+                    }
+                }
+                return null;
+            });
+            var progress = new java.util.ArrayList<String>();
+            assertEquals("new-chat", api.submitWithReceipt(create, target, chatId, () -> progress.add("chat")).getString("id"));
+            api.changeModel(settings, modelId, false, () -> progress.add("model"));
+            assertEquals(java.util.List.of("chat", "model"), progress);
+            requests.get(5, TimeUnit.SECONDS);
+        } finally {
+            worker.shutdownNow();
+            Files.deleteIfExists(root.resolve("test.p12"));
+            Files.deleteIfExists(root);
+        }
+    }
+
+    @Test public void incompleteCreationErrorsReadOnlyTheOriginalReceiptUntilConfirmed() throws Exception {
+        Path root = Files.createTempDirectory("remote-incomplete-creation-");
+        var worker = Executors.newSingleThreadExecutor();
+        String create = "/v1/threads/new", receipt = create + "/receipt?workspaceId=project";
+        String key = "incomplete-create-001";
+        JSONObject target = new JSONObject().put("workspaceId", "project");
+        try (var server = TestServer.open(root)) {
+            var api = server.client();
+            Future<?> requests = worker.submit(() -> {
+                try (var socket = receive(server, "POST", create, key, target)) {
+                    reply(socket, 409, "{\"error\":\"check\",\"reason\":\"OUTCOME_UN");
+                }
+                try (var socket = receive(server, "GET", receipt, key, null)) {
+                    reply(socket, 409, "{\"error\":\"incomplete\"}", 12);
+                }
+                try (var socket = receive(server, "GET", receipt, key, null)) {
+                    reply(socket, 200, "{\"state\":\"complete\",\"id\":\"" + key + "\",\"result\":{\"id\":\"new-chat\"}}");
+                }
+                return null;
+            });
+            assertEquals("new-chat", api.call("POST", create, target, key).getString("id"));
+            requests.get(5, TimeUnit.SECONDS);
+        } finally {
+            worker.shutdownNow();
+            Files.deleteIfExists(root.resolve("test.p12"));
+            Files.deleteIfExists(root);
+        }
+    }
+
+    @Test public void unreadableModelErrorsRespectReceiptLimitAndRevocation() throws Exception {
+        Path root = Files.createTempDirectory("remote-incomplete-model-");
+        var worker = Executors.newSingleThreadExecutor();
+        String model = "/v1/command", key = "incomplete-model-001";
+        JSONObject settings = new JSONObject().put("threadId", "chat").put("op", "model")
+            .put("model", "two").put("effort", "high");
+        try (var server = TestServer.open(root)) {
+            var api = server.client();
+            Future<?> requests = worker.submit(() -> {
+                try (var socket = receive(server, "POST", model, key, settings)) {
+                    reply(socket, 202, "{\"state\":\"pending\",\"id\":\"" + key + "\"}");
+                }
+                for (String damaged : new String[]{"", "{\"error\":", "{}", "{\"error\":null}"}) {
+                    try (var socket = receive(server, "GET", model + "/receipt?threadId=chat", key, null, "wait=3")) {
+                        reply(socket, 409, damaged);
+                    }
+                }
+                try (var socket = receive(server, "POST", model, key + "-revoked", settings)) {
+                    reply(socket, 403, "{\"error\":");
+                }
+                try (var socket = receive(server, "POST", model, key + "-interrupted", settings)) {
+                    // The HTTP status is available before the connection closes mid-chunk.
+                    socket.getOutputStream().write(("HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n"
+                        + "Connection: close\r\n\r\n40\r\n{\"error\":").getBytes(StandardCharsets.US_ASCII));
+                }
+                try (var socket = receive(server, "POST", model, key + "-lost", settings)) {
+                    reply(socket, 200, "{\"accepted\":");
+                }
+                try (var socket = receive(server, "GET", model + "/receipt?threadId=chat", key + "-lost", null)) {
+                    reply(socket, 401, "{\"error\":\"revoked\"}");
+                }
+                try (var socket = receive(server, "POST", model, key + "-denied", settings)) {
+                    reply(socket, 403, "{\"error\":\"denied\"}");
+                }
+                return null;
+            });
+            var progress = new java.util.ArrayList<String>();
+            assertThrows(RemoteApi.Unconfirmed.class, () -> api.changeModel(settings, key, false, () -> progress.add(key)));
+            assertEquals(java.util.List.of(key), progress);
+            assertThrows(RemoteApi.Unconfirmed.class, () -> api.call("POST", model, settings, key + "-revoked"));
+            assertThrows(RemoteApi.Unconfirmed.class, () -> api.call("POST", model, settings, key + "-interrupted"));
+            assertThrows(RemoteApi.Unconfirmed.class, () -> api.call("POST", model, settings, key + "-lost"));
+            var denied = assertThrows(RemoteApi.ApiException.class, () -> api.call("POST", model, settings, key + "-denied"));
+            assertEquals(403, denied.status);
+            assertEquals("denied", denied.getMessage());
+            requests.get(5, TimeUnit.SECONDS);
+        } finally {
+            worker.shutdownNow();
+            Files.deleteIfExists(root.resolve("test.p12"));
+            Files.deleteIfExists(root);
+        }
+    }
+
+    @Test public void interactiveWritesRejectMismatchedReceiptsAndDistinguishUncertaintyFromRefusal() throws Exception {
+        Path root = Files.createTempDirectory("remote-rejected-receipt-");
+        var worker = Executors.newSingleThreadExecutor();
+        String create = "/v1/threads/new", model = "/v1/command", key = "interactive-receipt-";
+        JSONObject target = new JSONObject().put("baseThreadId", "base");
+        JSONObject settings = new JSONObject().put("threadId", "chat").put("op", "model")
+            .put("model", "two").put("effort", "high");
+        try (var server = TestServer.open(root)) {
+            var api = server.client();
+            Future<?> requests = worker.submit(() -> {
+                for (int i = 0; i < 3; i++) {
+                    try (var socket = receive(server, "POST", create, key + i, target)) {
+                        if (i == 2) reply(socket, 409, "{\"error\":\"denied\"}");
+                    }
+                    if (i == 2) break;
+                    try (var socket = receive(server, "GET", create + "/receipt?baseThreadId=base", key + i, null)) {
+                        if (i == 0) reply(socket, 404, "{}");
+                        else reply(socket, 200, "{\"state\":\"complete\",\"id\":\"wrong\",\"result\":{\"id\":\"other\"}}");
+                    }
+                }
+                try (var socket = receive(server, "POST", model, key + 3, settings)) {
+                    reply(socket, 409, "{\"reason\":\"OUTCOME_UNCONFIRMED\",\"error\":\"check settings\"}");
+                }
+                try (var socket = receive(server, "POST", model, key + 4, settings)) {
+                    reply(socket, 200, "{\"accepted\":true}");
+                }
+                try (var socket = receive(server, "POST", model, key + 6, settings)) {
+                    reply(socket, 504, "{}");
+                }
+                try (var socket = receive(server, "GET", model + "/receipt?threadId=chat", key + 6, null)) {
+                    reply(socket, 404, "{}");
+                }
+                try (var socket = (SSLSocket) server.socket.accept()) {
+                    InputStream input = socket.getInputStream();
+                    assertTrue(readHttpLine(input).startsWith("GET /v1/models?threadId=chat HTTP/"));
+                    assertEquals("Bearer test", headers(input).get("Authorization"));
+                    reply(socket, 200, "{\"current\":{\"model\":\"two\",\"effort\":\"high\"}}");
+                }
+                try (var socket = receive(server, "POST", model, key + 5, settings)) {
+                    reply(socket, 202, "{\"state\":\"pending\",\"id\":\"" + key + "5\"}");
+                }
+                server.socket.setSoTimeout(400);
+                assertThrows(java.net.SocketTimeoutException.class, server.socket::accept);
+                return null;
+            });
+            assertThrows(RemoteApi.Unconfirmed.class, () -> api.call("POST", create, target, key + 0));
+            assertThrows(RemoteApi.Unconfirmed.class, () -> api.call("POST", create, target, key + 1));
+            assertEquals(409, assertThrows(RemoteApi.ApiException.class, () -> api.call("POST", create, target, key + 2)).status);
+            assertThrows(RemoteApi.Unconfirmed.class, () -> api.call("POST", model, settings, key + 3));
+            assertTrue(api.call("POST", model, settings, key + 4).getBoolean("accepted"));
+            api.changeModel(settings, key + 6, false, () -> fail("legacy request"));
+            assertThrows(RemoteApi.Unconfirmed.class, () -> api.submitWithReceipt(model, settings, key + 5, api::cancel));
+            requests.get(5, TimeUnit.SECONDS);
+        } finally {
+            worker.shutdownNow();
+            Files.deleteIfExists(root.resolve("test.p12"));
+            Files.deleteIfExists(root);
+        }
+    }
+
     @Test public void lostCommandsOnlyReadTheirOwnReceiptAndNeverRepeatWrites() throws Exception {
         Path root=Files.createTempDirectory("remote-receipt-");
         var worker=Executors.newSingleThreadExecutor();
         try(var server=TestServer.open(root)) {
             RemoteApi api=server.client();
-            var body=new JSONObject().put("op","start").put("text","test").put("threadId","chat+one");
+            String text = "  文\ud840\udc00\r\n".repeat(6000) + "尾部\n ";
+            var body=new JSONObject().put("op","start").put("text",text).put("threadId","chat+one");
             String key="integration-receipt-";
             Future<?> requests=worker.submit(()->{
                 for(int i=0;i<5;i++) {
@@ -196,6 +458,60 @@ public class RemoteApiUploadIntegrationTest {
         }finally{
             worker.shutdownNow();
             Files.deleteIfExists(file.toPath());
+            Files.deleteIfExists(root.resolve("test.p12"));
+            Files.deleteIfExists(root);
+        }
+    }
+
+    @Test public void pastedTextRetryReusesTheDraftAndOnlySendConfirmationConsumesIt() throws Exception {
+        Path root = Files.createTempDirectory("remote-paste-");
+        var worker = Executors.newSingleThreadExecutor();
+        String text = "  文\ud840\udc00\r\n".repeat(6000);
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        var item = ComposeAttachments.Item.pasted("pc", "origin", text);
+        item.file = root.resolve(item.id + ".bin").toFile();
+        var drafts = new java.util.ArrayList<>(java.util.List.of(item));
+        try (var server = TestServer.open(root)) {
+            item.digest = PastedText.write(item.file, text, () -> false);
+            item.pendingText = null;
+            RemoteApi api = server.client();
+            String path = "/v1/upload/chunk?threadId=origin&name=" + java.net.URLEncoder.encode(item.name, "UTF-8")
+                + "&mime=text%2Fplain&key=" + item.id;
+            Future<?> requests = worker.submit(() -> {
+                for (int i = 0; i < 4; i++) try (SSLSocket socket = (SSLSocket) server.socket.accept()) {
+                    socket.setSoTimeout(5000);
+                    InputStream input = socket.getInputStream();
+                    boolean query = i % 2 == 0;
+                    assertTrue(readHttpLine(input).startsWith((query ? "GET " : "POST ") + path + " HTTP/"));
+                    var fields = headers(input);
+                    if (query) {
+                        reply(socket, 200, "{\"offset\":0}");
+                    } else {
+                        assertEquals(item.id, fields.get("Idempotency-Key"));
+                        assertEquals(Digests.sha256(text), fields.get("Upload-SHA256"));
+                        assertEquals(bytes.length, Integer.parseInt(fields.get("Content-Length")));
+                        assertArrayEquals(bytes, input.readNBytes(bytes.length));
+                        if (i == 1) reply(socket, 409, "{}");
+                        else reply(socket, 200, "{\"done\":true,\"file\":{\"id\":\"uploaded\"}}");
+                    }
+                }
+                return null;
+            });
+            java.util.concurrent.Callable<JSONObject> upload = () -> api.uploadResumable(item.file, item.chat,
+                item.name, item.mime, item.id, item.digest, api.cancellationToken(), (count, retries) -> {});
+            assertEquals(409, assertThrows(RemoteApi.ApiException.class, upload::call).status);
+            assertTrue(item.file.isFile());
+            assertTrue(item.serverId.isEmpty());
+            item.serverId = upload.call().getString("id");
+            requests.get(5, TimeUnit.SECONDS);
+            assertEquals(1, drafts.size());
+            assertEquals("uploaded", item.serverId);
+            assertArrayEquals(bytes, Files.readAllBytes(item.file.toPath()));
+            ComposeAttachments.takeSent(drafts, "pc", "origin", new org.json.JSONArray().put(item.serverId));
+            assertTrue(drafts.isEmpty());
+        } finally {
+            worker.shutdownNow();
+            Files.deleteIfExists(item.file.toPath());
             Files.deleteIfExists(root.resolve("test.p12"));
             Files.deleteIfExists(root);
         }

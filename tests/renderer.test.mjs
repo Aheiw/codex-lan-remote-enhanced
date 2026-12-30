@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import {createRenderer} from './renderer-harness.mjs';
 const context=vm.createContext({});
 vm.runInContext(fs.readFileSync(new URL('../android/app/src/main/assets/renderer/rich-message.js',import.meta.url),'utf8'),context);
 const scan=text=>context.CodexMath.scan(text);
@@ -65,6 +66,197 @@ test('completed streaming expressions replace pending tokens without changing co
   assert.equal(scan(prefix+String.raw`\)`).tokens[0].pending,false);
   assert.equal(scan('```js\nconst a = "$x$";\n```').tokens.length,0);
 });
+test('long prose preserves Markdown boundaries, indented math fences and escaped delimiters', () => {
+  const plain = 'text \u{1f310} e\u0301 ~ **bold**\r\n'.repeat(500);
+  assert.equal(scan(plain).text, plain);
+  for (const fence of ['~~~', '````']) {
+    const raw = `   ${fence}tex\nx+1\n  ${fence}\n`;
+    const before = plain + '`$code$` and \\$4\n';
+    const after = 'suffix \\(z\\)';
+    const value = scan(before + raw + after);
+    assert.equal(value.text, before + '\n\n\uE000CODEXMATH0\uE001\n\nsuffix \uE000CODEXMATH1\uE001');
+    assert.deepEqual(Array.from(value.tokens, t => [t.raw, t.latex, t.display, t.pending]),
+      [[raw, 'x+1', true, false], ['\\(z\\)', 'z', false, false]]);
+    assert.equal(scan(plain + fence + 'math\nx\n' + fence).tokens[0].latex, 'x');
+  }
+});
+
+test('sanitizing allowed blocks allocates only the output fragment and still filters other nodes', () => {
+  const {box: {document}, rich} = createRenderer();
+  const fragment = document.createDocumentFragment;
+  let fragments = 0;
+  document.createDocumentFragment = () => { fragments++; return fragment(); };
+  const result = rich.sanitize('<p>text</p>\n<pre><code class="language-js">value</code></pre>\n');
+  assert.equal(result.textContent, 'text\nvalue\n');
+  assert.equal(result.querySelector('code').className, 'language-js');
+  assert.equal(fragments, 1);
+
+  const element = document.createElement;
+  document.createElement = tag => {
+    if (tag !== 'template') return element(tag);
+    const wrapper = element('article'), keep = element('strong'), drop = element('script');
+    keep.textContent = 'keep';
+    drop.textContent = 'drop';
+    const check = element('input'), other = element('input');
+    check.setAttribute('type', 'checkbox');
+    check.setAttribute('checked', '');
+    other.setAttribute('type', 'text');
+    wrapper.append(keep, drop, check, other);
+    const content = fragment();
+    content.append(wrapper);
+    return {content};
+  };
+  const filtered = rich.sanitize('');
+  assert.equal(filtered.textContent, 'keep');
+  assert.equal(filtered.querySelectorAll('input').length, 1);
+  assert.ok(filtered.querySelector('input').disabled && filtered.querySelector('input').checked);
+  assert.equal(filtered.querySelector('article'), undefined);
+});
+
+test('plain streaming updates skip math traversal and still report late heights', () => {
+  const {box: {document}, rich, at, frame, resize, content, calls, copies, heights} = createRenderer();
+  const walk = document.createTreeWalker;
+  let walks = 0;
+  document.createTreeWalker = (...args) => { walks++; return walk(...args); };
+  const text = 'first\n\n```python\nprint("$x$")\n```\n\nlast';
+  rich.update(text, false, 1, false, true);
+  frame(16);
+  at(128);
+  rich.update(text + ' part', false, 2, false, true);
+  rich.copyBody();
+  assert.equal(copies.at(-1), 'first\nprint("$x$")\nlast part');
+  assert.equal(calls.highlight, 1);
+  assert.equal(calls.math, 0);
+  content.height = 170;
+  resize();
+  assert.deepEqual(heights.at(-1), [170, 2]);
+  assert.equal(walks, 0);
+});
+
+test('diagram lookup is lazy and restores repeated blocks in order', () => {
+  const {box, content, rich} = createRenderer();
+  const {document} = box;
+  const query = content.querySelectorAll.bind(content);
+  let lookups = 0, created = 0;
+  content.querySelectorAll = selector => {
+    if (selector === '.visual-block') lookups++;
+    return query(selector);
+  };
+  document.createComment = () => document.createTextNode('');
+  box.CodexVisual = {create() {
+    created++;
+    const section = document.createElement('section');
+    section.className = 'visual-block';
+    return section;
+  }};
+  const code = '```python\nx=1\n```';
+  const diagram = '```mermaid\ngraph LR\n```';
+  rich.update(code, false, 1, false, false);
+  assert.equal(lookups, 0);
+  const source = [code, diagram, diagram].join('\n\n');
+  rich.update(source, false, 2, false, false);
+  const [first, second] = query('.visual-block');
+  assert.notEqual(first, second);
+  second.hidden = true;
+  rich.update(source + '\n\n' + diagram, false, 3, false, false);
+  const blocks = query('.visual-block');
+  assert.equal(blocks.length, 3);
+  assert.equal(blocks[0], first);
+  assert.equal(blocks[1], second);
+  assert.equal(second.hidden, false);
+  assert.equal(lookups, 2);
+  assert.equal(created, 3);
+});
+
+test('sanitized tables and code blocks are decorated in order without rescanning the fragment', () => {
+  const {rich, box: {document}, content, calls} = createRenderer();
+  const element = document.createElement;
+  const proto = Object.getPrototypeOf(content), query = proto.querySelectorAll;
+  const lookups = [];
+  proto.querySelectorAll = function(selector) {
+    if (this.nodeType === 11 || this === content) lookups.push(selector);
+    return query.call(this, selector);
+  };
+  document.createElement = tag => {
+    if (tag !== 'template') return element(tag);
+    const tree = document.createDocumentFragment();
+    const wrapper = element('article'), table = element('table'), cell = element('td');
+    const pre = element('pre'), code = element('code'), blocked = element('form');
+    cell.textContent = 'cell';
+    table.append(cell);
+    code.className = 'language-python';
+    code.textContent = 'x=1';
+    pre.append(code);
+    blocked.append(element('table'));
+    wrapper.append(table, blocked, pre);
+    tree.append(wrapper);
+    return {content: tree};
+  };
+  rich.update('first', false, 1, false, true);
+  rich.update('second', false, 2, false, false);
+  assert.deepEqual(content.childNodes.map(n => n.className), ['wide', '', 'code-block']);
+  assert.equal(content.childNodes[1].textContent, '');
+  assert.deepEqual(lookups.filter(s => ['table', 'pre', 'a.chat-picture[data-picture]'].includes(s)), []);
+  assert.equal(content.querySelector('table').textContent, 'cell');
+  assert.equal(content.querySelector('code').textContent, 'x=1');
+  assert.equal(calls.highlight, 1);
+});
+
+test('an already loaded local picture survives updates only within its file scope', () => {
+  const {rich, content, ready, images, pictures} = createRenderer();
+  const text = 'image ![sample](file.png)';
+  const update = (version, scope) => rich.update(text, false, version, false, false, false, false, scope);
+  update(1, 7);
+  rich.showPicture('file.png', 1, 'image/png', 'AA==');
+  images[0].onload();
+  const frame = content.querySelector('.picture-frame');
+  assert.ok(frame);
+  update(2, 7);
+  assert.equal(content.querySelector('.picture-frame'), frame);
+  assert.deepEqual(ready, [['file.png', 1], ['file.png', 2]]);
+  update(3, 8);
+  assert.equal(frame.isConnected, false);
+  assert.equal(content.querySelector('.picture-frame'), undefined);
+  assert.deepEqual(pictures, [['file.png', 1], ['file.png', 3]]);
+});
+
+test('height checks follow display math across completion, correction and failed renders', () => {
+  const {box, content, rich, resize, frame, heights, hide} = createRenderer();
+  const query = content.querySelectorAll.bind(content);
+  let scrollChecks = 0;
+  content.querySelectorAll = selector => {
+    if (selector === '.math-scroll') scrollChecks++;
+    return query(selector);
+  };
+  rich.update('inline $x$', false, 1, false, false);
+  assert.ok(content.querySelector('.math-inline'));
+  resize();
+  assert.equal(scrollChecks, 0);
+  rich.update('$$y$$', false, 2, false, true);
+  const scroller = content.querySelector('.math-scroll');
+  scroller.clientWidth = 100;
+  scroller.scrollWidth = 150;
+  rich.update('$$y$$', false, 3, false, false);
+  assert.ok(scroller.classList.contains('is-scrollable'));
+  hide(true);
+  scroller.scrollWidth = 50;
+  resize();
+  assert.ok(scroller.classList.contains('is-scrollable'));
+  hide(false);
+  assert.equal(scroller.classList.contains('is-scrollable'), false);
+  const checked = scrollChecks;
+  rich.update('plain', false, 4, false, false);
+  frame(32);
+  assert.equal(scrollChecks, checked);
+  rich.update('$$z$$', false, 5, false, false);
+  const beforeFailure = scrollChecks;
+  box.marked.parse = () => { throw Error('synthetic parse error'); };
+  rich.update('fallback', false, 6, false, false);
+  resize();
+  assert.equal(content.textContent, 'fallback');
+  assert.equal(scrollChecks, beforeFailure);
+  assert.deepEqual(heights.at(-1), [120, 6]);
+});
 test('bundled renderers actually parse math and highlight common languages offline',()=>{
   const sandbox=vm.createContext({console});const base=new URL('../android/app/src/main/assets/renderer/',import.meta.url);
   for(const file of ['marked.min.js','highlight.min.js','highlight-extra.js','katex.min.js'])vm.runInContext(fs.readFileSync(new URL(file,base),'utf8'),sandbox);
@@ -74,98 +266,184 @@ test('bundled renderers actually parse math and highlight common languages offli
   assert.match(sandbox.marked.parse('- one\n  - nested\n\n~~done~~'),/<del>done<\/del>/);
 });
 test('streaming rich rendering rate-limits full parses and flushes the latest text before copying',()=>{
-  const makeNode=(type,tag='')=>{
-    const attrs=new Map(),listeners=new Map(),style={};
-    const node={
-      nodeType:type,tagName:tag.toUpperCase(),childNodes:[],parentNode:null,hidden:false,style,
-      dataset:new Proxy({},{get:(_,k)=>attrs.get('data-'+k),set:(_,k,v)=>{attrs.set('data-'+k,String(v));return true;}}),
-      classList:{contains:name=>String(node.className||'').split(/\s+/).includes(name),add:name=>{if(!node.classList.contains(name))node.className=(node.className?node.className+' ':'')+name;}},
-      get firstChild(){return node.childNodes[0]||null;},
-      get nextSibling(){const s=node.parentNode?.childNodes||[];const idx=s.indexOf(node);return idx>=0?s[idx+1]||null:null;},
-      get textContent(){return type===3?node.nodeValue:node.childNodes.map(c=>c.textContent).join('');},
-      set textContent(v){node.childNodes=[];if(type===3)node.nodeValue=String(v);else if(v)node.append(makeText(String(v)));},
-      set innerHTML(v){node.childNodes=[];if(v)node.append(makeText(String(v)));},
-      append(...items){for(const item of items){if(typeof item==='string')node.append(makeText(item));else if(item.nodeType===11){for(const c of [...item.childNodes])node.append(c);}else{if(item.parentNode)item.parentNode.childNodes=item.parentNode.childNodes.filter(x=>x!==item);item.parentNode=node;node.childNodes.push(item);}}},
-      replaceChildren(...items){node.childNodes=[];node.append(...items);},
-      replaceWith(rep){const p=node.parentNode;if(!p)return;const idx=p.childNodes.indexOf(node);const list=rep.nodeType===11?[...rep.childNodes]:[rep];for(const x of list)x.parentNode=p;p.childNodes.splice(idx,1,...list);node.parentNode=null;},
-      hasAttribute:k=>attrs.has(k),getAttribute:k=>attrs.get(k)??null,setAttribute:(k,v)=>attrs.set(k,String(v)),
-      addEventListener:(ev,fn)=>{if(!listeners.has(ev))listeners.set(ev,[]);listeners.get(ev).push(fn);},
-      click(){for(const fn of listeners.get('click')||[])fn({preventDefault(){}});},
-      querySelector(sel){return node.querySelectorAll(sel)[0]||null;},
-      querySelectorAll(sel){
-        const out=[],match=n=>n.nodeType===1&&(sel==='table'?n.tagName==='TABLE':sel==='pre'?n.tagName==='PRE':sel==='code'?n.tagName==='CODE':false);
-        const walk=n=>{for(const c of n.childNodes){if(match(c))out.push(c);walk(c);}};walk(node);return out;
-      },
-      getBoundingClientRect:()=>({height:120})
-    };
-    return node;
-  };
-  const makeText=v=>{const t=makeNode(3);t.nodeValue=String(v);return t;};
-  const content=makeNode(1,'div');content.id='content';
-  const copied=[],heights=[],timers=new Map();let katexCalls=0,hljsCalls=0,streamFinishCalls=0,cloneCalls=0,markdownCalls=0,clock=0,timerId=0;
-  content.cloneNode=()=>{cloneCalls++;return content;};
-  const doc={
-    documentElement:{dataset:{}},
-    createElement:tag=>{
-      if(tag==='template'){
-        const tpl={content:makeNode(11)};
-        Object.defineProperty(tpl,'innerHTML',{set(html){
-          tpl.content.childNodes=[];
-          const p=makeNode(1,'p');p.append(makeText(html.replace(/<\/?p>/g,'')));
-          const pre=makeNode(1,'pre'),code=makeNode(1,'code');code.className='language-python';code.append(makeText('x=1'));pre.append(code);
-          tpl.content.append(p,pre);
-        }});
-        return tpl;
-      }
-      return makeNode(1,tag);
-    },
-    createDocumentFragment:()=>makeNode(11),
-    createTextNode:makeText,
-    createTreeWalker(rootNode){
-      const flat=[];const walk=n=>{for(const c of n.childNodes){if(c.nodeType===3)flat.push(c);else walk(c);}};walk(rootNode);
-      let idx=-1;return {get currentNode(){return flat[idx];},nextNode(){idx++;return idx<flat.length;}};
-    },
-    getElementById:id=>id==='content'?content:null
-  };
-  const runTimers=()=>{for(const [id,timer] of [...timers])if(timer.at<=clock){timers.delete(id);timer.callback();}};
-  const sandbox=vm.createContext({
-    document:doc,
-    NodeFilter:{SHOW_TEXT:4},
-    ResizeObserver:class{observe(){}},
-    requestAnimationFrame:()=>{},
-    setTimeout:(callback,delay)=>{const id=++timerId;timers.set(id,{callback,at:clock+delay});return id;},
-    clearTimeout:id=>timers.delete(id),
-    Date:{now:()=>clock},
-    URL,
-    marked:{use(){},parse:text=>{markdownCalls++;return '<p>'+text+'</p>';}},
-    katex:{renderToString(l){katexCalls++;return '<span>'+l+'</span>';},render(){}},
-    hljs:{getLanguage:l=>l==='python',highlight(c){hljsCalls++;return {value:'<b>'+c+'</b>'};}},
-    CodexStream:{update(){},finish(){streamFinishCalls++;}},
-    CodexNative:{copyCode:v=>copied.push(v),heightChanged:(h,v)=>heights.push([h,v])}
-  });
-  vm.runInContext(fs.readFileSync(new URL('../android/app/src/main/assets/renderer/rich-message.js',import.meta.url),'utf8'),sandbox);
-  sandbox.CodexRich.update('Hello $x^2$',true,1,false,true);
-  clock=40;
-  sandbox.CodexRich.update('Hello $x^2$ more',true,2,false,true);
-  clock=80;
-  sandbox.CodexRich.update('Hello $x^2$ latest',true,3,false,true);
-  assert.equal(markdownCalls,1);
-  clock=120;
-  runTimers();
-  assert.equal(markdownCalls,2);
-  assert.equal(cloneCalls,0);
-  assert.equal(katexCalls,1);
-  assert.equal(hljsCalls,1);
+  const {rich, calls, at, heights, copies, content, timers, stream} = createRenderer();
+  const prefix = 'Hello $x^2$\n\n```python\nx=1\n```\n\n';
+  rich.update(prefix,true,1,false,true);
+  at(40);
+  rich.update(prefix+'more',true,2,false,true);
+  at(80);
+  rich.update(prefix+'latest',true,3,false,true);
+  assert.equal(calls.parses,1);
+  at(120);
+  assert.equal(calls.parses,2);
+  assert.equal(calls.clone,0);
+  assert.equal(calls.math,1);
+  assert.equal(calls.highlight,1);
   assert.equal(heights.length,2);
   assert.ok(!content.childNodes.some(child=>child.className==='message-copy'));
-  clock=130;
-  sandbox.CodexRich.update('Hello $x^2$ copy latest',true,4,false,true);
-  sandbox.CodexRich.copyBody();
-  assert.equal(markdownCalls,3);
-  assert.equal(streamFinishCalls,1);
-  assert.match(copied[0],/x\^2/);
-  assert.match(copied[0],/copy latest/);
-  assert.doesNotMatch(copied[0],/复制正文|python/);
+  at(130);
+  rich.update(prefix+'copy latest',true,4,false,true);
+  rich.copyBody();
+  assert.equal(calls.parses,3);
+  assert.equal(calls.finish,1);
+  assert.equal(copies[0], 'Hello x^2\nx=1\ncopy latest');
+  assert.equal(timers.size, 0);
+  rich.update(prefix+'copy latest',true,5,false,false);
+  assert.equal(calls.parses, 3);
+  assert.equal(stream.state().animating, false);
+  assert.equal(stream.state().live, false);
+});
+
+test('copying a queued formula update preserves digits, adjacent expressions and unknown markers', () => {
+  const {rich, at, copies, content, timers} = createRenderer();
+  const unknown = '\uE000CODEXMATH0099\uE001';
+  const prefix = String.raw`0\(x\)\(y\)1`;
+  rich.update(prefix, false, 1, false, true);
+  at(40);
+  rich.update(`${prefix} ${unknown} $a+b$`, false, 2, false, true);
+  assert.equal(timers.size, 1);
+  rich.copyBody();
+  assert.equal(timers.size, 0);
+  assert.equal(copies.at(-1), `0xy1 ${unknown} a+b`);
+  assert.deepEqual(content.querySelectorAll('.math-inline').map(n => n.dataset.latex), ['x', 'y', 'a+b']);
+});
+
+test('unchanged completion keeps the Unicode prefix, atoms and code nodes while the tail drains', () => {
+  const {rich, stream, content, calls, at, frame, heights, copies, resize} = createRenderer();
+  const source = '甲乙丙\u{1f310}正文 $x^2$ 结尾\n\n```python\nprint("$z$")\n```';
+  rich.update(source, false, 1, false, true);
+  const first = content.firstChild, code = content.querySelector('code');
+  assert.equal(first.textContent.slice(0, 5), '甲乙丙\u{1f310}');
+  assert.ok(content.querySelector('.math-inline').hidden);
+  assert.equal(code.textContent, '');
+  frame(32);
+  const before = stream.state();
+  at(40);
+  rich.update(source, false, 2, false, false);
+  assert.equal(calls.parses, 1);
+  assert.equal(calls.replacements, 1);
+  assert.equal(content.firstChild, first);
+  assert.equal(content.querySelector('code'), code);
+  assert.equal(stream.state().live, false);
+  assert.equal(stream.state().shown, before.shown);
+  assert.equal(stream.state().total, before.total);
+  assert.deepEqual(heights, [[120, 1], [120, 2]]);
+  frame(56);
+  assert.ok(stream.state().shown > before.shown && stream.state().shown < before.total);
+  for (let time = 72; time <= 648; time += 16) frame(time);
+  assert.equal(stream.state().shown, before.total);
+  assert.equal(stream.state().animating, false);
+  assert.equal(content.querySelector('.math-inline').hidden, false);
+  assert.equal(code.textContent, 'print("$z$")\n');
+  content.height = 161;
+  resize();
+  assert.deepEqual(heights.at(-1), [161, 2]);
+  rich.copyBody();
+  assert.deepEqual(copies, ['甲乙丙\u{1f310}正文 x^2 结尾\nprint("$z$")']);
+});
+
+test('a hidden completion resumes once, drops superseded queued text and can become live again', () => {
+  const {rich, stream, calls, at, hide, frame, timers, frames, copies} = createRenderer();
+  const source = 'visible start and a long hidden tail';
+  rich.update(source, false, 1, false, true);
+  at(20);
+  rich.update(source + ' stale', false, 2, false, true);
+  hide(true);
+  at(40);
+  rich.update(source, false, 3, false, false);
+  assert.equal(calls.parses, 1);
+  assert.equal(timers.size, 0);
+  assert.equal(stream.state().live, false);
+  assert.equal(stream.state().animating, false);
+  assert.equal(stream.state().shown, 4);
+  at(80);
+  hide(false);
+  hide(false);
+  frame(96);
+  assert.equal(frames.size, 1);
+  assert.ok(stream.state().shown > 4 && stream.state().shown < stream.state().total);
+  frame(640);
+  assert.equal(frames.size, 0);
+  rich.copyBody();
+  assert.equal(copies[0], source);
+  const end = stream.state().total;
+  rich.update(source + ' more', false, 4, false, true);
+  assert.equal(stream.state().shown, end);
+  assert.equal(stream.state().live, true);
+  rich.copyBody();
+  assert.equal(copies[1], source + ' more');
+});
+
+test('changed or queued final text reparses incomplete math and fences, including same-length corrections', () => {
+  for (const [partial, final, expected] of [
+    ['prefix \\[x+y', 'prefix \\[x+y\\]', 'prefix \nx+y'],
+    ['prefix\n\n```python\nprint("$x$', 'prefix\n\n```python\nprint("$x$")\n```', 'prefix\nprint("$x$")'],
+    ['alpha text', 'omega text', 'omega text'],
+  ]) {
+    const {rich, content, calls, copies, timers, at} = createRenderer();
+    rich.update(partial, false, 1, false, true);
+    if (partial.includes('\\[')) assert.ok(content.querySelector('.math-pending'));
+    at(20);
+    rich.update(final, false, 2, false, true);
+    at(30);
+    rich.update(final, false, 3, false, false);
+    assert.equal(timers.size, 0);
+    assert.equal(calls.parses, 2);
+    assert.equal(content.querySelector('.math-pending'), undefined);
+    rich.copyBody();
+    assert.equal(copies[0], expected);
+  }
+});
+
+test('completion enables pictures at the new revision and a changed file scope detaches old links', () => {
+  const {rich, content, calls, pictures, ready, images, heights, at} = createRenderer();
+  const source = 'image ![diagram](file.png)';
+  rich.update(source, false, 1, false, true, false, false, 7);
+  const link = content.querySelector('a[data-picture]');
+  assert.ok(link);
+  assert.deepEqual(pictures, []);
+  rich.update(source, false, 2, false, false, false, false, 7);
+  assert.equal(calls.parses, 1);
+  assert.deepEqual(pictures, [['file.png', 2]]);
+  rich.showPicture('file.png', 1, 'image/png', 'AA==');
+  assert.equal(images.length, 0);
+  rich.showPicture('file.png', 2, 'image/png', 'AA==');
+  at(140);
+  rich.update(source, false, 3, false, true, false, false, 7);
+  const liveLink = content.querySelector('a[data-picture]');
+  rich.update(source, false, 4, false, false, false, false, 8);
+  assert.equal(calls.parses, 3);
+  assert.equal(link.isConnected, false);
+  assert.equal(liveLink.isConnected, false);
+  images[0].onload();
+  assert.deepEqual(ready, []);
+  assert.deepEqual(pictures.at(-1), ['file.png', 4]);
+  rich.showPicture('file.png', 4, 'image/png', 'AA==');
+  images[1].onload();
+  assert.deepEqual(ready, [['file.png', 4]]);
+  assert.deepEqual(heights.at(-1), [120, 4]);
+});
+
+test('changed display modes, reduced motion and a failed render cannot reuse the old live DOM', () => {
+  for (const mode of ['dark', 'preview', 'fullscreen', 'motion', 'failure']) {
+    const {rich, box, content, calls, stream, at} = createRenderer();
+    const source = 'first long visible value';
+    rich.update(source, false, 1, false, true);
+    if (mode === 'motion') box.matchMedia = () => ({matches: true});
+    if (mode === 'failure') {
+      const parse = box.marked.parse;
+      box.marked.parse = () => { throw new Error('synthetic failure'); };
+      at(140);
+      rich.update('failed update', false, 2, false, true);
+      box.marked.parse = parse;
+    }
+    rich.update(source, mode === 'dark', 3, mode === 'preview', false, mode === 'fullscreen');
+    assert.equal(calls.parses, 2, mode);
+    if (mode === 'preview') assert.ok(content.querySelector('.message-copy'));
+    if (mode === 'motion') assert.equal(stream.state().shown, stream.state().total);
+    rich.copyBody();
+    assert.equal(content.firstChild.textContent, source);
+  }
 });
 
 test('SVG picture preview uses a decodable data URL and signals the loaded image', () => {

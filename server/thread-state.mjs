@@ -101,6 +101,8 @@ function summarizeTurn(turn) {
   return {
     id: turn.turnId,
     status: turn.status,
+    ...(turn.replyPending ? {replyPending:true} : {}),
+    ...(turn.startEstimated ? {startEstimated:true} : {}),
     startedAtMs: turn.turnStartedAtMs,
     durationMs: turn.durationMs,
     failureReason: taskFailure(turn),

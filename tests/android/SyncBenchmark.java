@@ -15,6 +15,8 @@ import org.json.JSONObject;
 public final class SyncBenchmark {
     interface Operation { int run() throws Exception; }
     private static final boolean JSON_REPORT = Boolean.getBoolean("codex.benchmark.json");
+    private static final boolean JVM_COUNTERS = JSON_REPORT && Boolean.getBoolean("codex.benchmark.jvm");
+    private static final int WARMUP = Integer.getInteger("codex.benchmark.warmup", 4);
 
     private static JSONArray raw(long[] values) {
         var result = new JSONArray();
@@ -27,7 +29,18 @@ public final class SyncBenchmark {
         if (!memory.isThreadAllocatedMemoryEnabled()) throw new IllegalStateException("Thread allocation counters required");
         long[] samples = new long[7];
         long[] allocated = new long[7];
-        for (int pass = -4; pass < samples.length; pass++) {
+        var collectors = JVM_COUNTERS ? ManagementFactory.getGarbageCollectorMXBeans() : null;
+        var compiler = JVM_COUNTERS ? ManagementFactory.getCompilationMXBean() : null;
+        long[] gcMillis = JVM_COUNTERS ? new long[samples.length] : null;
+        long[] jitMillis = JVM_COUNTERS ? new long[samples.length] : null;
+        if (WARMUP < 1) throw new IllegalArgumentException("positive warmup batch count required");
+        for (int pass = -WARMUP; pass < samples.length; pass++) {
+            // Sample process-wide counters outside both the allocation and latency intervals.
+            long gc = 0, jit = 0;
+            if (JVM_COUNTERS) {
+                for (var collector : collectors) gc += collector.getCollectionTime();
+                jit = compiler.getTotalCompilationTime();
+            }
             long before = memory.getCurrentThreadAllocatedBytes();
             long start = System.nanoTime();
             for (int i = 0; i < count; i++) {
@@ -35,10 +48,17 @@ public final class SyncBenchmark {
             }
             if (pass >= 0) samples[pass] = (System.nanoTime() - start) / count;
             if (pass >= 0) allocated[pass] = (memory.getCurrentThreadAllocatedBytes() - before) / count;
+            if (JVM_COUNTERS && pass >= 0) {
+                for (var collector : collectors) gcMillis[pass] += collector.getCollectionTime();
+                gcMillis[pass] -= gc;
+                jitMillis[pass] = compiler.getTotalCompilationTime() - jit;
+            }
         }
         if (JSON_REPORT) {
-            System.out.println(new JSONObject().put("name",name).put("iterations",count)
-                .put("nsPerOp",raw(samples)).put("bytesPerOp",raw(allocated)));
+            JSONObject report = new JSONObject().put("name",name).put("iterations",count)
+                .put("nsPerOp",raw(samples)).put("bytesPerOp",raw(allocated));
+            if (JVM_COUNTERS) report.put("warmup",WARMUP).put("gcMsPerBatch",raw(gcMillis)).put("jitMsPerBatch",raw(jitMillis));
+            System.out.println(report);
             return;
         }
         Arrays.sort(samples);
@@ -545,6 +565,60 @@ public final class SyncBenchmark {
         }
     }
 
+    private enum PageCase { STREAM, SWITCH, FIRST }
+
+    private static void pagedHistory(int size, int window, int count, PageCase scenario, boolean rows) throws Exception {
+        boolean switchPage = scenario == PageCase.SWITCH;
+        JSONObject[] pages = new JSONObject[2], frames = new JSONObject[2];
+        JSONArray order = new JSONArray(), recent = new JSONArray();
+        for (int i = size - 5; i < size; i++) order.put("t" + i);
+        for (int i = size - window; i < size - 1; i++) recent.put(turn(i, false, "cached " + i));
+        for (int f = 0; f < 2; f++) {
+            pages[f] = changesThread("chat", size, false).put("nextCursor", "more");
+            JSONArray turns = new JSONArray();
+            for (int i = 0; i < recent.length(); i++) turns.put(recent.getJSONObject(i));
+            turns.put(turn(size - 1, true, "stream " + f));
+            frames[f] = new JSONObject().put("id", "chat").put("ready", true).put("historyReady", true)
+                .put("historyPartial", true).put("recentTurnOrder", order).put("activeTurnId", "t" + (size - 1))
+                .put("turns", turns);
+        }
+        String name = (rows ? "page to rows/" : "page/") + size + "+" + window + " "
+            + scenario.name().toLowerCase(java.util.Locale.ROOT);
+        SentMessages sent = new SentMessages();
+        ChatRows.History history = new ChatRows.History();
+        for (int step = 0; step < 4; step++) {
+            JSONObject live = frames[step % 2], page = pages[switchPage ? step % 2 : 0];
+            JSONObject projected = sent.project(live, page);
+            JSONArray merged = projected.getJSONArray("turns");
+            if (merged.length() != size || projected.has("nextCursor")) throw new AssertionError(name);
+            for (int i = 0; i < size; i++) {
+                int local = i + window - size;
+                JSONObject expected = local < 0 ? page.getJSONArray("turns").getJSONObject(i)
+                    : live.getJSONArray("turns").getJSONObject(local);
+                if (merged.getJSONObject(i) != expected) throw new AssertionError(name + " at " + i);
+            }
+        }
+        measure(name, count, size, new Operation() {
+            int step;
+            public int run() throws Exception {
+                int f = step++ & 1;
+                SentMessages messages = scenario == PageCase.FIRST ? new SentMessages() : sent;
+                JSONObject projected = messages.project(frames[f], pages[switchPage ? f : 0]);
+                JSONArray merged = projected.getJSONArray("turns");
+                if (merged.getJSONObject(size - 1) != frames[f].getJSONArray("turns").getJSONObject(window - 1))
+                    throw new AssertionError(name);
+                if (rows) {
+                    ChatRows.History cache = scenario == PageCase.FIRST ? new ChatRows.History() : history;
+                    var prepared = ProcessRows.prepare(ChatRows.build(projected, cache));
+                    if (prepared.size() != 5 * size) throw new AssertionError(name);
+                    if (!(f == 0 ? "stream 0" : "stream 1").equals(prepared.get(prepared.size() - 1).data.optString("text")))
+                        throw new AssertionError(name);
+                }
+                return merged.length();
+            }
+        });
+    }
+
     private static void changesScenario(String name, int size, int background) throws Exception {
         JSONArray threads = new JSONArray();
         threads.put(changesThread("chat", size, true));
@@ -731,6 +805,37 @@ public final class SyncBenchmark {
             rowCache(50, 4, CacheCase.EDITED);
             rowCache(50, 4, CacheCase.RESIZED);
             for (int width : new int[]{1, 2, 3, 5, 32, 100, 200}) rowCache(50, width, CacheCase.ALIGNED);
+            return;
+        }
+        if (args.length == 1 && "--paged-history".equals(args[0])) {
+            for (PageCase replace : new PageCase[]{PageCase.STREAM, PageCase.SWITCH}) {
+                pagedHistory(15, 5, 10000, replace, false);
+                pagedHistory(15, 50, 5000, replace, false);
+                pagedHistory(150, 50, 2500, replace, false);
+                pagedHistory(1500, 50, 300, replace, false);
+            }
+            pagedHistory(150, 50, 500, PageCase.STREAM, true);
+            pagedHistory(1500, 50, 50, PageCase.STREAM, true);
+            pagedHistory(150, 50, 250, PageCase.SWITCH, true);
+            return;
+        }
+        if (args.length == 2 && "--page-cache".equals(args[0])) {
+            // A single workload per JVM avoids carrying the previous scenario's compilation profile.
+            if ("wide".equals(args[1])) rowCache(50, 32, CacheCase.ALIGNED);
+            else {
+                PageCase scenario = PageCase.valueOf(args[1].toUpperCase(java.util.Locale.ROOT));
+                pagedHistory(1500, 50, scenario == PageCase.STREAM ? 50 : 20, scenario, true);
+            }
+            return;
+        }
+        if (args.length == 1 && "--page-cache".equals(args[0])) {
+            for (PageCase scenario : PageCase.values()) {
+                pagedHistory(150, 50, scenario == PageCase.STREAM ? 500 : 250, scenario, true);
+                pagedHistory(1500, 50, scenario == PageCase.STREAM ? 50 : 20, scenario, true);
+            }
+            rowCache(50, 4, CacheCase.ALIGNED);
+            rowCache(50, 4, CacheCase.EDITED);
+            rowCache(50, 32, CacheCase.ALIGNED);
             return;
         }
         if ((args.length == 1 || args.length == 2) && "--turn-order".equals(args[0])) {

@@ -363,7 +363,7 @@ final class PromptManagerDialog {
 
             if (isSaved) {
                 Button delBtn = compactActionButton("删除", false);
-                delBtn.setOnClickListener(v -> new AlertDialog.Builder(activity)
+                delBtn.setOnClickListener(v -> ui.showChatDialog(new AlertDialog.Builder(activity)
                     .setTitle("删除提示词？")
                     .setMessage("将从 Codex-X 提示词库中删除「" + title + "」。")
                     .setPositiveButton("删除", (d, w) -> {
@@ -371,8 +371,7 @@ final class PromptManagerDialog {
                             runMutation("/v1/prompts/delete", new JSONObject().put("id", id), "已删除 " + title);
                         } catch (Exception ignored) {}
                     })
-                    .setNegativeButton("取消", null)
-                    .show());
+                    .setNegativeButton("取消", null)));
                 actions.addView(delBtn, compactParams(ui.dp(8)));
             } else if (overridden) {
                 Button resetBtn = compactActionButton("恢复默认", false);

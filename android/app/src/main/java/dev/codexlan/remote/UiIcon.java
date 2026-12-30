@@ -59,7 +59,12 @@ final class UiIcon extends Drawable {
             case "voice":line(canvas,5,10,5,14);line(canvas,8.5f,6,8.5f,18);line(canvas,12,9,12,15);line(canvas,15.5f,4,15.5f,20);line(canvas,19,10,19,14);break;
             case "plus":line(canvas,12,5,12,19);line(canvas,5,12,19,12);break;
             case "pin":path.reset();path.moveTo(8,3);path.lineTo(16,3);path.lineTo(15,11);path.lineTo(19,15);path.lineTo(5,15);path.lineTo(9,11);path.close();canvas.drawPath(path,paint);line(canvas,12,15,12,22);break;
-            case "folder": path.reset();path.moveTo(3,7);path.lineTo(3,5);path.quadTo(3,3,5,3);path.lineTo(10,3);path.lineTo(12,6);path.lineTo(20,6);path.quadTo(22,6,22,8);path.lineTo(20,20);path.lineTo(3,20);path.close();canvas.drawPath(path,paint);line(canvas,3,9,21,9);break;
+            case "folderPlus":
+            case "folder":
+                path.reset();path.moveTo(3,7);path.lineTo(3,5);path.quadTo(3,3,5,3);path.lineTo(10,3);path.lineTo(12,6);path.lineTo(20,6);path.quadTo(22,6,22,8);path.lineTo(20,20);path.lineTo(3,20);path.close();canvas.drawPath(path,paint);
+                if (name.equals("folderPlus")) {line(canvas,9,13,15,13);line(canvas,12,10,12,16);}
+                else line(canvas,3,9,21,9);
+                break;
             case "phone": canvas.drawRoundRect(6,2,18,22,3,3,paint);line(canvas,10,5,14,5);line(canvas,11,19,13,19);break;
             case "desktop": canvas.drawRoundRect(2,3,22,17,2,2,paint);line(canvas,12,17,12,22);line(canvas,7,22,17,22);break;
             case "download": line(canvas,12,3,12,15);line(canvas,7,10,12,15);line(canvas,12,15,17,10);line(canvas,4,16,4,21);line(canvas,4,21,20,21);line(canvas,20,21,20,16);break;

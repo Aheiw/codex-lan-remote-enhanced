@@ -63,6 +63,15 @@ final class RemoteApi {
     });
     static { deadlines.setRemoveOnCancelPolicy(true); }
     static class ApiException extends Exception {final int status;ApiException(int status,String message){super(message);this.status=status;}}
+    private static final class IncompleteResponse extends ApiException {
+        IncompleteResponse(int status, String message) { super(status, message); }
+    }
+    static class Unconfirmed extends Exception {
+        Unconfirmed(String message) { super(message); }
+    }
+    static final class MissingReceipt extends Unconfirmed {
+        MissingReceipt() { super("电脑暂不支持查询回执，请先检查操作结果"); }
+    }
     private static final class OffsetChanged extends ApiException {
         OffsetChanged() { super(409, "电脑端断点已更新，请重新查询"); }
     }
@@ -399,23 +408,27 @@ final class RemoteApi {
     private static String responseText(HttpsURLConnection connection, int status, int limit, long deadline) throws Exception {
         if (status < 0) throw new java.io.EOFException("未收到电脑响应");
         InputStream input = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
-        if (input == null && status >= 400) throw new ApiException(status, "请求失败（" + status + "）");
+        if (input == null && status >= 400) throw new IncompleteResponse(status, "请求失败（" + status + "）");
         if (input == null) throw new java.io.EOFException("电脑未返回数据");
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (input) {
             byte[] buffer = new byte[8192];
             for (int n; (n = input.read(buffer)) != -1;) {
                 if (deadline != 0 && System.nanoTime() >= deadline) throw new java.net.SocketTimeoutException();
-                if (n > limit - bytes.size()) throw new ApiException(status, "返回内容过大");
+                if (n > limit - bytes.size()) throw new IncompleteResponse(status, "返回内容过大");
                 bytes.write(buffer, 0, n);
             }
         }
         if (deadline != 0 && System.nanoTime() >= deadline) throw new java.net.SocketTimeoutException();
-        if (status == 200 && connection.getContentEncoding() == null && connection.getContentLengthLong() > bytes.size())
+        if (connection.getContentEncoding() == null && connection.getContentLengthLong() > bytes.size()) {
+            if (status >= 400) throw new IncompleteResponse(status, "响应未完成");
             throw new java.io.EOFException("响应未完成");
+        }
         return bytes.toString("UTF-8");
     }
     JSONObject call(String method, String path, JSONObject body, String operationId) throws Exception {
+        if ("POST".equals(method) && operationId != null && body != null && supportsPending(path, body))
+            return submitWithReceipt(path, body, operationId, () -> {});
         if (!"POST".equals(method) || !"/v1/command".equals(path) || operationId == null || body == null)
             return call(method,path,body,operationId,8000,30000);
         long generation = cancellationToken();
@@ -424,29 +437,137 @@ final class RemoteApi {
         } catch (Exception failure) {
             if (failure instanceof NotSent ||
                     !(ReconnectPolicy.transportFailed(failure) || failure instanceof org.json.JSONException)) throw failure;
-            JSONObject result = commandReceipt(body.getString("threadId"), operationId, generation);
+            String pathToReceipt = "/v1/command/receipt?threadId=" + java.net.URLEncoder.encode(body.getString("threadId"), "UTF-8");
+            JSONObject result = operationReceipt(pathToReceipt, operationId, generation);
+            if (result != null) return result;
+            throw failure;
+        }
+    }
+    private enum ReceiptRequest {
+        SUBMIT, CHECK, WAIT;
+
+        boolean lostAccess(int status, Exception failure) {
+            if (status != 401 && status != 403) return false;
+            // Only a complete refusal on the original POST can rule out a write.
+            return this != SUBMIT || failure instanceof IncompleteResponse || failure instanceof java.io.IOException;
+        }
+    }
+
+    private static boolean supportsPending(String path, JSONObject body) {
+        return "/v1/threads/new".equals(path) || "/v1/command".equals(path) && "model".equals(body.optString("op"));
+    }
+
+    // A 409 can carry either a refusal or OUTCOME_UNCONFIRMED. The status alone cannot decide.
+    private static boolean needsReceiptCheck(ApiException error) {
+        return error instanceof IncompleteResponse || error.status >= 500 || error.status == 408;
+    }
+
+    void changeModel(JSONObject request, String id, boolean alreadySelected, Runnable pending) throws Exception {
+        long generation = cancellationToken();
+        try {
+            submitWithReceipt("/v1/command", request, id, pending);
+        } catch (MissingReceipt legacy) {
+            if (alreadySelected || generation != cancellationToken()) throw legacy;
+            String chat = java.net.URLEncoder.encode(request.getString("threadId"), "UTF-8");
+            JSONObject response;
+            try {
+                response = call("GET", "/v1/models?threadId=" + chat, null, null, 3000, 3500, 3500, generation);
+            } catch (Exception unavailable) {
+                throw legacy;
+            }
+            if (generation != cancellationToken() || !ModelPresentation.applied(request, response.optJSONObject("current"), "effort"))
+                throw legacy;
+        }
+    }
+
+    JSONObject submitWithReceipt(String path, JSONObject input, String id, Runnable pending) throws Exception {
+        if (!supportsPending(path, input) || id == null || id.isEmpty()) throw new IllegalArgumentException("无效的操作");
+        boolean create = "/v1/threads/new".equals(path);
+        String field = create ? (input.has("workspaceId") ? "workspaceId" : "baseThreadId") : "threadId";
+        String receipt = path + "/receipt?" + field + "=" + java.net.URLEncoder.encode(input.getString(field), "UTF-8");
+        long generation = cancellationToken();
+        // A cold creator can spend 20 s each on initialization, start, title and project.
+        // Only confirmed pending work gets this longer, absolute deadline.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(create ? 100 : 50);
+        boolean acknowledged = false;
+        try {
+            // Older gateways ignore Prefer and return the final result on this connection.
+            JSONObject result = call("POST", path, input, id, create ? 4500 : 4000, create ? 20000 : 9000,
+                create ? 24500 : 13000, generation, ReceiptRequest.SUBMIT);
+            if (validResult(create, result)) return result;
+            acknowledged = "pending".equals(result.optString("state")) && id.equals(result.opt("id"));
+        } catch (ApiException error) {
+            if (!needsReceiptCheck(error)) throw error;
+        } catch (Exception failure) {
+            if (failure instanceof NotSent || !(ReconnectPolicy.transportFailed(failure)
+                    || failure instanceof org.json.JSONException)) throw failure;
+        }
+        if (acknowledged) pending.run();
+        JSONObject result = operationReceipt(receipt, id, generation, deadline, acknowledged, pending);
+        if (validResult(create, result)) return result;
+        throw new Unconfirmed(create ? "请先检查会话列表，避免重复创建" : "请刷新当前聊天核对模型设置");
+    }
+
+    private static boolean validResult(boolean create, JSONObject result) {
+        if (result == null || result.has("state")) return false;
+        if (create) return result.opt("id") instanceof String id && id.matches("[a-zA-Z0-9_-]{1,128}");
+        return Boolean.TRUE.equals(result.opt("accepted"));
+    }
+
+    JSONObject createWorkspace(String rootId, String name, String id) throws Exception {
+        if (!WorkspaceCatalog.validRootId(rootId) || !WorkspaceCatalog.validName(name))
+            throw new ApiException(400, "请选择已授权的父目录并填写有效名称");
+        long generation = cancellationToken();
+        JSONObject input = new JSONObject().put("rootId", rootId).put("name", name);
+        try {
+            return call("POST", "/v1/workspaces/new", input, id, 4500, 45000, 50000, generation);
+        } catch (Exception failure) {
+            if (!(ReconnectPolicy.transportFailed(failure) || failure instanceof org.json.JSONException)) throw failure;
+            JSONObject result = operationReceipt("/v1/workspaces/receipt", id, generation);
             if (result != null) return result;
             throw failure;
         }
     }
     // The POST may already be running. Only read its receipt, never issue a second write.
-    private JSONObject commandReceipt(String thread, String id, long generation) throws Exception {
-        String path = "/v1/command/receipt?threadId=" + java.net.URLEncoder.encode(thread, "UTF-8");
+    private JSONObject operationReceipt(String path, String id, long generation) throws Exception {
+        return operationReceipt(path, id, generation, 0, false, null);
+    }
+    private JSONObject operationReceipt(String path, String id, long generation, long pendingDeadline,
+                                        boolean acknowledged, Runnable pending) throws Exception {
         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(6);
-        for (int delay : new int[]{0, 200, 600, 1400}) {
+        int[] delays = {0, 200, 600, 1400};
+        // Extend the check only while the gateway still recognizes this exact write.
+        int misses = 0;
+        long lastRequest = System.nanoTime();
+        for (int attempt = 0; misses < delays.length; attempt++) {
+            int delay = delays[Math.min(attempt, delays.length - 1)];
+            if (acknowledged) delay = Math.max(0, delay - (int) TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lastRequest));
+            long limit = acknowledged ? pendingDeadline : until;
             if (generation != cancellationToken() || Thread.currentThread().isInterrupted()
-                    || until - System.nanoTime() <= TimeUnit.MILLISECONDS.toNanos(delay)) break;
+                    || limit - System.nanoTime() <= TimeUnit.MILLISECONDS.toNanos(delay)) break;
             if (delay != 0) Thread.sleep(delay);
-            int remaining = (int) TimeUnit.NANOSECONDS.toMillis(until - System.nanoTime());
+            lastRequest = System.nanoTime();
+            int remaining = (int) TimeUnit.NANOSECONDS.toMillis(limit - lastRequest);
             if (remaining <= 0) break;
+            misses++;
             try {
-                JSONObject ack = call("GET", path, null, id, 2000, 2000, Math.min(remaining, 2500), generation);
+                ReceiptRequest lookup = acknowledged ? ReceiptRequest.WAIT : ReceiptRequest.CHECK;
+                JSONObject ack = call("GET", path, null, id, 2000, acknowledged ? 4500 : 2000,
+                    Math.min(remaining, acknowledged ? 5000 : 2500), generation, pending == null ? null : lookup);
                 if (generation != cancellationToken()) break;
                 String state = ack.optString("state");
-                if ("complete".equals(state) && id.equals(ack.optString("id"))) return ack.optJSONObject("result");
+                if (ack.has("id") && !id.equals(ack.opt("id"))) break;
+                if ("complete".equals(state) && id.equals(ack.opt("id"))) return ack.optJSONObject("result");
                 if (!"pending".equals(state) && !"unknown".equals(state)) break;
+                if ("pending".equals(state) && pending != null) {
+                    if (!acknowledged) pending.run();
+                    acknowledged = true;
+                    misses = 0;
+                }
             } catch (ApiException error) {
+                if (pending != null && error.status == 404 && !acknowledged) throw new MissingReceipt();
                 if (error.status == 404) break; // Older gateway.
+                if (pending != null && needsReceiptCheck(error)) continue;
                 throw error;
             } catch (org.json.JSONException incomplete) {
                 // A second truncated response still only warrants another read of the same receipt.
@@ -462,6 +583,9 @@ final class RemoteApi {
     }
     JSONObject probe(String path, int remainingMs) throws Exception {
         return call("GET", path, null, null, Math.min(3000, remainingMs), Math.min(5000, remainingMs), remainingMs);
+    }
+    JSONObject reload(String path, int timeoutMs) throws Exception {
+        return call("GET", path, null, null, 4000, timeoutMs, timeoutMs);
     }
     private static final String STATE_PATH = "/v1/state?delta=1&timelineReplies=1";
     private static final String STREAM_PATH = STATE_PATH + "&stream=1&replyPrefixes=2&replyAppend=1";
@@ -497,6 +621,10 @@ final class RemoteApi {
     }
     private JSONObject call(String method, String path, JSONObject body, String operationId, int connectTimeout,
                             int readTimeout, int totalTimeout, long generation) throws Exception {
+        return call(method, path, body, operationId, connectTimeout, readTimeout, totalTimeout, generation, null);
+    }
+    private JSONObject call(String method, String path, JSONObject body, String operationId, int connectTimeout,
+                            int readTimeout, int totalTimeout, long generation, ReceiptRequest receipt) throws Exception {
         HttpsURLConnection connection = open(path, connectTimeout, readTimeout);
         long requestStarted = System.nanoTime();
         int status = -1;
@@ -511,6 +639,8 @@ final class RemoteApi {
             if (timeout != null && Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException();
             connection.setRequestMethod(method); connection.setRequestProperty("Accept", "application/json");
             if (operationId != null) connection.setRequestProperty("Idempotency-Key", operationId);
+            if (receipt == ReceiptRequest.SUBMIT) connection.setRequestProperty("Prefer", "respond-async");
+            if (receipt == ReceiptRequest.WAIT) connection.setRequestProperty("Prefer", "wait=3");
             if (body != null) {
                 byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
                 connection.setDoOutput(true); connection.setRequestProperty("Content-Type", "application/json"); connection.setFixedLengthStreamingMode(bytes.length);
@@ -538,26 +668,39 @@ final class RemoteApi {
             int limit = path.startsWith("/v1/upload/chunk?") ? 65536 : 8 * 1024 * 1024;
             String text = responseText(connection,status,limit,deadline);
             requestStage = "parse";
+            if (status == 202 && receipt == ReceiptRequest.SUBMIT) {
+                JSONObject ack = new JSONObject(text);
+                if (!"pending".equals(ack.opt("state")) || !operationId.equals(ack.opt("id")))
+                    throw new java.io.EOFException("操作回执不匹配");
+                requestStage = "complete";
+                return ack;
+            }
             if (status != 200) {
-                String message="请求失败（" + status + "）";
-                try { message=new JSONObject(text).optString("error",message); } catch (org.json.JSONException ignored) {}
-                throw new ApiException(status,message);
+                String fallback = "请求失败（" + status + "）";
+                try {
+                    JSONObject problem = new JSONObject(text);
+                    if ("OUTCOME_UNCONFIRMED".equals(problem.opt("reason")))
+                        throw new Unconfirmed(problem.optString("error", fallback));
+                    if (problem.opt("error") instanceof String message && !message.trim().isEmpty())
+                        throw new ApiException(status, message);
+                } catch (org.json.JSONException ignored) {}
+                throw new IncompleteResponse(status, fallback);
             }
             JSONObject result = new JSONObject(text);
             requestStage = "complete";
             return result;
-        } catch (java.io.IOException failure) {
-            if (timeout != null && System.nanoTime() >= deadline && !(failure instanceof javax.net.ssl.SSLException)) {
-                requestFailure = new java.net.SocketTimeoutException();
-                throw requestFailure;
-            }
-            requestFailure = failure;
-            if ("connect".equals(requestStage) && "/v1/command".equals(path)
-                    && failure instanceof java.net.ConnectException refused) throw new NotSent(refused);
-            throw failure;
         } catch (Exception failure) {
             requestFailure = failure;
-            throw failure;
+            if (receipt != null && receipt.lostAccess(status, failure)) {
+                requestFailure = new Unconfirmed("回执访问权限已变化，请在电脑核对结果");
+            } else if (failure instanceof java.io.IOException && timeout != null && System.nanoTime() >= deadline
+                    && !(failure instanceof javax.net.ssl.SSLException)) {
+                requestFailure = new java.net.SocketTimeoutException();
+            } else if ("connect".equals(requestStage) && ("/v1/command".equals(path) || "/v1/threads/new".equals(path))
+                    && failure instanceof java.net.ConnectException refused) {
+                throw new NotSent(refused);
+            }
+            throw requestFailure;
         } finally {
             Diagnostics.recordRequest(
                 method,

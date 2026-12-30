@@ -32,7 +32,8 @@ foreach ($path in @(
     'server/modern-desktop.mjs', 'server/provider-balance.mjs', 'server/sidebar.mjs',
     'server/state-stream.mjs', 'server/state-sync.mjs', 'server/task-failure.mjs',
     'server/thread-state.mjs', 'server/thread-tasks.mjs', 'server/token-stats.mjs',
-    'server/turn-timeline.mjs', 'server/upload-store.mjs', 'server/user-questions.mjs'
+    'server/turn-timeline.mjs', 'server/upload-store.mjs', 'server/user-questions.mjs',
+    'server/workspace-creator.mjs', 'server/workspace-mkdir.mjs'
 )) { $sources["$prefix/$path"] = $path }
 
 $licenses = @('EasyTier-2.6.4-LICENSE.txt', "Node-$NodeVersion-LICENSE.txt", 'qrcode-LICENSE.txt', 'SOURCES.txt', 'Wintun-LICENSE.txt')

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdir,mkdtemp,rm,rmdir,readFile,writeFile} from 'node:fs/promises';
+import {mkdir,mkdtemp,rm,rmdir,readdir,readFile,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {PassThrough,Readable} from 'node:stream';
@@ -98,6 +98,23 @@ test('batch bounds, empty file, incomplete body, revocation and legacy holes',as
   assert.equal(store.activeUploads,0);
   assert.equal(store.inflight.size,0);
 });
+test('resumed verification rejects stale bytes beyond the declared end and handles a short final read', async t => {
+  const {root, store} = await fixture(t);
+  const bytes = Buffer.concat([content, Buffer.alloc(MiB / 2, 1), Buffer.alloc(MiB / 2, 2)]);
+  const begin = () => store.chunk(Readable.from([content]), batch(bytes, 0, content.length));
+  const finish = () => store.chunk(Readable.from([bytes.subarray(content.length)]), batch(bytes, content.length));
+
+  await begin();
+  const [id] = await readdir(root);
+  await writeFile(path.join(root, id, 'content.partial'), Buffer.concat([bytes, content]));
+  await assert.rejects(finish(), /校验/);
+  assert.equal(store.records.size, 0);
+  assert.equal((await store.chunk(null, options)).offset, 0);
+
+  await begin();
+  const {file} = await finish();
+  assert.deepEqual(await readFile(store.records.get(file.id).path), bytes);
+});
 test('invalid final digest resets a partial transfer and a replay cannot erase the finished upload',async t=>{
  const {store}=await fixture(t);
  const digest=createHash('sha256').update(content).digest('hex');
@@ -164,6 +181,34 @@ test('concurrent uploads queue within the bound and aborted waiters release clea
  await Promise.all([first,second]);
  assert.equal(store.activeUploads,0);
  assert.equal(store.inflight.size,0);
+});
+
+test('only incoming body progress resets idle time; local copies and durable offsets are excluded',async t=>{
+  const {store}=await fixture(t);
+  const bytes=Buffer.alloc(MiB+100,5);
+  await store.chunk(Readable.from([bytes.subarray(0,MiB)]),batch(bytes,0,MiB));
+  const active=()=>store.activeFor(options.session,options.threadId);
+  let clock=100;
+  t.mock.method(performance,'now',()=>clock);
+  async function* localCopy(){
+    yield content;
+    assert.equal(store.activeUploads,1);
+    assert.deepEqual(active(),[]);
+    async function* resume(){
+      clock+=5300;
+      assert.deepEqual(active(),[{idleMs:5300,receivedBytes:0}]);
+      yield bytes.subarray(MiB,MiB+40);
+      clock+=210;
+      assert.deepEqual(active(),[{idleMs:210,receivedBytes:40}]);
+      yield bytes.subarray(MiB+40);
+      clock+=7;
+      assert.deepEqual(active(),[{idleMs:7,receivedBytes:100}]);
+    }
+    assert.equal((await store.chunk(resume(),batch(bytes,MiB))).done,true);
+    assert.deepEqual(active(),[]);
+  }
+  await store.receive(localCopy(),{...options,key:'local-copy-operation-01',local:true});
+  assert.equal(store.activeUploads,0);
 });
 
 test('a concurrent retry with the same upload key waits and reuses the stored receipt',async t=>{

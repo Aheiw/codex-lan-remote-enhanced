@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { DesktopBridge } from '../server/desktop-bridge.mjs';
+import { HistoryReader } from '../server/history-reader.mjs';
+import { ChatCreator } from '../server/chat-creator.mjs';
 import { mobileStateWindow } from '../server/state-sync.mjs';
 import { registerUploadedFile, unregisterUploadedFile } from '../server/chat-files.mjs';
 import {pendingQuestions} from '../server/user-questions.mjs';
@@ -37,6 +39,54 @@ test('native snapshots reuse only unchanged projections and invalidate history, 
   assert.equal(first.turns[0].input, undefined);
   state.turns.shift();
   assert.deepEqual(publish(3).turns.map(t=>t.id), ['b']);
+});
+
+test('a complete snapshot resolves usage once per live turn and trims in owner order', t => {
+  const bridge = new DesktopBridge([{id:'chat'}]);
+  t.after(() => bridge.close());
+  const entry = bridge.entries.get('chat');
+  entry.history = [{id:'stale'}, {id:'t2', input:'from history', usage:{total:1}}];
+  entry.turnMetrics = new Map([['t2', {total:2}]]);
+  const lookup = t.mock.method(entry.turnMetrics, 'get');
+  const turns = Array.from({length:52}, (_, i) => ({turnId:`t${i}`, status:'completed', items:[]}));
+  entry.store.apply({type:'snapshot', revision:1, conversationState:{canonicalWindow:true, turns}});
+  const first = bridge.thread('chat').turns;
+  assert.deepEqual(first.map(turn => turn.id), turns.slice(-50).map(turn => turn.turnId));
+  assert.equal(lookup.mock.callCount(), turns.length);
+  assert.ok(first.every(Object.isFrozen));
+  assert.equal(first[0].input, 'from history');
+  assert.equal(first[0].usage.total, 2);
+  entry.turnMetrics.delete('t2');
+  entry.metricsEpoch = 1;
+  const next = bridge.thread('chat').turns;
+  assert.equal(next[0].usage.total, 1);
+  assert.equal(first[0].usage.total, 2);
+  assert.equal(next[1], first[1]);
+});
+
+test('partial snapshots freeze historical rows without mutating or restoring replaced history', t => {
+  const bridge = new DesktopBridge([{id:'chat'}]);
+  t.after(() => bridge.close());
+  const entry = bridge.entries.get('chat');
+  const frozen = Object.freeze({id:'a', usage:{total:1}});
+  const newer = {id:'b', input:'newer'};
+  entry.history = [{id:'b',input:'older'}, frozen, newer, {id:'live',input:'old body'}];
+  entry.turnMetrics = new Map([['a', {total:2}]]);
+  const turns = [{turnId:'live', status:'completed', items:[]}];
+  entry.store.apply({type:'snapshot', revision:1, conversationState:{turns}});
+  const first = bridge.thread('chat').turns;
+  assert.deepEqual(first.map(turn => turn.id), ['b','a','live']);
+  assert.ok(first.every(Object.isFrozen));
+  assert.equal(first[0].input, 'newer');
+  assert.ok(!Object.isFrozen(newer));
+  assert.equal(first[1].usage.total, 2);
+  assert.equal(frozen.usage.total, 1);
+  assert.equal(first[2].input, 'old body');
+  entry.store.apply({type:'snapshot', revision:2, conversationState:{historyReplaced:true, turns}});
+  const replaced = bridge.thread('chat').turns;
+  assert.deepEqual(replaced.map(turn => turn.id), ['live']);
+  assert.equal(replaced[0].input, undefined);
+  assert.ok(Object.isFrozen(replaced[0]));
 });
 
 test('registering or removing a file refreshes unchanged attachment projections', t => {
@@ -88,6 +138,31 @@ test('native FIFO preserves desktop queued messages and removal targets the live
   assert.deepEqual(bridge.snapshot()[0].queuedMessages.map(row=>row.text),['first','second','third']);
   await bridge.command('active',{op:'queue-remove',messageId:'desktop'});assert.deepEqual(removed,['active','desktop','owner']);await assert.rejects(bridge.command('active',{op:'queue-remove',messageId:'unknown'}),/变化/);
 });
+test('a long queue snapshot can be edited and sent without cutting the original text', async t => {
+  const { bridge, client } = fixture([{id:'active'}]);
+  t.after(() => bridge.close());
+  let queue = [];
+  const sent = [];
+  client.refreshQueue = async () => structuredClone(queue);
+  client.setQueuedFollowUps = async (id, messages) => {
+    queue = messages;
+    client.emit('queuedMessages', {conversationId:id, messages});
+  };
+  client.startTurn = async (_, text) => sent.push(text);
+  client.removeQueuedMessage = async () => {};
+  await bridge.connect();
+  const text = '文'.repeat(15999) + '\u{20000}' + '尾部'.repeat(4096);
+  const { messageId } = await bridge.command('active', {op:'queue', text});
+  const read = () => bridge.snapshot()[0].queuedMessages[0].text;
+  assert.equal(read().length, text.length);
+  assert.equal(read(), text);
+  const updated = `  ${read()}\n追加\n`;
+  await bridge.command('active',{op:'queue-edit',messageId,text:updated});
+  assert.equal(read(), updated);
+  await bridge.command('active',{op:'queue-send-now',messageId});
+  assert.deepEqual(sent, [updated]);
+});
+
 test('paused queues expose explicit resume and preserve the first queued submission identity',async t=>{
  const {bridge,client}=fixture([{id:'active'}]);t.after(()=>bridge.close());
  client.refreshQueue=async()=>[{id:'first',prompt:'keep image attachment'},{id:'second',prompt:'next'}];client.resumeQueue=async(id,messageId)=>{assert.equal(id,'active');assert.equal(messageId,'first');};client.queueResumeAvailable=true;
@@ -116,6 +191,99 @@ test('new chat in an empty project resolves the desktop root and native project 
   assert.equal(created.cwd,'D:/approved');
   assert.equal(created.projectId,'native');
   assert.equal((await bridge.catalog()).find(row=>row.id==='new-chat').workspaceId,'empty');
+});
+
+test('creating a chat refreshes just the authorized project, independent of slow chat lists and window launch', async t => {
+  const project = {id:'p',name:'Project',rootPaths:['D:/approved']};
+  let visible = true, root = 'D:/approved', writes = 0, launches = 0;
+  const historyReader = new HistoryReader('unused', {sidebarReader:async()=>({
+    _desktopCatalog:true, 'local-projects':visible ? {p:project} : {},
+  })});
+  historyReader.connect = async () => {};
+  const reads = [];
+  historyReader.request = async method => {
+    reads.push(method);
+    if (method === 'project/list') return {data:[{id:'native',name:'Project',roots:[{path:root}]}]};
+    return {data:[]};
+  };
+  historyReader.turns = async () => [];
+  const launched = Promise.withResolvers();
+  const {bridge} = fixture([], {allowSelectedChats:true,historyReader,chatCreator:{
+    create:async ({cwd,projectId}) => {
+      writes++;
+      assert.equal(cwd,project.rootPaths[0]);
+      assert.equal(projectId,'native');
+      return {id:'created',name:'New'};
+    },
+    show:async () => { launches++; await launched.promise; throw Error('window unavailable'); },
+  }});
+  t.after(()=>{ launched.resolve(); bridge.close(); });
+  await bridge.connect();
+  await bridge.catalog();
+  reads.length = 0;
+  visible = false;
+  await assert.rejects(bridge.createThread({workspaceId:'p'}), /工作区/);
+  visible = true;
+  root = 'D:/other';
+  await assert.rejects(bridge.createThread({workspaceId:'p'}), /工作区/);
+  assert.equal(writes,0);
+  root = 'D:/approved';
+  const pending = bridge.createThread({workspaceId:'p'});
+  assert.deepEqual(await Promise.race([pending,new Promise(resolve=>setImmediate(resolve))]), {id:'created',name:'New'});
+  assert.deepEqual(reads, ['project/list','project/list','project/list']);
+  assert.equal(launches,1);
+  assert.equal(writes,1);
+  assert.equal(bridge.hasThread('created'),true);
+});
+
+test('revoking a phone during creator initialization prevents thread/start', async () => {
+  const creator = new ChatCreator('unused');
+  let authorized = true, writes = 0;
+  creator.runSession = async (client, prefix, run) => {
+    authorized = false;
+    return run(async () => { writes++; });
+  };
+  await assert.rejects(creator.create({cwd:'project'},()=>authorized), /撤销/);
+  assert.equal(writes,0);
+});
+
+test('a lost start, title or project acknowledgement never retries the new chat', async () => {
+  const creator=new ChatCreator('unused');
+  const methods=['thread/start','thread/name/set','thread/metadata/update'];
+  for (const failing of methods) {
+    const calls=[];
+    creator.runSession=async (client,prefix,run)=>run(async method=>{
+      calls.push(method);
+      if (method===failing) throw Error('connection lost');
+      return {thread:{id:'019a0000-0000-7000-8000-000000000001'}};
+    });
+    await assert.rejects(creator.create({cwd:'project',projectId:'p'}), {reason:'OUTCOME_UNCONFIRMED'});
+    assert.deepEqual(calls,methods.slice(0,methods.indexOf(failing)+1));
+  }
+});
+
+test('a matching native ID cannot authorize a changed root or a removed project during initialization', async t => {
+  const project={id:'p',name:'P',rootPaths:['D:/project']};
+  const reader=new HistoryReader('unused',{sidebarReader:async()=>({_desktopCatalog:true,'local-projects':{p:project}})});
+  reader.connect=async()=>{};
+  let root=project.rootPaths[0];
+  reader.request=async method=>({data:method==='project/list' ? [{id:'p',name:'P',roots:[{path:root}]}] : []});
+  const creator=new ChatCreator('unused');
+  let sessions=0;
+  creator.runSession=async (client,prefix,run)=>{
+    sessions++;
+    reader.workspaces.clear();
+    return run(()=>assert.fail('project was removed before thread/start'));
+  };
+  const {bridge}=fixture([],{historyReader:reader,allowSelectedChats:true,chatCreator:creator});
+  t.after(()=>bridge.close());
+  await bridge.catalog();
+  root='D:/other';
+  await assert.rejects(bridge.createThread({workspaceId:'p'}), /工作区/);
+  assert.equal(sessions,0);
+  root=project.rootPaths[0];
+  await assert.rejects(bridge.createThread({workspaceId:'p'}), /工作区/);
+  assert.equal(sessions,1);
 });
 
 test('project creation target must survive a fresh catalog read and device recheck', async t => {
@@ -331,6 +499,32 @@ test('snapshot wait diagnostics advance, survive hydration retries, and clear on
   assert.equal(entry.liveSyncWaitStartedAt,undefined);
   assert.equal('liveSyncWaitMs' in bridge.thread('active'),false);
 });
+test('an early snapshot timer cannot publish the old bucket and skip the next one', t => {
+  const {bridge} = fixture([{id:'active'}]);
+  t.after(() => bridge.close());
+  const entry = bridge.entries.get('active');
+  t.mock.timers.enable({apis:['setTimeout']});
+  let now = 4900;
+  t.mock.method(performance, 'now', () => now);
+  entry.liveSyncWaitStartedAt = 0;
+  const observed = [];
+  bridge.on('changed', () => observed.push(bridge.thread('active').liveSyncWaitMs));
+  bridge.setLiveSyncStage(entry, 'snapshot');
+  now = 4999.9;
+  t.mock.timers.tick(100);
+  assert.deepEqual(observed, []);
+  now = 5000.9;
+  t.mock.timers.tick(1);
+  assert.deepEqual(observed, [5000]);
+  now = 10001;
+  t.mock.timers.tick(5000);
+  assert.deepEqual(observed, [5000,10001]);
+  bridge.clearLiveSyncWait(entry);
+  now = 15001;
+  t.mock.timers.tick(5000);
+  assert.equal(observed.length, 2);
+});
+
 test('transport disconnect resets snapshot wait before reconnect starts a new clock',async t=>{
   const {bridge,client}=fixture([{id:'active'}]);t.after(()=>bridge.close());
   client.followThread=async()=>{};
@@ -409,6 +603,111 @@ test('model selection validates the real catalog, rejects read-only chats, and r
   await bridge.command('active',{op:'model',model:'two',effort:'high'});assert.equal(bridge.snapshot()[0].model,'two');
   bridge.entries.get('active').writable=false;await assert.rejects(bridge.command('active',{op:'model',model:'one',effort:'low'}),/只|读取/);assert.equal(calls,1);
 });
+test('model changes avoid a blocking settings preflight and still verify the legacy owner after writing', async t => {
+  const {bridge,client}=fixture([{id:'active'}]);
+  t.after(()=>bridge.close());
+  await bridge.connect();
+  const calls = [];
+  bridge.historyReader.models=async()=>[{model:'two',efforts:['high']}];
+  client.updateModelSettings=async()=>{ calls.push('write'); return {applied:true}; };
+  client.readModelSettings=async()=>{ calls.push('read'); return {model:'two',reasoningEffort:'high'}; };
+  await bridge.command('active',{op:'model',model:'two',effort:'high'});
+  assert.deepEqual(calls,['write','read']);
+  client.readModelSettings=async()=>({model:'one',reasoningEffort:'high'});
+  await assert.rejects(bridge.command('active',{op:'model',model:'two',effort:'high'}), {reason:'OUTCOME_UNCONFIRMED'});
+});
+
+test('model catalog latency cannot transfer a write to a replaced or read-only chat', async t => {
+  const {bridge,client}=fixture([{id:'active'}]);
+  t.after(()=>bridge.close());
+  await bridge.connect();
+  const models = Promise.withResolvers();
+  bridge.historyReader.models=()=>models.promise;
+  let writes = 0;
+  client.updateModelSettings=async()=>{ writes++; return {applied:true}; };
+  client.readModelSettings=async()=>({model:'two',reasoningEffort:'high'});
+  const pending=bridge.command('active',{op:'model',model:'two',effort:'high'});
+  bridge.entries.get('active').writable=false;
+  models.resolve([{model:'two',efforts:['high']}]);
+  await assert.rejects(pending,/授权|变化|只读/);
+  assert.equal(writes,0);
+});
+test('a confirmed model cannot roll back when older history and picker reads finish', async t => {
+  const {bridge,client}=fixture([{id:'active'}]);
+  t.after(()=>bridge.close());
+  const old={model:'one',reasoningEffort:'low'}, next={model:'two',reasoningEffort:'high'};
+  const history=Promise.withResolvers(), picker=Promise.withResolvers(), started=Promise.withResolvers();
+  client.loadHistory=()=>history.promise;
+  client.readModelSettings=async()=>old;
+  bridge.historyReader.models=async()=>[{model:'two',efforts:['high']}];
+  await bridge.connect();
+  const extras=bridge.entries.get('active').liveExtrasLoad;
+  client.readModelSettings=()=>{started.resolve(); return picker.promise;};
+  const options=bridge.modelOptions('active');
+  await started.promise;
+  client.readModelSettings=async()=>next;
+  client.updateModelSettings=t.mock.fn(async()=>({applied:true}));
+  await bridge.command('active',{op:'model',model:'two',effort:'high'});
+  assert.equal(bridge.thread('active').model,'two');
+  picker.resolve(old);
+  const {current} = await options;
+  history.resolve({});
+  await extras;
+  assert.deepEqual(current,{model:'two',effort:'high',serviceTier:'default'});
+  assert.equal(bridge.thread('active').model,'two');
+  assert.equal(bridge.thread('active').reasoningEffort,'high');
+  assert.equal(client.updateModelSettings.mock.callCount(),1);
+});
+
+test('overlapping model pickers keep the newest successful observation', async t => {
+  const {bridge,client} = fixture([{id:'active'}]);
+  t.after(()=>bridge.close());
+  await bridge.connect();
+  bridge.historyReader.models = async () => [{model:'one',efforts:['low','high']}];
+  const slow = Promise.withResolvers(), started = Promise.withResolvers();
+  client.readModelSettings = () => {
+    started.resolve();
+    return slow.promise;
+  };
+  const first = bridge.modelOptions('active');
+  await started.promise;
+  client.readModelSettings = async () => ({model:'one',reasoningEffort:'high'});
+  const second = await bridge.modelOptions('active');
+  slow.resolve({model:'one',reasoningEffort:'low'});
+  assert.equal(second.current.effort,'high');
+  assert.deepEqual((await first).current,second.current);
+  assert.equal(bridge.thread('active').reasoningEffort,'high');
+  client.readModelSettings = async () => ({model:'one',reasoningEffort:'low'});
+  assert.equal((await bridge.modelOptions('active')).current.effort,'low');
+});
+
+test('model discovery cannot follow a reconnect or a replacement chat with the same id', async t => {
+  const {bridge,client} = fixture([{id:'active'}]);
+  t.after(()=>bridge.close());
+  await bridge.connect();
+  const catalog = Promise.withResolvers();
+  bridge.historyReader.models = () => catalog.promise;
+  const beforeReconnect = bridge.modelOptions('active');
+  await bridge.connect();
+  client.readModelSettings = t.mock.fn(async () => ({model:'new'}));
+  catalog.resolve([{model:'new',efforts:['high']}]);
+  await assert.rejects(beforeReconnect,/变化/);
+  assert.equal(client.readModelSettings.mock.callCount(),0);
+
+  const settings = Promise.withResolvers(), started = Promise.withResolvers();
+  client.readModelSettings = () => {
+    started.resolve();
+    return settings.promise;
+  };
+  const previous = bridge.entries.get('active');
+  const beforeReplacement = bridge.modelOptions('active');
+  await started.promise;
+  bridge.entries.set('active',{...previous});
+  settings.resolve({model:'old'});
+  await assert.rejects(beforeReplacement,/变化/);
+  assert.equal(previous.modelSettings,undefined);
+  assert.equal(bridge.thread('active').model,'');
+});
 test('a changed Codex++ catalog refreshes before cache expiry without switching the active model', async t => {
   const {bridge,client} = fixture([{id:'active'}]);
   t.after(()=>bridge.close());
@@ -476,6 +775,71 @@ function fixture(threads, options = {}) {
   const bridge = new DesktopBridge(threads, { clientFactory: () => client, historyReader, ...options });
   return { client, bridge };
 }
+test('manual reload bypasses fresh caches, isolates one chat and never opens a preview', async t => {
+  const {bridge, client} = fixture([{id:'active'}, {id:'other'}]);
+  t.after(() => bridge.close());
+  await bridge.connect();
+  await bridge.catalog();
+  const seen = [];
+  const fresh = [{id:'active', name:'renamed'}, {id:'other'}, {id:'preview'}];
+  bridge.historyReader.list = async () => fresh;
+  bridge.historyReader.turns = async id => [{...stored[0], input:`updated ${id}`}];
+  client.refreshAfterEdit = async (id, replaced) => seen.push([id, replaced]);
+  client.followThread = () => assert.fail('existing watch must survive');
+  const allowed = () => true;
+  assert.deepEqual(await bridge.reloadThreads('other', allowed), {failed:[]});
+  assert.deepEqual(seen, [['other',false]]);
+  assert.equal(bridge.thread('active').name, 'renamed');
+  assert.equal(bridge.thread('active').turns[0].input, 'old question');
+  assert.equal(bridge.thread('other').turns[0].input, 'updated other');
+  await bridge.reloadThreads('preview', allowed);
+  assert.equal(bridge.entries.has('preview'), false);
+  assert.deepEqual(client.enabled, []);
+  await assert.rejects(bridge.reloadThreads('unknown', allowed), {status:403});
+  bridge.historyReader.list = async () => { throw Error('unavailable'); };
+  await assert.rejects(bridge.reloadThreads(null, allowed), {status:503});
+  assert.equal(seen.length, 1);
+  assert.equal(bridge.thread('other').turns[0].input, 'updated other');
+});
+
+test('reload all bounds reads, reports individual failures and drains a stale catalog', async t => {
+  const rows = ['active','other','third','fourth','gone'].map(id => ({id}));
+  const {bridge, client} = fixture(rows);
+  t.after(() => bridge.close());
+  await bridge.connect();
+  let reads = 0, active = 0, peak = 0;
+  const first = Promise.withResolvers();
+  bridge.historyReader.list = async () => ++reads === 1 ? first.promise : rows.slice(0,4);
+  const stale = bridge.catalog();
+  const refreshed = [];
+  client.refreshAfterEdit = async id => {
+    refreshed.push(id);
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setImmediate(resolve));
+    active--;
+    if (id === 'third') throw Error('temporarily offline');
+  };
+  const reload = bridge.reloadThreads(null, () => true);
+  await assert.rejects(bridge.reloadThreads('other', () => true), {status:429});
+  first.resolve(rows);
+  await stale;
+  assert.deepEqual(await reload, {failed:['third']});
+  assert.deepEqual(refreshed.sort(), ['active','fourth','other','third']);
+  assert.equal(peak, 2);
+  assert.equal(reads, 2);
+  assert.equal(bridge.entries.has('gone'), false);
+  assert.equal(bridge.thread('third').ready, true);
+});
+
+test('reload discards a late history read on authorization loss', async t => {
+  const {bridge} = fixture([{id:'active'}]);
+  t.after(() => bridge.close());
+  await bridge.connect();
+  let authorized = true;
+  bridge.historyReader.turns = async () => { authorized = false; return []; };
+  await assert.rejects(bridge.reloadThreads(null, () => authorized), {status:401});
+  assert.equal(bridge.thread('active').turns[0].input, 'old question');
+});
 async function waitUntil(predicate, timeoutMs = 3000) {
   const deadline=Date.now()+timeoutMs;
   while(Date.now()<deadline){if(predicate())return;await new Promise(resolve=>setTimeout(resolve,25));}

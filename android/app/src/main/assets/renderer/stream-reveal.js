@@ -28,58 +28,106 @@
   root.CodexStreamTiming={Pacer};
   if(!root.document)return;
   const document=root.document,pacer=new Pacer();
-  let previous='',frame=0,tickCallback=null,segments=[],blocks=[],live=false,total=0,lastHeight=0,changed=()=>{};
-  function cancel(){if(frame)cancelAnimationFrame(frame);frame=0;tickCallback=null;segments=[];blocks=[];}
+  const excludedClass=node=>node.classList?.contains?.('code-bar')||node.classList?.contains?.('message-copy');
+  const atomicClass=node=>node.classList?.contains?.('math-inline')||node.classList?.contains?.('math-block')||node.classList?.contains?.('visual-block');
+  const excludedNode=node=>{
+    if(node.hidden||node.tagName==='BUTTON'||node.tagName==='SUMMARY')return true;
+    return node.classList?.contains ? excludedClass(node) : node.matches?.('.code-bar,.message-copy,button,summary,[hidden]')===true;
+  };
+  const atomicNode=node=>node.classList?.contains ? atomicClass(node) : node.matches?.('.math-inline,.math-block,.visual-block')===true;
+  let previous='',frame=0,tickCallback=null,pending=[],cursor=0,live=false,total=0,lastHeight=0,changed=()=>{};
+  function cancel(){if(frame)cancelAnimationFrame(frame);frame=0;tickCallback=null;pending=[];cursor=0;}
+  function nextOffset(text,offset){return offset+(text.codePointAt(offset)>0xffff?2:1);}
+  function codePointLength(text,offset=0){
+    let count=0;
+    for(let i=offset;i<text.length;count++)i=nextOffset(text,i);
+    return count;
+  }
   function paint(count){
-    for(const block of blocks)block.node.hidden=count<=block.start;
-    let offset=0;
-    for(const part of segments){
-      const visible=Math.max(0,Math.min(part.length,count-offset));offset+=part.length;
-      if(part.atom){part.node.hidden=!visible;continue;}
-      if(visible===part.visible)continue;
-      if(visible>part.visible&&part.visible>=0)part.front.appendData(part.characters.slice(part.visible,visible).join(''));
-      else part.front.data=part.characters.slice(0,visible).join('');
-      part.visible=visible;
+    // Progress is monotonic only within one parsed DOM. At the end reveal empty trailing blocks too.
+    while(cursor<pending.length){
+      const part=pending[cursor];
+      if(count<=part.start&&count<total)return;
+      if(!part.text)part.node.hidden=false;
+      else if(count>=part.end)part.node.appendData(part.text.slice(part.offset));
+      else {
+        let offset=part.offset;
+        for(let i=part.start;i<count;i++)offset=nextOffset(part.text,offset);
+        part.node.appendData(part.text.slice(part.offset,offset));
+        part.offset=offset;
+        part.start=count;
+        return;
+      }
+      cursor++;
     }
   }
-  function clean(){for(const block of blocks)block.node.hidden=false;for(const part of segments)if(part.atom)part.node.hidden=false;segments=[];blocks=[];}
-  function codePointLength(text){let count=0;for(let i=0;i<text.length;i++){count++;const c=text.charCodeAt(i);if(c>=0xD800&&c<=0xDBFF&&i+1<text.length){const n=text.charCodeAt(i+1);if(n>=0xDC00&&n<=0xDFFF)i++;}}return count;}
-  function finish(){if(!frame&&segments.length===0&&blocks.length===0)return;if(frame)cancelAnimationFrame(frame);frame=0;tickCallback=null;pacer.shown=pacer.total;paint(total);clean();changed();}
+  function finish(){if(!frame&&!pending.length)return;pacer.shown=pacer.total;paint(total);cancel();changed();}
+  function complete(source) {
+    if (!live || !previous || source !== previous ||
+        root.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return false;
+    // Keep the pending tail and any paused tick. The DOM only contains the visible prefix.
+    lastHeight = performance.now();
+    pacer.receive(total, lastHeight, false);
+    live = false;
+    return true;
+  }
   function update(content,source,streaming,onHeight,restored=false){
     const now=performance.now(),continuing=!!previous&&(live||streaming)&&source.startsWith(previous);
     // Corrections and Markdown normalization must not replay the whole reveal.
     const instant=!continuing&&(!!previous||restored||!streaming||source.length>500)||root.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     cancel();changed=onHeight;total=0;
-    function collect(node){
-      if(node.nodeType===3){if(!node.data)return;const characters=Array.from(node.data),front=document.createTextNode('');node.replaceWith(front);segments.push({characters,length:characters.length,front,visible:0});total+=characters.length;return;}
-      if(node.nodeType!==1||node.matches('.code-bar,.message-copy,button,summary,[hidden]'))return;
-      if(node.matches('.math-inline,.math-block,.visual-block')){segments.push({atom:true,node,length:1});total++;return;}
-      for(const child of [...node.childNodes])collect(child);
-    }
     if(instant){
       previous=source;live=!!streaming;
       // A cached history row can become live again on reconnect.
       const count=node=>{
         if(node.nodeType===3){total+=codePointLength(node.data);return;}
-        if(node.nodeType!==1||node.matches('.code-bar,.message-copy,button,summary,[hidden]'))return;
-        if(node.matches('.math-inline,.math-block,.visual-block')){total++;return;}
+        if(node.nodeType!==1||excludedNode(node))return;
+        if(atomicNode(node)){total++;return;}
         for(const child of node.childNodes)count(child);
       };
       count(content);
       pacer.reset(total,now,live,true);
       return;
     }
-    for(const child of [...content.childNodes]){const start=total;collect(child);if(child.nodeType===1)blocks.push({node:child,start});}
+    const shown=continuing?Math.floor(pacer.shown):0;
+    function collect(node,block=false){
+      if(node.nodeType===3){
+        const text=node.data;
+        // Keep the newly parsed prefix intact. Pacer counts code points, DOM offsets use UTF-16.
+        let offset=0,start=total;
+        while(offset<text.length&&start<shown){
+          offset=nextOffset(text,offset);
+          start++;
+        }
+        total=start;
+        if(offset===text.length)return;
+        total+=codePointLength(text,offset);
+        node.data=text.slice(0,offset);
+        pending.push({node,text,start,end:total,offset});
+        return;
+      }
+      if(node.nodeType!==1)return;
+      const skip=excludedNode(node),atom=!skip&&atomicNode(node);
+      if(block||atom){
+        const hidden=total>=shown;
+        if(node.hidden!==hidden)node.hidden=hidden;
+        if(hidden)pending.push({node,start:total});
+      }
+      if(skip)return;
+      if(atom){total++;return;}
+      for(const child of node.childNodes)collect(child);
+    }
+    for(const child of content.childNodes)collect(child,true);
     if(continuing)pacer.receive(total,now,!!streaming);else pacer.reset(total,now,!!streaming);
     previous=source;live=!!streaming;paint(Math.floor(pacer.shown));lastHeight=now;
     function tick(time){
       frame=0;
       paint(pacer.tick(time));
-      if(pacer.done()){tickCallback=null;clean();changed();return;}
+      if(pacer.done()){cancel();changed();return;}
       if(time-lastHeight>=48){lastHeight=time;changed();}
       if(!document.hidden)frame=requestAnimationFrame(tick);
     }
-    if(pacer.done()){tickCallback=null;clean();return;}
+    if(pacer.done()){cancel();return;}
     tickCallback=tick;
     if(!document.hidden)frame=requestAnimationFrame(tick);
   }
@@ -87,5 +135,5 @@
     if(document.hidden){if(frame)cancelAnimationFrame(frame);frame=0;return;}
     if(!frame&&tickCallback)frame=requestAnimationFrame(tickCallback);
   });
-  root.CodexStream={update,finish,state:()=>({shown:Math.floor(pacer.shown),total:pacer.total,live,animating:!!frame,speed:pacer.speed,arrivalRate:pacer.rate,interval:pacer.interval})};
+  root.CodexStream={update,complete,finish,state:()=>({shown:Math.floor(pacer.shown),total:pacer.total,live,animating:!!frame,speed:pacer.speed,arrivalRate:pacer.rate,interval:pacer.interval})};
 })(globalThis);

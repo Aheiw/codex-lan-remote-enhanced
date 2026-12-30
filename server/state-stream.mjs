@@ -3,6 +3,16 @@ import { gzipSync } from 'node:zlib';
 // Each gzip member is independent. A 2 KiB window fits a 1 KiB update plus
 // deflate lookahead, without reserving the default 16 KiB output chunk.
 const smallFrameGzip = { level: 1, windowBits: 11, chunkSize: 2048 };
+const maxFrameBytes = 8 * 1024 * 1024;
+
+function encodeLargeState(json) {
+  if (json.length > maxFrameBytes) return;
+  const size = Buffer.byteLength(json);
+  if (size > maxFrameBytes) return;
+  // Reuse the measured size and only compress a complete write.
+  const raw = Buffer.allocUnsafe(size);
+  if (raw.write(json) === size) return raw;
+}
 
 // Each ordered frame has a big-endian compressed length. Zero is a heartbeat.
 export function streamState(response, snapshot, authorized, cleanup, heartbeatMs = 10000) {
@@ -27,8 +37,10 @@ export function streamState(response, snapshot, authorized, cleanup, heartbeatMs
       let frame = Buffer.alloc(4);
       if (!heartbeat) {
         const result = snapshot(baseline);
-        const raw = Buffer.from(JSON.stringify(result.payload));
-        if (raw.length > 8 * 1024 * 1024) return stop();
+        const json = JSON.stringify(result.payload);
+        // UTF-8 uses at most three bytes per UTF-16 code unit, four per surrogate pair.
+        const raw = json.length * 3 <= maxFrameBytes ? Buffer.from(json) : encodeLargeState(json);
+        if (!raw) return stop();
         const compressed = gzipSync(raw, raw.length <= 1024 ? smallFrameGzip : { level: 1 });
         frame.writeUInt32BE(compressed.length);
         frame = Buffer.concat([frame, compressed]);

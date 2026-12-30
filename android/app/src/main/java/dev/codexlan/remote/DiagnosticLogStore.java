@@ -94,6 +94,7 @@ final class DiagnosticLogStore {
         "/v1/lan-connect",
         "/v1/session",
         "/v1/threads/new",
+        "/v1/threads/new/receipt",
         "/v1/threads/rename",
         "/v1/threads/pin",
         "/v1/threads/archive",
@@ -492,7 +493,7 @@ final class DiagnosticLogStore {
                     "waiting_approval", "waiting_reply", "completed", "failed", "stopped"
                 ).contains(state);
             case "chat_create":
-                return Arrays.asList("started", "confirmed", "selected", "failed").contains(state);
+                return Arrays.asList("started", "pending", "confirmed", "selected", "failed", "unconfirmed").contains(state);
             default:
                 return false;
         }

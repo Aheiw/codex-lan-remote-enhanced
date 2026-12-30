@@ -60,8 +60,14 @@ final class NetworkSettings {
     }
     static String easyTierTarget(JSONObject vpn, String previous) throws Exception {
         String target = vpn.optString("computer").trim();
+        if (target.isEmpty() && vpn.optBoolean("dhcp")) {
+            String host = vpn.optString("networkCidr").trim().split("/", 2)[0];
+            // A saved port belongs to the same computer, never to an old VPN profile.
+            if (!host.isEmpty() && (previous.isEmpty() || !host.equals(new java.net.URI(MobileState.connectionAddress(previous)).getHost()))) {
+                target = host;
+            }
+        }
         if (target.isEmpty()) target = previous;
-        if (target.isEmpty() && vpn.optBoolean("dhcp")) target = vpn.optString("networkCidr").split("/", 2)[0];
         return target.isEmpty() ? "" : MobileState.connectionAddress(target);
     }
     static boolean canRestore(Context context, String mode) {

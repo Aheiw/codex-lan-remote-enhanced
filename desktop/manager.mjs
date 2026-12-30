@@ -13,36 +13,99 @@ import { readNoteGuardStatus } from './live-sync.mjs';
 import { uptime } from 'node:os';
 const fail = (status, message) => Object.assign(Error(message), { status });
 const safeEqual = (a, b) => typeof a === 'string' && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
-export function buildNetworkPathSnapshot(mode, status) {
+function publicPathRow(row, previous) {
+  const route = row?.route || '未知';
+  const transport = row?.transport || '';
+  const latencyMs = Number.isFinite(row?.latencyMs) ? row.latencyMs : null;
+  const lossRate = Number.isFinite(row?.lossRate) ? row.lossRate : null;
+  if (previous && previous.route === route && previous.transport === transport
+      && previous.latencyMs === latencyMs && previous.lossRate === lossRate) return previous;
+  return { route, transport, latencyMs, lossRate };
+}
+function networkPathFields(mode, status, previous, summary) {
+  if (summary && Array.isArray(summary.paths) && typeof summary.route === 'string') {
+    if (previous && previous.route === summary.route && previous.paths === summary.paths) return previous;
+    return {
+      mode: mode === 'bundled' ? 'easytier' : 'lan',
+      route: summary.route,
+      label: summary.route === 'direct' ? '直连'
+        : summary.route === 'relay' ? '中转'
+          : summary.route === 'mixed' ? '直连/中转候选' : '路径确认中',
+      paths: summary.paths,
+    };
+  }
   const paths = Array.isArray(status?.paths) ? status.paths : [];
-  let direct = 0, relay = 0;
-  for (const row of paths) {
-    if (row?.route === '直连') direct++;
-    else if (row?.route === '中继') relay++;
+  // All peers affect the route. Copy the visible rows only on the first public change.
+  const count = Math.min(paths.length, 8);
+  const prior = previous?.paths;
+  let visible = prior?.length === count ? prior : new Array(count);
+  let direct = false, relay = false;
+  for (let i = 0; i < paths.length; i++) {
+    const row = paths[i];
+    if (row?.route === '直连') direct = true;
+    else if (row?.route === '中继') relay = true;
+    if (i >= count) continue;
+    const next = i in paths ? publicPathRow(row, prior?.[i]) : undefined;
+    if (next === visible[i]) continue;
+    if (visible === prior) visible = prior.slice();
+    if (next) visible[i] = next;
+    else delete visible[i];
   }
   const route = direct && relay ? 'mixed' : direct ? 'direct' : relay ? 'relay' : 'unknown';
+  if (previous && visible === prior && route === previous.route) return previous;
   return {
     mode: mode === 'bundled' ? 'easytier' : 'lan',
     route,
     label: route === 'direct' ? '直连' : route === 'relay' ? '中转' : route === 'mixed' ? '直连/中转候选' : '路径确认中',
-    paths: paths.slice(0, 8).map(row => ({
-      route: row?.route || '未知',
-      transport: row?.transport || '',
-      latencyMs: Number.isFinite(row?.latencyMs) ? row.latencyMs : null,
-      lossRate: Number.isFinite(row?.lossRate) ? row.lossRate : null,
-    })),
-    updatedAt: new Date().toISOString(),
+    paths: visible,
   };
 }
+function timestampedPath({ mode, route, label, paths }) {
+  return { mode, route, label, paths, updatedAt: new Date().toISOString() };
+}
+export function buildNetworkPathSnapshot(mode, status) {
+  return timestampedPath(networkPathFields(mode, status));
+}
 export function networkPathSnapshot(runtime, easytier) {
-  return buildNetworkPathSnapshot(runtime.active?.config?.mode, easytier.status());
+  const summary = easytier.pathSummary;
+  return timestampedPath(networkPathFields(runtime.active?.config?.mode, summary ? undefined : easytier.status(), undefined, summary));
+}
+export function createNetworkPathProvider(runtime, easytier) {
+  let cache;
+  return previousFastPath => {
+    const revision = easytier.pathRevision;
+    if (!Number.isSafeInteger(revision)) {
+      cache = undefined;
+      return networkPathSnapshot(runtime, easytier);
+    }
+    const mode = runtime.active?.config?.mode;
+    if (!cache || cache.mode !== mode || cache.revision !== revision) {
+      const previous = cache && cache.mode === mode ? cache.fields : undefined;
+      const summary = easytier.pathSummary;
+      const fields = networkPathFields(mode, summary ? undefined : easytier.status(), previous, summary);
+      if (fields === previous) {
+        cache.revision = revision;
+      } else {
+        if (fields.paths !== previous?.paths) {
+          for (const row of fields.paths) Object.freeze(row);
+          Object.freeze(fields.paths);
+        }
+        cache = { mode, revision, fields };
+      }
+    }
+    // Normal reads need a fresh timestamp. Only reuse the exact snapshot held by this gateway.
+    if (previousFastPath === undefined) return timestampedPath(cache.fields);
+    if (previousFastPath && previousFastPath === cache.fastPath) return previousFastPath;
+    cache.fastPath = Object.freeze(timestampedPath(cache.fields));
+    return cache.fastPath;
+  };
 }
 export async function createManager({ root, assets, binDir, port = 19547, runtime = new GatewayRuntime(root), easytier = new EasyTierManager(binDir, { dataDir: join(root, 'easytier') }), store = new ConfigStore(root), token = randomBytes(32).toString('hex'), onShutdown = () => {}, syncAutoStart = async () => {}, restoreDelays = [1000, 3000, 10000, 30000] }) {
   let mutation = Promise.resolve(); const events = [];
   const startedAt=new Date().toISOString();
   let restoreTimer, restoreGeneration = 0, closed = false;
   let recovery = { state: 'idle', attempts: 0, nextRetryAt: null };
-  runtime.connectionPathProvider = () => networkPathSnapshot(runtime, easytier);
+  runtime.connectionPathProvider = createNetworkPathProvider(runtime, easytier);
   const cancelRestore = () => { ++restoreGeneration; clearTimeout(restoreTimer); restoreTimer = null; recovery = { state: 'idle', attempts: 0, nextRetryAt: null }; };
   const enqueue = operation => { const pending = mutation.catch(() => {}).then(operation); mutation = pending; return pending; };
   const record = message => { events.push({ at: new Date().toISOString(), message:message.slice(0,512) }); if (events.length > 50) events.shift(); };
@@ -243,6 +306,19 @@ export async function createManager({ root, assets, binDir, port = 19547, runtim
           // Validate credentials and mobile address before rotating a working pairing code.
           const info = await pairingInfo(runtime.pairing(false), active, input);
           return { ...info, ...runtime.pairing(input.rotate === true) };
+        }
+        if (url.pathname === '/api/workspace-grant' || url.pathname === '/api/workspace-revoke') {
+          if (!runtime.active) throw fail(409, '服务尚未运行');
+          const grant = url.pathname === '/api/workspace-grant';
+          const fields = grant ? ['id','path','session','confirm'] : ['id','rootId'];
+          if (Object.keys(input).length !== fields.length || fields.some(key =>
+            key === 'confirm' ? input.confirm !== true : typeof input[key] !== 'string' || !input[key]))
+            throw fail(400, '请确认设备和工作区父目录');
+          const gateway = runtime.active.gateway;
+          const value = grant ? await gateway.grantWorkspace(input.id,input.path,input.session)
+            : gateway.revokeWorkspace(input.id,input.rootId);
+          record(grant ? '已允许一台扫码手机在本次服务中新建工作区' : '已撤销一台手机的新建工作区权限');
+          return value;
         }
         if (url.pathname === '/api/revoke') { if (!runtime.active) throw Error('服务尚未运行'); const value = await runtime.active.gateway.revokeDevice(input.id); record('已撤销一台手机的授权'); return value; }
         if (url.pathname === '/api/easytier-stop') { cancelRestore(); if (runtime.active?.config.mode === 'bundled') await runtime.stop(); await easytier.stop(); record('受管 EasyTier 已停止'); return status(); }

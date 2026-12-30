@@ -7,6 +7,10 @@ function validateThreadId(threadId){
   if(typeof threadId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(threadId))throw Error('会话编号无效');
 }
 
+function unconfirmed(message) {
+  return Object.assign(Error(message), {reason:'OUTCOME_UNCONFIRMED'});
+}
+
 // A separate, narrowly scoped client manages chat lifecycle/metadata only. Existing chats are never resumed here.
 export class ChatCreator {
   constructor(binary,{launch=launchDesktopThread}={}){this.binary=binary;this.launch=launch;}
@@ -26,17 +30,22 @@ export class ChatCreator {
       return await handler(request);
     }finally{lines.close();child.stdin.end();const timer=setTimeout(()=>child.kill(),1000);timer.unref();fail();}
   }
-  async create({cwd,name,model,projectId}){
+  async create({cwd,name,model,projectId}, authorized = () => true){
     return this.runSession('codex_lan_create','新建会话',async request=>{
-      const result=await request('thread/start',{cwd,ephemeral:false,...model?{model}:{}});const startedId=result?.thread?.id;
-      if(!/^[a-f0-9-]{36}$/.test(startedId||''))throw Error('桌面返回的会话编号无效');
+      if (!authorized()) throw Object.assign(Error('设备授权已撤销'), {status:401});
+      const result=await request('thread/start',{cwd,ephemeral:false,...model?{model}:{}}).catch(error=>{
+        if (error.cause?.code !== undefined) throw error;
+        throw unconfirmed('新建会话回执中断，请先检查列表');
+      });
+      const startedId=result?.thread?.id;
+      if(!/^[a-f0-9-]{36}$/.test(startedId||''))throw unconfirmed('桌面返回的会话编号无效，请先检查列表');
       // An untouched thread/start is not reopenable by the desktop yet. Persist
       // a default title before handing it off, without asking the user to name it.
       const title=name?.trim()||'新聊天';
       try{await request('thread/name/set',{threadId:startedId,name:title});}
-      catch{throw Error('新会话已创建但尚未保存，请先同步列表，避免重复创建');}
+      catch{throw unconfirmed('新会话已创建，保存结果待核对，请先同步列表');}
       if(projectId)await request('thread/metadata/update',{threadId:startedId,projectId})
-        .catch(()=>{throw Error('会话已创建，项目归类失败，请刷新列表查看，勿重复创建');});
+        .catch(()=>{throw unconfirmed('会话已创建，项目归类待核对，请刷新列表查看');});
       return {id:startedId,name:title,cwd};
     });
   }

@@ -4,7 +4,7 @@ import { createInterface } from 'node:readline';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { resolveCodexHome } from './token-stats.mjs';
-import { projectTurnItems } from './turn-timeline.mjs';
+import { projectTurnItems, turnStart } from './turn-timeline.mjs';
 import { accountUsage } from './account-usage.mjs';
 import { desktopSidebar, groupThreads, PINNED_SECTION_ID } from './sidebar.mjs';
 import { resolveDesktopBinary } from './desktop-binary.mjs';
@@ -83,13 +83,10 @@ export class HistoryReader {
     } while (cursor);
     return rows;
   }
-  async list() {
-    await this.connect();
-    const threads = (await this.catalogPages('thread/list', { sourceKinds: [], sortKey: 'updated_at' }, '会话目录'))
-      .filter(row => !row.ephemeral && !row.archived && !row.attachedToThreadId &&
-        !row.source?.subAgent && !['subAgent','subagent'].includes(row.source));
+  async projectCatalog() {
     const sidebar=await this.sidebarReader();
     const projects=new Map(Object.values(sidebar['local-projects']||{}).map(p=>[p.id,p]));
+    let nativeProjects;
     try{
       const native=await this.catalogPages('project/list', {}, '项目');
       const legacyRoots = new Map();
@@ -109,17 +106,41 @@ export class HistoryReader {
         if(sidebar._desktopCatalog&&!projects.has(id))continue;
         projects.set(id,{...(projects.get(id)||{id,name:p.name,rootPaths}),nativeId:p.id});
       }
+      nativeProjects = native;
     }catch{ /* Older app servers expose only legacy projects. */ }
     sidebar['local-projects']=Object.fromEntries(projects);
+    const workspaces=new Map([...projects].filter(([id,p])=>typeof id==='string' && id.trim() &&
+      typeof p.name==='string' && p.name.trim() && Array.isArray(p.rootPaths) && typeof p.rootPaths[0]==='string' && p.rootPaths[0]));
+    return {sidebar,workspaces,nativeProjects};
+  }
+  async freshWorkspace(id) {
+    await this.connect();
+    // Use the same visibility and native ID rules as list(), without publishing
+    // a partial sidebar or waiting for unrelated thread and pin pages.
+    const {sidebar,workspaces,nativeProjects} = await this.projectCatalog();
+    if (this.desktopWorkspaceCatalog && (!sidebar._desktopCatalog || !nativeProjects)) return;
+    const project = workspaces.get(id);
+    if (project?.nativeId) {
+      const native = nativeProjects?.find(row=>row.id===project.nativeId);
+      if (native?.roots?.[0]?.path?.toLowerCase() !== project.rootPaths[0].toLowerCase()) return;
+    }
+    return project;
+  }
+  async list() {
+    await this.connect();
+    const threads = (await this.catalogPages('thread/list', { sourceKinds: [], sortKey: 'updated_at' }, '会话目录'))
+      .filter(row => !row.ephemeral && !row.archived && !row.attachedToThreadId &&
+        !row.source?.subAgent && !['subAgent','subagent'].includes(row.source));
+    const {sidebar,workspaces,nativeProjects} = await this.projectCatalog();
     try {
       const pinned = await this.catalogPages('thread/list', { sectionId: PINNED_SECTION_ID, sortKey:'section_position' }, '置顶');
       sidebar._desktopPinnedIds = pinned.map(row => row.id);
     } catch { /* Older desktop versions retain legacy pin order. */ }
     const rows = groupThreads([...new Map(threads.map(row=>[row.id,row])).values()], sidebar);
     // Only publish roots after the matching sidebar snapshot is complete.
+    this.desktopWorkspaceCatalog = sidebar._desktopCatalog === true && !!nativeProjects;
     this.threadDirectories=new Map(threads.filter(row=>typeof row.cwd==='string'&&row.cwd).map(row=>[row.id,row.cwd]));
-    this.workspaces=new Map([...projects].filter(([id,p])=>typeof id==='string' && id.trim() &&
-      typeof p.name==='string' && p.name.trim() && Array.isArray(p.rootPaths) && typeof p.rootPaths[0]==='string' && p.rootPaths[0]));
+    this.workspaces=workspaces;
     return rows;
   }
   async queuedMessages(threadId){
@@ -212,7 +233,7 @@ export class HistoryReader {
   }
   projectTurns(data){
     return data.slice().reverse().map(turn => ({
-      id: turn.id, status: turn.status, startedAtMs: turn.startedAt ? turn.startedAt * 1000 : undefined,failureReason:taskFailure(turn),
+      id: turn.id, status: turn.status, startedAtMs: turnStart(turn), failureReason:taskFailure(turn),
       failureDetail: taskFailureDetail(turn),
       ...projectTurnItems(turn),
     }));

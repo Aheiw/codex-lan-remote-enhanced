@@ -47,6 +47,13 @@ test('desktop sidebar excludes hidden native workspaces',async()=>{
   assert.deepEqual(rows.map(r=>r.groupId),['project:root','project:root','chats','chats']);
   assert.equal(rows[1].id,'moved');
   assert.deepEqual([...reader.workspaces.keys()],['root']);
+  assert.equal(reader.desktopWorkspaceCatalog,true);
+  reader.request=async method=>{
+    if(method==='project/list')throw Error('unavailable');
+    return {data:[]};
+  };
+  await reader.list();
+  assert.equal(reader.desktopWorkspaceCatalog,false);
 });
 
 test('native workspace catalog includes empty projects and excludes attached sessions without title filters',async()=>{
@@ -61,6 +68,7 @@ test('native workspace catalog includes empty projects and excludes attached ses
   const rows=await reader.list();
   assert.deepEqual(rows.map(r=>[r.id,r.workspaceId,r.groupId]),[['visible','a','pinned']]);
   assert.deepEqual([...reader.workspaces.keys()],['a','b']);
+  assert.equal(reader.desktopWorkspaceCatalog,false);
   assert.ok(!JSON.stringify(rows).includes('D:/'));
 });
 

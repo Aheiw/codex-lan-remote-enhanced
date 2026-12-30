@@ -75,7 +75,7 @@ export function taskEvent(state,method,params) {
 
 export function projectTasks(state, reports) {
   const agents=new Map();
-  let plan={},compaction=state.compaction;
+  let plan={},compaction=state.compaction,lastCompaction,lastCompactionTurn;
   for(const turn of state.turns){
     let requested,reported;
     for(const item of turn.items||[]){
@@ -95,7 +95,10 @@ export function projectTasks(state, reports) {
       }
       if(item.type==='plan')plan={turnId:turn.turnId,body:item.text||'',streaming:turn.status==='inProgress',
         awaitingApproval:turn===state.turns.at(-1)&&turn.status==='completed'};
-      if(item.type==='contextCompaction'&&!state.compaction)compaction={turnId:turn.turnId,status:item.status||turn.status};
+      if(item.type==='contextCompaction'){
+        lastCompaction=item;
+        lastCompactionTurn=turn;
+      }
       if(item.type!=='collabAgentToolCall'||item.senderThreadId!==state.id)continue;
       for(const id of item.receiverThreadIds||[]){
         if(id===state.id)continue;
@@ -121,6 +124,18 @@ export function projectTasks(state, reports) {
     if(!agent)continue;
     agent.status=update.status;
     if(update.message)agent.result=update.message;
+  }
+  // A completion notification alone has no clock. Never borrow an older item's time.
+  if(lastCompaction){
+    const {turnId}=lastCompactionTurn;
+    const {status,startedAtMs,completedAtMs}=lastCompaction;
+    const timed=Number.isSafeInteger(completedAtMs) && completedAtMs>=1e12 && completedAtMs<1e13 &&
+      (!startedAtMs || (Number.isSafeInteger(startedAtMs) && completedAtMs>=startedAtMs));
+    compaction??={turnId,status:status||(timed?'completed':lastCompactionTurn.status)};
+    if(timed && (!status || status==='completed') && compaction.status==='completed' &&
+        typeof turnId==='string' && turnId && turnId===compaction.turnId){
+      compaction={...compaction,completedAtMs};
+    }
   }
   plan.version=digest(plan);
   const data={goal:state.goal,goalReady:state.goal!==undefined,goalVersion:state.goal == null ? emptyGoalVersion : digest(state.goal),plan,compaction,contextPercent:state.contextPercent,

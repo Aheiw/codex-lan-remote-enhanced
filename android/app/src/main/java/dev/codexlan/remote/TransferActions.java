@@ -72,10 +72,17 @@ public final class TransferActions extends BroadcastReceiver {
             last=now;
             long speed=(bytes-baseline)*1000/Math.max(1,now-started);
             int percent=total<=0?0:(int)Math.min(100,bytes*100.0/total);
-            String text=percent+"%"+(speed>0?String.format(Locale.ROOT," · %.1f KB/s",speed/1024.0)
-                +(total>bytes?" · 剩 "+((total-bytes+speed-1)/speed)+" 秒":""):"")+(retries>0?" · 重试 "+retries:"");
+            String text = progressLabel(percent, speed, total - bytes, retries);
             show(text,percent,total<=0);
             return true;
+        }
+        static String progressLabel(int percent, long speed, long remaining, int retries) {
+            String text = percent + "%";
+            if (speed > 0) {
+                text += " · " + ConnectionQuality.formatRate(speed / 1024.0, 1) + " KB/s";
+                if (remaining > 0) text += " · 剩 " + ((remaining + speed - 1) / speed) + " 秒";
+            }
+            return retries > 0 ? text + " · 重试 " + retries : text;
         }
         synchronized void pause(boolean value){
             paused=value;started=0;
@@ -112,7 +119,8 @@ public final class TransferActions extends BroadcastReceiver {
         if("toggle".equals(intent.getAction()))task.toggle.run();
         if("cancel".equals(intent.getAction()))task.cancel.run();
     }
-    static void list(Activity activity){
+    static void list(UiKit ui){
+        Activity activity=ui.activity;
         List<Task> snapshot=new ArrayList<>(tasks.values());
         List<String> labels=new ArrayList<>();
         for(Task task:snapshot)labels.add(task.name+"\n"+task.label);
@@ -122,16 +130,16 @@ public final class TransferActions extends BroadcastReceiver {
             labels.add(row.optString(0)+(row.optJSONObject(2)!=null?"\n点按重试":""));
         }
         if(labels.isEmpty())labels.add("暂无传输任务");
-        new AlertDialog.Builder(activity).setTitle("传输任务").setItems(labels.toArray(new String[0]),(d,i)->{
+        ui.showChatDialog(new AlertDialog.Builder(activity).setTitle("传输任务").setItems(labels.toArray(new String[0]),(d,i)->{
             if(i>=snapshot.size()){
                 JSONArray row=recent.optJSONArray(i-snapshot.size());
                 String file=row==null?"":row.optString(1);
                 if(row==null||!(activity instanceof MainActivity main))return;
                 if(row.optJSONObject(2)!=null){
-                    new AlertDialog.Builder(activity).setTitle("重新下载？")
+                    ui.showChatDialog(new AlertDialog.Builder(activity).setTitle("重新下载？")
                         .setMessage(row.optJSONObject(2).optString("name"))
                         .setPositiveButton("重试",(dialog,which)->main.retryDownload(row.optJSONObject(2)))
-                        .setNegativeButton("取消",null).show();
+                        .setNegativeButton("取消",null));
                     return;
                 }
                 String draftId=row.optString(3);
@@ -147,9 +155,9 @@ public final class TransferActions extends BroadcastReceiver {
                 return;
             }
             Task task=snapshot.get(i);
-            new AlertDialog.Builder(activity).setTitle(task.name).setMessage(task.label)
+            ui.showChatDialog(new AlertDialog.Builder(activity).setTitle(task.name).setMessage(task.label)
                 .setPositiveButton(task.paused?"继续":"暂停",(dialog,which)->task.toggle.run())
-                .setNegativeButton("取消任务",(dialog,which)->task.cancel.run()).show();
-        }).setNeutralButton("清除记录",(d,i)->activity.getSharedPreferences(CHANNEL,Context.MODE_PRIVATE).edit().clear().apply()).show();
+                .setNegativeButton("取消任务",(dialog,which)->task.cancel.run()));
+        }).setNeutralButton("清除记录",(d,i)->activity.getSharedPreferences(CHANNEL,Context.MODE_PRIVATE).edit().clear().apply()));
     }
 }

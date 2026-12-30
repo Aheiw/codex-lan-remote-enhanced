@@ -398,7 +398,7 @@ final class ConnectionController {
                         return;
                     }
                     feedback.setText("请确认导入 EasyTier 组网配置…");
-                    new AlertDialog.Builder(activity)
+                    ui.showChatDialog(new AlertDialog.Builder(activity)
                         .setTitle("加入 EasyTier 网络？")
                         .setMessage(
                             "网络：" + info.easytier.getString("name")
@@ -408,8 +408,7 @@ final class ConnectionController {
                         )
                         .setNegativeButton("取消", (d, w) -> failed.accept("已取消导入"))
                         .setPositiveButton("确认加入并配对", (d, w) -> joinPairingNetwork(info, failed))
-                        .setOnCancelListener(d -> failed.accept("已取消导入"))
-                        .show();
+                        .setOnCancelListener(d -> failed.accept("已取消导入")));
                 } else {
                     if (info != null && "lan".equals(info.networkMode)) {
                         NetworkSettings.preferences(activity).edit().putString("networkMode", "lan").apply();
@@ -639,11 +638,11 @@ final class ConnectionController {
                                 connect(original, epoch, candidate);
                                 return;
                             }
-                            new AlertDialog.Builder(activity).setTitle("切换到另一台电脑？")
+                            ui.showChatDialog(new AlertDialog.Builder(activity).setTitle("切换到另一台电脑？")
                                 .setMessage(candidate.address + "\n这会替换当前手机配对并清空未发送的文字草稿。返回原电脑时需重新连接。")
                                 .setPositiveButton("切换电脑", (d, w) -> { if (valid(original, epoch)) connect(original, epoch, candidate); })
                                 .setNegativeButton("取消", (d, w) -> status(false, "请选择电脑"))
-                                .setOnCancelListener(d -> status(false, "请选择电脑")).show();
+                                .setOnCancelListener(d -> status(false, "请选择电脑")));
                         });
                     } catch (Exception error) {
                         String reason = easyTier && (error instanceof java.io.IOException
@@ -1427,13 +1426,13 @@ final class ConnectionController {
                     JSONObject et = info.easytier;
                     if (et == null) throw new Exception("请扫描电脑插件的内置 EasyTier 配对码");
                     if (host.api() == null) {
-                        new AlertDialog.Builder(activity).setTitle("加入并配对电脑？")
+                        ui.showChatDialog(new AlertDialog.Builder(activity).setTitle("加入并配对电脑？")
                             .setMessage(et.getString("name") + "\n" + info.address + "\n" + info.fingerprint)
                             .setNegativeButton("取消", null)
                             .setPositiveButton("加入并配对", (d, w) -> {
                                 dialog.dismiss();
                                 joinPairingNetwork(info, ui::toast);
-                            }).show();
+                            }));
                         return;
                     }
                     if (!info.fingerprint.equals(host.api().fingerprint)) throw new Exception("电脑证书与当前配对不一致，请从添加电脑入口配对");

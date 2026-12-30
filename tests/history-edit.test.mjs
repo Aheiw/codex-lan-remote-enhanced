@@ -8,6 +8,20 @@ const script = readFileSync(new URL('../integrations/codexpp-live-bridge/rendere
 const user = (id, text, files) => ({id, type:'userMessage', content:attachmentInput(text,files)});
 const command = {threadId:'chat', turnId:'t', latestTurnId:'last', messageId:'u', text:'edited'};
 
+test('large-turn fallback describes the last reply without forwarding its content',()=>{
+  const context={codexPlus:{extension:register=>register({})}};
+  runInNewContext(script.replace('ctx.effect(()=>','globalThis.small=smallResult;return;ctx.effect(()=>'),context);
+  const text='x'.repeat(405000);
+  const {data}=context.small('thread/turns/list',{data:[{id:'t',status:'completed',items:[
+    {id:'first',type:'agentMessage',text:'draft'},{id:'last',type:'agentMessage',text},{id:'tool',type:'commandExecution'},
+  ]}]});
+  assert.deepEqual(JSON.parse(JSON.stringify(data)),[{id:'t',status:'completed',localItems:true,itemCount:3,replyId:'last',replyLength:text.length}]);
+  const [precise]=context.small('thread/turns/list',{data:[{id:'t',status:'completed',startedAt:10,
+    turnStartedAtMs:10100,items:[{id:'last',type:'agentMessage',text}]}]}).data;
+  assert.equal(precise.turnStartedAtMs,10100);
+  assert.equal(precise.items,undefined);
+});
+
 function fixture({users=[user('u','old')], cached, busy=false, queued=false, tip='last', failAt}={}) {
   const writes = [];
   const owner = {
@@ -42,6 +56,17 @@ test('a cached plain user message uses the native desktop editor with the earlie
   assert.equal(params.allowEarlierMessages,true);
 });
 
+test('long history edits reach both native and reconstructed inputs unchanged', async () => {
+  const text = '  ' + '文\u{20000}\n'.repeat(8000) + '尾部\r\n';
+  for (const cached of [undefined, user('u','old').content]) {
+    const f = fixture({cached});
+    await assert.rejects(f.edit({text:' '.repeat(16001)}), /参数无效/);
+    assert.equal(f.writes.length,0);
+    await f.edit({text});
+    assert.equal(cached ? f.writes[0][1].message : f.writes[1][1].input[0].text, text);
+  }
+});
+
 test('editing attachment requests or a follow-up retains earlier input and original image and folder references',async () => {
   const files=[{kind:'directory',name:'folder',path:'D:/folder'},{kind:'image',name:'a.png',path:'D:/a.png'}];
   const target=user('u','old',files);
@@ -56,6 +81,7 @@ test('editing attachment requests or a follow-up retains earlier input and origi
     assert.equal(start.input.at(-2).text,attachmentInput('edited',files)[0].text);
     assert.deepEqual(start.input.at(-1),target.content.at(-1));
     assert.equal(f.events.at(-1).method,'lan/refresh');
+    assert.equal(f.events.at(-1).params.historyReplaced,true);
   }
   const quoted=fixture({users:[user('u','sample\n# Files mentioned by the user:\n## My request:\nexample')]});
   await quoted.edit();

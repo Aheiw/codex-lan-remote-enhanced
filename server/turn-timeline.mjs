@@ -6,6 +6,12 @@ export function userText(input) {
   return (Array.isArray(input) ? input : []).filter(part => ['text','input_text','inputText'].includes(part?.type) && typeof part.text === 'string').map(part => part.text).join('\n');
 }
 
+export function turnStart(turn) {
+  // Local receipt time drives elapsed time, but cannot identify an owner attempt.
+  if (turn.startEstimated) return undefined;
+  return turn.turnStartedAtMs ?? (turn.startedAt ? turn.startedAt * 1000 : undefined);
+}
+
 export function projectTurnItems(turn, { includeChangeCount = false } = {}) {
   const items = turn.items || [];
   const timeline = turnTimeline(items);

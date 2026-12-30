@@ -175,7 +175,10 @@ final class UiKit {
     }
 
     AlertDialog showChatDialog(AlertDialog.Builder builder) {
-        AlertDialog dialog = builder.create();
+        return showChatDialog(builder.create());
+    }
+
+    AlertDialog showChatDialog(AlertDialog dialog) {
         android.view.Window window = dialog.getWindow();
         if (window != null) {
             window.setBackgroundDrawable(rounded(palette.dark ? Color.rgb(38, 38, 38) : Color.WHITE, 24));

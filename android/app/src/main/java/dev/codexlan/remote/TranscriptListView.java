@@ -7,14 +7,17 @@ import android.view.View;
 import android.widget.AbsListView;
 import android.widget.ListAdapter;
 import android.widget.ListView;
+import java.util.function.IntToLongFunction;
 
 /** Stable reading intent for data updates, late WebView heights and keyboard resizing. */
 final class TranscriptListView extends ListView {
     private final TranscriptAnchor anchor=new TranscriptAnchor();
+    private final IntToLongFunction itemIdAt=position->getAdapter().getItemId(position);
     private boolean userScrolling,touching,layingOut,inOnLayout,restoring,pendingJump;
     private int watchdogFirst=-1,watchdogTop;
     Runnable onViewportSettled;
     Runnable onScrollSettled;
+    Runnable onReadingGesture;
     private final Runnable requestPendingLayout=()->{if(!userScrolling&&!touching&&isAttachedToWindow())requestLayout();};
     private final Runnable settleWatchdog=new Runnable(){
         @Override public void run(){
@@ -30,6 +33,9 @@ final class TranscriptListView extends ListView {
     };
     TranscriptListView(Context context){super(context);}
     boolean followingResize(){return anchor.following;}
+    // A prepend can update the adapter before the next layout updates anchor.position.
+    int readingPosition(){return anchor.following?-1:anchor.resolve(getAdapter().getCount(),itemIdAt);}
+    int readingOffset(){return anchor.top-getPaddingTop();}
     private int tolerance(){return Math.round(16*getResources().getDisplayMetrics().density);}
     private boolean atBottom(){
         ListAdapter adapter=getAdapter();View last=getChildAt(getChildCount()-1);
@@ -93,7 +99,6 @@ final class TranscriptListView extends ListView {
         anchor.read(false,adapter.getItemId(position),position,getPaddingTop()+offset);
         setSelectionFromTop(position,offset);requestLayout();
     }
-    private long[] ids(){ListAdapter adapter=getAdapter();long[] result=new long[adapter==null?0:adapter.getCount()];for(int i=0;i<result.length;i++)result[i]=adapter.getItemId(i);return result;}
     private boolean atListTop(){return getFirstVisiblePosition()==0&&getChildCount()>0&&getChildAt(0).getTop()>=getPaddingTop();}
     private boolean atListBottom(){
         ListAdapter adapter=getAdapter();int count=getChildCount();
@@ -101,7 +106,8 @@ final class TranscriptListView extends ListView {
     }
     private final Runnable restore=()->{
         if(userScrolling||touching||layingOut||restoring||!isAttachedToWindow())return;
-        int position=anchor.resolve(ids());if(position<0)return;
+        ListAdapter adapter=getAdapter();
+        int position=anchor.resolve(adapter==null?0:adapter.getCount(),itemIdAt);if(position<0)return;
         restoring=true;
         try{
             int first=getFirstVisiblePosition();View row=getChildAt(position-first);
@@ -137,7 +143,10 @@ final class TranscriptListView extends ListView {
     }
     @Override public boolean dispatchTouchEvent(MotionEvent event){
         int action=event.getActionMasked();
-        if(action==MotionEvent.ACTION_DOWN){touching=true;removeCallbacks(restore);removeCallbacks(settleWatchdog);}
+        if(action==MotionEvent.ACTION_DOWN){
+            if(onReadingGesture!=null)onReadingGesture.run();
+            touching=true;removeCallbacks(restore);removeCallbacks(settleWatchdog);
+        }
         else if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL){
             touching=false;
             if(userScrolling)armWatchdog();

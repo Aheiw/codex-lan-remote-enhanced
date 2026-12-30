@@ -2,14 +2,17 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { hash } from 'node:crypto';
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { delimiter, join, relative, resolve } from 'node:path';
+import { cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { compareMetrics, contentDigest, injectionAlert, liveMetrics, livePlan, order, percentile, validateLive } from './benchmark-stats.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const resources = ['cpuMs', 'maxRssKiB'];
 const downloadMetrics = ['downloadMs', 'warmDownloadMs', 'headersMs', 'finishMs', 'warmHeadersMs', 'warmFinishMs'];
+const clientStages = ['Response', 'FirstBlock', 'ToHalf', 'ToEnd', 'Close'];
+const clientMetrics = ['client', 'warmClient'].flatMap(prefix => clientStages.map(stage => `${prefix}${stage}Ms`));
 const transfers = {
   all: ['confirmed', 'requests', 'uploadMs', 'warmUploadMs', 'lostReceiptMs', 'interruptedMs', ...downloadMetrics],
   download: downloadMetrics,
@@ -19,7 +22,10 @@ const transfers = {
     'deltaP95Ms', 'discoveryMs', 'threads', 'session', 'full', 'delta'],
 };
 
-export function comparisonPlan(mode, prefixMin = 4096) {
+export function comparisonPlan(mode, prefixMin = 4096, downloadTrace) {
+  if (downloadTrace !== undefined) {
+    assert.ok(downloadTrace === 'progress-v1' && (mode === 'all' || mode === 'download'), 'Invalid download trace');
+  }
   if (Object.hasOwn(transfers, mode)) {
     let groups = ['R', 'A', 'A', 'R', 'R', 'A'];
     if (mode === 'recovery') groups = ['A', 'A', 'A'];
@@ -29,7 +35,8 @@ export function comparisonPlan(mode, prefixMin = 4096) {
     const repeated = ['cut', 'recovery'].includes(mode);
     return { mode, groups, driver: 'benchmark-transfer.mjs', delays: mode === 'all' ? [0, 80] : [0],
       mib: repeated ? 1 : 32, warmups: repeated ? 3 : 0, iterations: repeated ? 9 : 1,
-      metrics: [...transfers[mode], ...resources] };
+      ...(downloadTrace && { downloadTrace }),
+      metrics: [...transfers[mode], ...(downloadTrace ? clientMetrics : []), ...resources] };
   }
   if (mode === 'live') return { mode, groups: order, driver: 'benchmark-live.mjs', desktop: livePlan,
     names: livePlan.names, javaWarmups: 10, javaRuns: 15, metrics: [...liveMetrics, 'javaMs', 'javaP95Ms', 'allocated'] };
@@ -53,6 +60,25 @@ function series(values, count) {
   return values;
 }
 
+function validateClientDownloads(plan, row) {
+  if (plan.downloadTrace === undefined) {
+    assert.equal(row.clientDownloads, undefined, 'Unexpected client download trace');
+    return;
+  }
+  assert.equal(plan.downloadTrace, 'progress-v1');
+  assert.ok(Array.isArray(row.clientDownloads) && row.clientDownloads.length === 2, 'Missing client download trace');
+  for (const [i, trace] of row.clientDownloads.entries()) {
+    const total = i ? row.warmDownloadMs : row.downloadMs;
+    const times = series([0, trace.responseMs, trace.firstBlockMs, trace.halfMs, trace.lastBlockMs, total], 6);
+    const prefix = i ? 'warmClient' : 'client';
+    for (const [index, stage] of clientStages.entries()) {
+      const duration = times[index + 1] - times[index];
+      assert.ok(duration >= 0, 'Out-of-order client download trace');
+      row[`${prefix}${stage}Ms`] = Number(duration.toFixed(2));
+    }
+  }
+}
+
 export function validateRun(plan, rows, ackMs) {
   const { mode } = plan;
   if (plan.delays) {
@@ -71,6 +97,7 @@ export function validateRun(plan, rows, ackMs) {
       row[i ? 'warmHeadersMs' : 'headersMs'] = sample.headersMs;
       row[i ? 'warmFinishMs' : 'finishMs'] = sample.finishMs;
     }
+    validateClientDownloads(plan, row);
     if (mode === 'all') {
       assert.ok(row.posts === 12 && row.executions === 12 && row.lost === 6 && row.resumedAt === 1048576);
     }
@@ -190,9 +217,9 @@ function manifest(dir, extension) {
   return { sha256: contentDigest(files), files };
 }
 
-function compare([mode, prefix, before, current, release, source, jdkBin, jsonJar, androidJar, psVersion]) {
+function compare([mode, prefix, before, current, release, source, jdkBin, jsonJar, androidJar, psVersion, downloadTrace]) {
   assert.equal(process.versions.node.split('.')[0], '24', 'Use a trusted Node 24 plugin runtime');
-  const plan = comparisonPlan(mode, Number(prefix));
+  const plan = comparisonPlan(mode, Number(prefix), downloadTrace);
   const entry = plan.delays ? 'TransferBenchmark' : 'SyncBenchmark';
   const javaFile = `tests/android/${entry}.java`;
   const classes = dir => realpathSync(join(dir, 'app/intermediates/javac/debug/compileDebugJavaWithJavac/classes'));
@@ -234,9 +261,19 @@ function compare([mode, prefix, before, current, release, source, jdkBin, jsonJa
     assert.match(report.tools.javac, /^javac 17(?:\.|$)/);
     assert.match(report.tools.java, /\b17(?:\.|\s|$)/);
     failure = { phase: 'compile' };
-    mkdirSync(bench);
-    exec(javac, ['-encoding', 'UTF-8', '-cp', cp(next), '-d', bench, join(root, javaFile)]);
-    report.benchmarkClasses = manifest(bench, '.class');
+    // javac may only be allowed to write to the process temp directory. Run the archived classes.
+    const tempRoot = realpathSync(tmpdir());
+    const output = mkdtempSync(join(tempRoot, 'codex-lan-javac-'));
+    try {
+      exec(javac, ['-encoding', 'UTF-8', '-cp', cp(next), '-d', output, join(root, javaFile)]);
+      report.benchmarkClasses = manifest(output, '.class');
+      cpSync(output, bench, { recursive: true, force: false, errorOnExist: true });
+      assert.deepEqual(manifest(bench, '.class'), report.benchmarkClasses, 'Benchmark class copy mismatch');
+    } finally {
+      assert.equal(realpathSync(output), output);
+      assert.equal(dirname(output), tempRoot);
+      rmSync(output, { recursive: true, force: true });
+    }
     write('plan.json', report);
     const parse = output => output.split(/\r?\n/).map(line => JSON.parse(line));
     let round = 0;
@@ -252,6 +289,7 @@ function compare([mode, prefix, before, current, release, source, jdkBin, jsonJa
         } else {
           const args = mode === 'live' ? [desktop, classpath] : plan.delays ? [classpath, desktop, String(ack), String(plan.mib), mode]
             : [classpath, desktop, prefix, ...(mode === 'tail' ? ['--tail'] : [])];
+          if (plan.downloadTrace) args.push(plan.downloadTrace);
           rows = parse(exec(process.execPath, [join(import.meta.dirname, plan.driver), ...args]));
         }
         write(`round-${round}-${group}.json`, rows);

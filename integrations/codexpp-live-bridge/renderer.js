@@ -10,6 +10,7 @@ codexPlus.extension((ctx) => {
   }catch{/* Desktop storage may be unavailable. */}
   let client, subscription, handle, disposed=false, timer, busy=false, atom;
   let outgoing=[], results=[], connecting, lastLogFetchAt=0, fetchingLogs=false, pendingLogs;
+  let pendingEvents, retryWake, retryDelay = 0;
   let watched = new Set();
   const children = new Map();
   function trackChildren(threadId,items) {
@@ -52,6 +53,22 @@ codexPlus.extension((ctx) => {
     }
     return queue.splice(0, count);
   }
+  function queueResult(id, result) {
+    const json = JSON.stringify(result);
+    if (json.length <= batchLimit) {
+      results.push({id,result});
+      return;
+    }
+    const maxBytes = 8 * 1024 * 1024;
+    if (json.length > maxBytes || new TextEncoder().encode(json).length > maxBytes)
+      throw Error('排队消息列表过大，请在电脑确认');
+    // JSON is escaped again by exchange. Leave space for escapes and the envelope.
+    const size = 128 * 1024;
+    const total = Math.ceil(json.length / size);
+    for (let index = 0; index < total; index++) {
+      results.push({id,index,total,queuePart:json.slice(index * size, (index + 1) * size)});
+    }
+  }
   function smallResult(method, value) {
     if (method === 'thread/turns/list') {
       let remaining = batchLimit - 4096;
@@ -63,7 +80,10 @@ codexPlus.extension((ctx) => {
         }
         // Keep the desktop's authoritative status. The read-only history client
         // supplies large item bodies locally without another desktop round trip.
-        return {id:turn.id, status:turn.status, startedAt:turn.startedAt, localItems:true};
+        const reply=turn.items?.findLast(item=>item.type==='agentMessage');
+        return {id:turn.id, status:turn.status, startedAt:turn.startedAt, localItems:true,
+          ...(Number.isSafeInteger(turn.turnStartedAtMs) && turn.turnStartedAtMs>0 ? {turnStartedAtMs:turn.turnStartedAtMs} : {}),
+          itemCount:turn.items?.length, replyId:reply?.id, replyLength:reply?.text?.length};
       });
       return {data};
     }
@@ -119,7 +139,7 @@ codexPlus.extension((ctx) => {
     return original.slice(0, header.index + header[0].length) + text;
   }
   async function editHistory(owner, {threadId, turnId, messageId, latestTurnId, text}) {
-    if (typeof text !== 'string' || !text.trim() || text.length > 16000 || !turnId || !messageId || !latestTurnId) throw Error('历史消息参数无效');
+    if (typeof text !== 'string' || !text.trim() || !turnId || !messageId || !latestTurnId) throw Error('历史消息参数无效');
     const [page, subscribed] = await Promise.all([
       owner.sendRequest('thread/turns/list',{threadId,limit:50,sortDirection:'desc',itemsView:'full'}),
       owner.hasLocalHistorySubscription?.(threadId),
@@ -174,7 +194,7 @@ codexPlus.extension((ctx) => {
       }
       return {accepted:true};
     } finally {
-      outgoing.push({method:'lan/refresh',params:{threadId}});
+      outgoing.push({method:'lan/refresh',params:{threadId,historyReplaced:true}});
     }
   }
   function scope() {
@@ -267,29 +287,61 @@ codexPlus.extension((ctx) => {
     finally { fetchingLogs=false; }
   }
   function wakeExchange() {
-    if (disposed) return;
+    if (disposed || retryWake) return;
     if (busy) { urgent = true; return; }
     clearTimeout(timer);
     timer = setTimeout(exchange, 0);
   }
+  function visibilityChanged() {
+    if (disposed) return;
+    retryWake = undefined;
+    retryDelay = 0;
+    clearTimeout(timer);
+    if (!busy) void exchange();
+  }
+  async function waitForRetry(delayMs) {
+    // Only the current wait can start an exchange, even after hide/show/hide.
+    function resume() {
+      if (retryWake !== resume) return;
+      retryWake = undefined;
+      void exchange();
+    }
+    retryWake = resume;
+    try {
+      const reply = await ctx.backend.call('waitForRetry', {delayMs});
+      if (reply?.waited === true) return resume();
+    } catch { /* Older helpers or an unavailable extension transport. */ }
+    if (retryWake !== resume) return;
+    const signal = globalThis.AbortSignal?.timeout?.(delayMs);
+    if (signal) signal.addEventListener('abort', resume, {once:true});
+    else timer = setTimeout(resume, delayMs);
+  }
   async function exchange(){
     if(disposed||busy)return;
     busy=true;
+    const background = globalThis.document?.hidden === true;
+    let work;
     try{
-      try{await connect();}catch(error){await ctx.backend.call('exchange',{ready:false,reason:String(error?.message||error)});return;}
-      if(disposed)return;
-      void refreshLogs();
-      const eventBatch=takeBatch(outgoing),resultBatch=takeBatch(results);
-      const requestLogs=pendingLogs;
-      let work;
-      try{
-        work=await ctx.backend.call('exchange',{ready:!!client,historyEdit:true,tasks:true,canReload,receipt,events:eventBatch,results:resultBatch,requestLogs});
-      }catch(error){
-        results.unshift(...resultBatch);
-        outgoing.unshift(...eventBatch);
-        throw error;
+      try{await connect();}catch(error){
+        if (!disposed) work=await ctx.backend.call('exchange',{ready:false,background,reason:String(error?.message||error)});
+        return;
       }
       if(disposed)return;
+      void refreshLogs();
+      // Keep new notifications out of a batch whose reply may have been lost.
+      if (!pendingEvents && outgoing.length) {
+        pendingEvents = {id:globalThis.crypto?.randomUUID?.(),events:takeBatch(outgoing)};
+      }
+      const resultBatch=takeBatch(results);
+      const requestLogs=pendingLogs;
+      try{
+        work=await ctx.backend.call('exchange',{ready:!!client,background,historyEdit:true,tasks:true,canReload,receipt,
+          eventBatchId:pendingEvents?.id,events:pendingEvents?.events ?? [],results:resultBatch,requestLogs});
+      }finally{
+        if (work) pendingEvents = undefined;
+        else results.unshift(...resultBatch);
+      }
+      if(disposed||!work)return;
       if(canReload && /^[a-f0-9]{32}$/.test(work.reload)){
         sessionStorage.setItem(receiptKey,work.reload);
         location.reload();
@@ -318,12 +370,47 @@ codexPlus.extension((ctx) => {
             if(turn?.id!==expectedPlanTurn||(turn.status?.type??turn.status)!=='completed')throw Error('电脑已开始下一轮，请刷新计划');
           }
           const result=await client.sendRequest(command.method,params);
+          if(command.method==='thread/queue/list' && work.queueParts === true) {
+            queueResult(command.id,result);
+            return;
+          }
           if(command.method==='thread/turns/list')for(const turn of result.data||[])trackChildren(command.params.threadId,turn.items);
           results.push({id:command.id,result:smallResult(command.method,result)});
         }catch(error){results.push({id:command.id,error:String(error?.message||error).slice(0,500)});}})();
       }
     }catch{/* The desktop adapter reports unavailability; do not log chat content. */}
-    finally{busy=false;if(!disposed)timer=setTimeout(exchange,urgent ? 0 : 150);urgent=false;}
+    finally {
+      busy=false;
+      const wait=urgent ? 0 : 150;
+      urgent=false;
+      if (!disposed) {
+        const hidden = globalThis.document?.hidden === true;
+        if (background && hidden && !work) {
+          // Retry once immediately, then back off independently of page timers.
+          const delayMs = retryDelay;
+          retryDelay = delayMs ? Math.min(delayMs * 2, 1200) : 150;
+          if (delayMs) void waitForRetry(delayMs);
+          else void exchange();
+        } else {
+          retryDelay = 0;
+          if ((!background && hidden) || work?.paced === true) void exchange();
+          else timer=setTimeout(exchange,wait);
+        }
+      }
+    }
   }
-  ctx.effect(()=>{const labels=watchRouteLabels();void exchange();return()=>{labels?.disconnect();disposed=true;clearTimeout(timer);handle?.[Symbol.dispose]?.();subscription?.[Symbol.dispose]?.();};});
+  ctx.effect(()=>{
+    const labels=watchRouteLabels();
+    globalThis.document?.addEventListener('visibilitychange',visibilityChanged);
+    void exchange();
+    return ()=>{
+      disposed=true;
+      retryWake = undefined;
+      globalThis.document?.removeEventListener('visibilitychange',visibilityChanged);
+      labels?.disconnect();
+      clearTimeout(timer);
+      handle?.[Symbol.dispose]?.();
+      subscription?.[Symbol.dispose]?.();
+    };
+  });
 });

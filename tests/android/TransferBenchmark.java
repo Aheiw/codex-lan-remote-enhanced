@@ -5,6 +5,7 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.UUID;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Real pinned HTTPS client, synthetic data only. Use the unit-test android.jar. */
@@ -25,9 +26,16 @@ public final class TransferBenchmark {
             System.out.println(concurrent(api,file,digest));
             return;
         }
+        var results = new JSONObject();
+        JSONArray traces = null;
+        if (args.length > 4 && args[4].equals("progress-v1")) {
+            traces = new JSONArray();
+            results.put("clientDownloads", traces);
+        }
         if (args.length > 3 && args[3].equals("download")) {
-            System.out.println(new JSONObject().put("downloadMs",download(api,file,digest,1))
-                .put("warmDownloadMs",download(api,file,digest,2)));
+            results.put("downloadMs", download(api, file, digest, 1, traces));
+            results.put("warmDownloadMs", download(api, file, digest, 2, traces));
+            System.out.println(results);
             return;
         }
         if (args.length > 3 && args[3].equals("idle")) {
@@ -54,12 +62,12 @@ public final class TransferBenchmark {
                 if (i % 2 == 0) throw lost;
             }
         }
-        var results = new JSONObject().put("confirmed", confirmed);
+        results.put("confirmed", confirmed);
         results.put("uploadMs", upload(api, file, digest, 1));
-        results.put("downloadMs", download(api, file, digest, 1));
+        results.put("downloadMs", download(api, file, digest, 1, traces));
         results.put("lostReceiptMs", upload(api, file, digest, 2));
         results.put("warmUploadMs", upload(api, file, digest, 3));
-        results.put("warmDownloadMs", download(api, file, digest, 2));
+        results.put("warmDownloadMs", download(api, file, digest, 2, traces));
         if (Files.size(file) > 1048576) results.put("interruptedMs", upload(api, file, digest, 4));
         System.out.println(results);
     }
@@ -213,12 +221,49 @@ public final class TransferBenchmark {
         return time;
     }
 
-    private static double download(RemoteApi api, Path file, String digest, int index) throws Exception {
+    // Only read the clock at milestones. The last write can still be buffered.
+    private static final class DownloadTrace implements RemoteApi.DownloadProgress {
+        final long size;
+        long start;
+        long previous = -1;
+        double responseMs = -1, firstBlockMs = -1, halfMs = -1, lastBlockMs = -1;
+
+        DownloadTrace(long size) { this.size = size; }
+
+        @Override public void update(long received, long total) {
+            if (total != size || received <= previous || received > size) {
+                throw new AssertionError("Invalid download progress");
+            }
+            previous = received;
+            if (received == 0) {
+                responseMs = elapsed(start);
+                return;
+            }
+            if (firstBlockMs < 0) firstBlockMs = elapsed(start);
+            if (received >= size / 2 && halfMs < 0) halfMs = elapsed(start);
+            if (received == size) lastBlockMs = elapsed(start);
+        }
+
+        JSONObject snapshot() throws Exception {
+            if (responseMs < 0 || lastBlockMs < 0) throw new AssertionError("Missing download progress");
+            return new JSONObject().put("responseMs", responseMs).put("firstBlockMs", firstBlockMs)
+                .put("halfMs", halfMs).put("lastBlockMs", lastBlockMs);
+        }
+    }
+
+    private static double download(RemoteApi api, Path file, String digest, int index, JSONArray traces) throws Exception {
         Path target = file.resolveSibling("download-" + index + ".part");
+        DownloadTrace trace = traces == null ? null : new DownloadTrace(Files.size(file));
         long start = System.nanoTime();
-        api.downloadTo(target.toFile(), "bench", "example");
+        if (trace == null) {
+            api.downloadTo(target.toFile(), "bench", "example");
+        } else {
+            trace.start = start;
+            api.downloadTo(target.toFile(), "bench", "example", false, trace);
+        }
         double time = elapsed(start);
         if (!digest.equals(digest(target))) throw new AssertionError("Bad download");
+        if (trace != null) traces.put(trace.snapshot());
         return time;
     }
 

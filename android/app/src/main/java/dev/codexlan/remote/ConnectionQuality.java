@@ -1,6 +1,7 @@
 package dev.codexlan.remote;
 
-import java.util.Locale;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.function.LongSupplier;
 
 /** Process-local observations. No identifiers, request bodies, throwable messages or persisted samples. */
@@ -104,13 +105,17 @@ final class ConnectionQuality {
         long now = clock.getAsLong();
         if (resetAt >= 0 && elapsedNanos / 1_000_000 > now - resetAt) return;
         double rate = (total - offset) * 1_000_000_000.0 / elapsedNanos;
-        String speed = rate >= 1024 * 1024 ? String.format(Locale.ROOT, "%.2f MiB/s", rate / (1024 * 1024))
-            : rate >= 1024 ? String.format(Locale.ROOT, "%.1f KiB/s", rate / 1024)
+        String speed = rate >= 1024 * 1024 ? formatRate(rate / (1024 * 1024), 2) + " MiB/s"
+            : rate >= 1024 ? formatRate(rate / 1024, 1) + " KiB/s"
             : rate < 1 ? "<1 B/s" : (long)rate + " B/s";
         Sample result = new Sample(speed + (offset > 0 ? " · 续传" : "")
             + (retries > 0 ? " · 重试 " + retries + " 次" : ""), now);
         if (uploading) upload = result;
         else download = result;
+    }
+
+    static String formatRate(double value, int decimals) {
+        return BigDecimal.valueOf(value).setScale(decimals, RoundingMode.HALF_UP).toPlainString();
     }
 
     enum Failure {

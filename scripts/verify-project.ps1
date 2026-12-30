@@ -15,7 +15,8 @@ param(
     [string]$ReleaseDir,
     [string]$ExpectedSignerSha256,
     [string]$ExpectedBuildInfoSha256,
-    [string]$Baseline
+    [string]$Baseline,
+    [string]$PackageRoot
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -24,7 +25,7 @@ $androidModes = @('Standard','Compatibility')
 $scoped = @{
     JavaPath = $androidModes + 'ReleaseCheck'; SdkPath = $androidModes + 'ReleaseCheck'
     GradlePath = $androidModes; GradleUserHome = $androidModes
-    AllowDownloads = 'Package'; ReuseInstalledPlugin = 'Package'
+    AllowDownloads = 'Package'; ReuseInstalledPlugin = 'Package'; PackageRoot = 'Package'
     ReleaseDir = 'ReleaseCheck'; ExpectedSignerSha256 = 'ReleaseCheck'; ExpectedBuildInfoSha256 = 'ReleaseCheck'
     Baseline = 'Performance'
 }
@@ -44,7 +45,21 @@ if ($Mode -eq 'Performance' -and ($Baseline -cnotmatch '\A[a-zA-Z0-9][a-zA-Z0-9.
     throw 'Performance requires -Baseline (trusted local Git commit or tag).'
 }
 if (-not $SdkPath) { $SdkPath = $env:ANDROID_SDK_ROOT }
-if (-not $WorkRoot) { $WorkRoot = Join-Path $root '.local/verification' }
+$packageOptions = @{}
+if ($PackageRoot) {
+    # Resolve against the caller before changing to the project directory.
+    $packageOptions.PackageRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PackageRoot)
+    if (Test-Path -LiteralPath $packageOptions.PackageRoot -PathType Leaf) { throw '-PackageRoot must be a directory.' }
+    if (-not $WorkRoot) { $WorkRoot = $packageOptions.PackageRoot }
+}
+if (-not $WorkRoot) {
+    # Keep Android checks and their Node fixtures on the configured build volume.
+    $WorkRoot = if ($Mode -in $androidModes -and $GradleUserHome) {
+        Join-Path $GradleUserHome 'codex-lan-builds'
+    } else {
+        Join-Path $root '.local/verification'
+    }
+}
 $WorkRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkRoot)
 if (Test-Path -LiteralPath $WorkRoot -PathType Leaf) { throw '-WorkRoot must be a directory.' }
 foreach ($dir in @($ReuseInstalledPlugin, $ReleaseDir)) {
@@ -155,7 +170,7 @@ try {
             Invoke-AndroidChecks
         }
         Package {
-            $outputs = @(& "$PSScriptRoot/build-desktop-plugin.ps1" -NodePath $NodePath `
+            $outputs = @(& "$PSScriptRoot/build-desktop-plugin.ps1" @packageOptions -NodePath $NodePath `
                 -ReuseInstalledPlugin $ReuseInstalledPlugin -AllowDownloads:$AllowDownloads)
             $outputs
             $zips = @($outputs | Where-Object { $_ -is [string] -and $_.EndsWith('.zip') })

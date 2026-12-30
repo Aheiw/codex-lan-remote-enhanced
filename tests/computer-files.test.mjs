@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { truncateSync } from 'node:fs';
 import { mkdir, readFile, readdir, rename, writeFile, rm } from 'node:fs/promises';
 import { computerFixture } from './computer-fixture.mjs';
 import { join, parse } from 'node:path';
@@ -44,6 +45,27 @@ test('computer file picker lists desktop and drive roots, then browses folders w
   await assert.rejects(files.list('phone-b:chat-a', undefined, folderEntry.id), { status: 403 });
 });
 
+test('computer file searches filter private entries before sorting and paging', async t => {
+  const root = await computerFixture(t);
+  const names = Array.from({ length: 101 }, (_, i) => `Report${i + 1}.md`);
+  const excluded = ['.report.md', 'report-auth.txt', 'report.local.json', 'report.bin', 'other.md'];
+  await mkdir(join(root, 'Report0'));
+  await mkdir(join(root, 'report-secret'));
+  await Promise.all([...names, ...excluded].map(name => writeFile(join(root, name), '')));
+
+  const files = new ComputerFiles({ rootProvider: async () => [{ name: '桌面', path: root }] });
+  const scope = 'phone-a:chat-a';
+  const [folder] = (await files.list(scope)).entries;
+  const page = offset => files.list(scope, null, folder.id, offset, '  rEpOrT ', true);
+  const first = await page(0);
+  assert.equal(first.entries.length, 100);
+  assert.equal(first.next, 100);
+  const last = await page(first.next);
+  assert.equal(last.next, undefined);
+  assert.deepEqual([...first.entries, ...last.entries].map(row => row.name), ['Report0', ...names.reverse()]);
+  assert.equal((await files.list(scope, null, folder.id, 0, '   ')).entries[1].name, 'other.md');
+});
+
 test('computer file attachment cancels its source stream and closes the source file', async t => {
   const root = await computerFixture(t);
   const desktop = join(root, 'Desktop');
@@ -86,6 +108,51 @@ test('computer file attachment cancels its source stream and closes the source f
   await cancelled;
 
   await rm(source);
+});
+
+async function attachmentFixture(t, bytes) {
+  const root = await computerFixture(t);
+  const source = join(root, 'snapshot.zip');
+  await writeFile(source, bytes);
+  const files = new ComputerFiles({ rootProvider: async () => [{ name: '桌面', path: root }] });
+  const scope = 'phone-a:chat-a';
+  const [folder] = (await files.list(scope)).entries;
+  const [file] = (await files.list(scope, null, folder.id)).entries;
+  const store = new UploadStore(join(root, 'uploads'));
+  const attach = authorized => files.attach(scope, file.id, store, {
+    session: 'phone-a', threadId: 'chat-a', key: 'computer-file-snapshot-001', authorized,
+  });
+  return { source, store, attach };
+}
+
+test('computer file copies preserve a short tail and verify the content again on retry', async t => {
+  const bytes = Buffer.concat([Buffer.alloc(512 * 1024, 1), Buffer.alloc(512 * 1024, 2), Buffer.from('tail')]);
+  const { source, store, attach } = await attachmentFixture(t, bytes);
+  const draft = await attach();
+  assert.equal(draft.size, bytes.length);
+  assert.deepEqual(await attach(), draft);
+  await writeFile(source, Buffer.alloc(bytes.length, 3));
+  await assert.rejects(attach(), { status: 409 });
+  assert.equal(store.records.size, 1);
+  assert.deepEqual(await readFile(store.records.get(draft.id).path), bytes);
+});
+
+test('revoked and truncated computer file copies release the slot and allow an empty retry', async t => {
+  const { source, store, attach } = await attachmentFixture(t, Buffer.alloc(2 * 1024 * 1024, 7));
+  let checks = 0;
+  await assert.rejects(attach(() => ++checks === 1), { status: 401 });
+  await assert.rejects(attach(() => {
+    truncateSync(source);
+    return true;
+  }), { status: 409 });
+  await assert.rejects(attach(() => false), { status: 401 });
+  assert.equal(store.activeUploads, 0);
+  assert.equal(store.inflight.size, 0);
+  assert.equal(store.records.size, 0);
+  assert.deepEqual(await readdir(store.root), []);
+  const empty = await attach();
+  assert.equal(empty.size, 0);
+  assert.equal((await readFile(store.records.get(empty.id).path)).length, 0);
 });
 
 test('folder references survive restarts, remain scoped and never copy or remove source content', async t => {

@@ -20,7 +20,12 @@ final class MessageBody {
     }
 
     static RichMessageView add(Context context, LinearLayout parent, String body, int foreground, int muted, boolean streaming, RichMessageView reusable) {
-        if (streaming || needsRich(body)) {
+        return add(context, parent, body, foreground, muted, streaming, reusable, null);
+    }
+
+    static RichMessageView add(Context context, LinearLayout parent, String body, int foreground, int muted,
+                               boolean streaming, RichMessageView reusable, RichTextHints.Hint hint) {
+        if (streaming || (hint == null ? needsRich(body) : hint.heightHash != null)) {
             RichMessageView view = reusable;
             if (view != null && view.isShown()) view = null;
             if (view != null) {
@@ -28,7 +33,7 @@ final class MessageBody {
                     ((android.view.ViewGroup) view.getParent()).removeView(view);
                 }
             } else {
-                view = new RichMessageView(context, body);
+                view = new RichMessageView(context, body, true, hint == null ? null : hint.heightHash);
             }
             view.setMarkdown(body, streaming);
             parent.addView(view);
@@ -48,25 +53,34 @@ final class MessageBody {
         return null;
     }
 
+    static String quoteBlock(String selection) {
+        if (selection == null || selection.trim().isEmpty()) return "";
+        String lines = selection.trim().replace("\r\n", "\n").replace('\r', '\n');
+        return "> " + lines.replace("\n", "\n> ") + "\n\n";
+    }
+
     static void enableQuote(TextView text) {
         if (!(text.getContext() instanceof MainActivity activity)) return;
         text.setCustomSelectionActionModeCallback(new ActionMode.Callback() {
             private MenuItem quote;
+            private java.util.function.Consumer<String> target;
             public boolean onCreateActionMode(ActionMode mode, Menu menu) {
+                target = activity.quoteTarget();
                 quote = menu.add(Menu.NONE, Menu.NONE, 0, "引用");
                 quote.setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
                 return true;
             }
             public boolean onPrepareActionMode(ActionMode mode, Menu menu) { return false; }
-            public void onDestroyActionMode(ActionMode mode) { quote = null; }
+            public void onDestroyActionMode(ActionMode mode) { quote = null; target = null; }
             public boolean onActionItemClicked(ActionMode mode, MenuItem item) {
                 if (item != quote) return false;
                 int start = text.getSelectionStart();
                 int end = text.getSelectionEnd();
                 if (start < 0 || end < 0) return false;
                 String selection = text.getText().subSequence(Math.min(start, end), Math.max(start, end)).toString();
+                java.util.function.Consumer<String> recipient = target;
                 mode.finish();
-                activity.quoteSelection(selection);
+                if (recipient != null) recipient.accept(selection);
                 return true;
             }
         });

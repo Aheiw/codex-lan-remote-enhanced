@@ -10,9 +10,10 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
-const [, , cp, root, delay = '80', size = '32', mode = 'all'] = process.argv;
+const [, , cp, root, delay = '80', size = '32', mode = 'all', downloadTrace] = process.argv;
 assert.ok(['all', 'download', 'idle', 'recovery', 'cut', 'concurrent'].includes(mode));
 const transfer = mode === 'all';
+if (downloadTrace !== undefined) assert.ok(downloadTrace === 'progress-v1' && (transfer || mode === 'download'));
 const ackMs = Number(delay), mib = Number(size);
 assert.ok(cp && root && Number.isInteger(ackMs) && ackMs >= 0 && ackMs <= 500);
 assert.ok(Number.isInteger(mib) && mib > 0 && mib <= 128);
@@ -169,7 +170,9 @@ try {
   await once(gateway.server, 'listening');
   const address = `https://127.0.0.1:${gateway.server.address().port}`;
   const cpu = process.cpuUsage();
-  const { stdout } = await run('java', ['-XX:+UseSerialGC', '-Xms8m', '-Xmx64m', '-cp', cp, 'dev.codexlan.remote.TransferBenchmark', address, pin, file, mode],
+  const javaArgs = ['-XX:+UseSerialGC', '-Xms8m', '-Xmx64m', '-cp', cp, 'dev.codexlan.remote.TransferBenchmark', address, pin, file, mode];
+  if (downloadTrace) javaArgs.push(downloadTrace);
+  const { stdout } = await run('java', javaArgs,
     { windowsHide: true, timeout: 120000 });
   const used = process.cpuUsage(cpu);
   const resources = { cpuMs: (used.user + used.system) / 1000, maxRssKiB: process.resourceUsage().maxRSS };

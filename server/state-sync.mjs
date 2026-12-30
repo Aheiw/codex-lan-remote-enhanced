@@ -8,30 +8,33 @@ function backgroundTurn(turn) {
   if (cached) return cached;
   const { id, status, startedAtMs, failureReason } = turn;
   const summary = { id, status, startedAtMs, failureReason };
+  if (turn.startEstimated) summary.startEstimated = true;
   if (Object.isFrozen(turn)) metadataTurns.set(turn, Object.freeze(summary));
   return summary;
 }
 
-export function prioritizeThreads(threads,selectedId){
-  const id=selectedId||threads[0]?.id;
-  return [...threads].sort((a,b)=>(b.id===id?1:0)-(a.id===id?1:0)).map(thread=>{
-    if(thread.id===id){
-      const source=thread.turns||[];
-      const turns=source.slice(-5);
-      return {
-        ...thread,
-        metadataOnly:false,
-        turns,
-        ...(source.length>turns.length ? { historyPartial:true } : {}),
-      };
-    }
-    return {
+export function prioritizeThreads(threads, selectedId) {
+  const id = selectedId || threads[0]?.id;
+  const rows = new Array(threads.length);
+  let index = 0;
+  // Keep both groups stable, including repeated IDs, without sorting a copy.
+  for (const thread of threads) {
+    if (thread.id !== id) continue;
+    const source = thread.turns || [];
+    const row = { ...thread, metadataOnly: false, turns: source.slice(-5) };
+    if (source.length > row.turns.length) row.historyPartial = true;
+    rows[index++] = row;
+  }
+  for (const thread of threads) {
+    if (thread.id === id) continue;
+    rows[index++] = {
       ...thread,
-      metadataOnly:true,
-      tasks:undefined,
-      turns:thread.turns?.length ? [backgroundTurn(thread.turns.at(-1))] : []
+      metadataOnly: true,
+      tasks: undefined,
+      turns: thread.turns?.length ? [backgroundTurn(thread.turns.at(-1))] : [],
     };
-  });
+  }
+  return rows;
 }
 
 // Only omit the legacy array when every string can be reconstructed verbatim.
@@ -74,13 +77,23 @@ function encodeTurn(turn, timelineReplies) {
   return result;
 }
 
+// Reuse the work of hashing a long prefix only within this frame. An edit can
+// move the old boundary inside a surrogate pair, so fall back to whole-text UTF-8.
+function longReplyDigests(text, length) {
+  const suffix = text.slice(length);
+  if (!suffix.isWellFormed()) return;
+  const state = createHash('sha256').update(text.slice(0, length));
+  const prefix = state.copy().digest('hex');
+  return { prefix, full: state.update(suffix).digest('hex') };
+}
+
 // This proof belongs to one open stream. A reconnect starts with a normal v2 frame.
 // Exclude only the new revision and the live body. Any other change (including
 // attachments, an edit of a tool row or a new approval) needs the ordinary delta.
 export function compactLiveReply(thread, payload, prior) {
   const turn = thread?.turns?.at(-1);
   const item = turn?.timeline?.at(-1);
-  if (!thread?.ready || !thread.historyReady || thread.metadataOnly || thread.ownerPending || thread.historyPending
+  if (!thread?.ready || !thread.historyReady || thread.metadataOnly || thread.ownerPending || thread.historyPending || turn?.replyPending
       || thread.approvals?.length || thread.questions?.length || !Number.isSafeInteger(thread.revision)
       || !turn?.id || turn.status !== 'inProgress' || thread.activeTurnId !== turn.id
       || item?.type !== 'message' || typeof item.id !== 'string' || !item.id || typeof item.text !== 'string'
@@ -95,55 +108,74 @@ export function compactLiveReply(thread, payload, prior) {
     { ...live, replyPrefix:undefined, timeline },
   ]), 'hex');
   const text = item.text;
-  if (prior?.shape === shape && payload.sync === 'delta' && row.turns.length === 1
-      && thread.revision > prior.revision && text.length > prior.length && text.length - prior.length <= 4096
-      && hash('sha256', text.slice(0, prior.length), 'hex') === prior.sha256) {
+  const canAppend = prior?.shape === shape && payload.sync === 'delta' && row.turns.length === 1
+    && thread.revision > prior.revision && text.length > prior.length && text.length - prior.length <= 4096;
+  const digests = canAppend && prior.length >= 8192 ? longReplyDigests(text, prior.length) : undefined;
+  if (canAppend && (digests?.prefix ?? hash('sha256', text.slice(0, prior.length), 'hex')) === prior.sha256) {
     payload.threads[0] = { id:thread.id, revision:thread.revision, replyAppend:{
       base:prior.revision, turn:turn.id, id:item.id, length:prior.length, sha256:prior.sha256, text:text.slice(prior.length),
     } };
   }
-  return {shape, revision:thread.revision, length:text.length, sha256:hash('sha256', text, 'hex')};
+  return {shape, revision:thread.revision, length:text.length, sha256:digests?.full ?? hash('sha256', text, 'hex')};
 }
 
 // Keep only digests per authorized session, never copies of chat bodies.
-export function mobileStateWindow(threads, previous, version, after, timelineReplies = false, prefixMin = 0) {
+export function mobileStateWindow(threads, previous, version, after, timelineReplies = false, prefixMin = 0, options) {
   if (prefixMin === true) prefixMin = 8192;
   const delta = !!previous && String(previous.version) === after;
   const signatures = new Map();
   const taskVersions = new Map();
   let livePrefix;
   const rows = threads.map(thread => {
+    // Pending history is a preview, never a baseline for pruning or deduplicating
+    // the first confirmed window. The phone may still have a newer local tail.
+    const pending = thread.ownerPending || thread.ready === false || thread.historyReady === false;
+    const sourceTurns = thread.turns || [];
     const prevThreadSignatures = delta ? previous.signatures.get(thread.id) : undefined;
     let threadSignatures = signatures.get(thread.id);
     if (!threadSignatures) {
-      threadSignatures = new Map();
-      signatures.set(thread.id, threadSignatures);
+      threadSignatures = sourceTurns.length === 1 && prevThreadSignatures?.size === 1
+        ? prevThreadSignatures : new Map();
+    } else if (threadSignatures === prevThreadSignatures) {
+      // Duplicate thread rows must not write through to a shared reconnect baseline.
+      threadSignatures = new Map(threadSignatures);
     }
     const turns = [];
     const taskVersion=thread.tasks?.version;
     if(taskVersion)taskVersions.set(thread.id,taskVersion);
     const sameTasks=delta && taskVersion && previous.taskVersions?.get(thread.id)===taskVersion;
-    const sourceTurns = thread.turns || [];
     for (const turn of sourceTurns) {
       const { value, tail, digest } = encodeTurn(turn, timelineReplies);
-      threadSignatures.set(turn.id, digest);
-      const live = prefixMin && tail && value.timeline.at(-1).text.length >= prefixMin && !thread.metadataOnly
+      const signature = pending ? `pending:${digest}` : digest;
+      const unchanged = prevThreadSignatures?.get(turn.id) === signature;
+      if (threadSignatures !== prevThreadSignatures) threadSignatures.set(turn.id, signature);
+      else if (!unchanged) threadSignatures = new Map().set(turn.id, signature);
+      const live = !pending && !turn.replyPending && prefixMin && tail && value.timeline.at(-1).text.length >= prefixMin && !thread.metadataOnly
         && thread === threads[0] && turn === sourceTurns.at(-1) && (thread.activeTurnId ?? turn.id) === turn.id;
       if (live) livePrefix = JSON.stringify([thread.id, turn.id, tail.timeline.at(-1).id, tail.replyPrefix]);
-      if (!delta || prevThreadSignatures?.get(turn.id) !== digest) {
+      if (!unchanged) {
         turns.push(live && delta && previous.livePrefix === livePrefix ? tail : value);
       }
     }
-    const hasAuthoritativeOrder = !thread.metadataOnly
+    signatures.set(thread.id, threadSignatures);
+    const hasAuthoritativeOrder = !pending && !thread.metadataOnly
       && !thread.historyPartial
       && (thread.historyReady || (thread.ready !== false && !('historyReady' in thread)) || (sourceTurns.length > 0 && thread.historyReady !== false));
-    return {
-      ...thread,
-      ...(sameTasks?{tasks:undefined,tasksUnchanged:true}:{}),
-      turns,
-      ...(thread.historyPartial ? { historyPending:true, recentTurnOrder:sourceTurns.map(turn=>turn.id) } : {}),
-      ...(hasAuthoritativeOrder ? { turnOrder: sourceTurns.map(turn => turn.id) } : {})
-    };
+    // Only reuse fresh, single-use background projections from prioritizeThreads.
+    // The selected row still supplies the full turns for compactLiveReply.
+    const row = thread.metadataOnly && options?.reuseMetadataRows ? thread : { ...thread };
+    if (sameTasks) {
+      row.tasks = undefined;
+      row.tasksUnchanged = true;
+    }
+    row.turns = turns;
+    if (thread.historyPartial || pending) row.historyPending = true;
+    if (thread.historyPartial && !pending) row.recentTurnOrder = sourceTurns.map(turn => turn.id);
+    if (hasAuthoritativeOrder) row.turnOrder = sourceTurns.map(turn => turn.id);
+    return row;
   });
-  return { payload: { sync: delta ? 'delta' : 'full', ...(delta ? { baseVersion: previous.version } : {}), threads: rows }, baseline: { version, signatures, taskVersions, livePrefix } };
+  const payload = delta
+    ? { sync: 'delta', baseVersion: previous.version, threads: rows }
+    : { sync: 'full', threads: rows };
+  return { payload, baseline: { version, signatures, taskVersions, livePrefix } };
 }

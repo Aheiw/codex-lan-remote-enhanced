@@ -172,7 +172,37 @@ function renderDevices(devices) {
       deviceRows.set(device.id, row);
     }
     row.deviceName.textContent = device.name;
-    row.deviceNote.textContent = (device.direct ? '免授权连接 · ' : '') + (device.recentlyOnline ? '最近 45 秒内有连接' : '已授权');
+    const identity = device.workspaceSession ? '扫码 · ' + device.id.slice(-6) + ' · ' : '';
+    row.deviceNote.textContent = (device.direct ? '免授权连接 · ' : identity) + (device.recentlyOnline ? '最近 45 秒内有连接' : '已授权');
+    if (device.workspaceSession && !device.direct) {
+      if (!row.workspaceAction) {
+        row.workspaceAction = document.createElement('button');
+        row.workspaceAction.className = 'secondary workspace-action';
+        row.append(row.workspaceAction);
+      }
+      const root = device.workspaceRoot;
+      row.workspaceAction.textContent = root ? `撤销新建工作区权限 · ${root.name}` : '授权新建工作区';
+      row.workspaceAction.onclick = () => {
+        if (root) {
+          if (confirm(`撤销这台手机在「${root.name}」下新建工作区的权限？已创建的项目会保留。`))
+            action(() => call('workspace-revoke', {id:device.id,rootId:root.id}), '新建工作区权限已撤销');
+          return;
+        }
+        $('workspaceDevice').textContent = device.name + ' · ' + device.id.slice(-6);
+        $('workspaceForm').onsubmit = event => {
+          event.preventDefault();
+          const path = $('workspacePath').value;
+          if (!path.trim() || busy) return;
+          $('workspaceDialog').close();
+          action(() => call('workspace-grant', {id:device.id,session:device.workspaceSession,path,confirm:true}),
+            '已授权本次服务中新建工作区');
+        };
+        $('workspaceDialog').showModal();
+      };
+    } else if (row.workspaceAction) {
+      row.workspaceAction.remove();
+      row.workspaceAction = null;
+    }
     const current = container.children[index];
     if (current !== row) container.insertBefore(row, current || null);
   });
@@ -180,6 +210,11 @@ function renderDevices(devices) {
     focused.focus({ preventScroll: true });
   }
 }
+$('workspaceCancel').onclick = () => $('workspaceDialog').close();
+$('workspaceDialog').onclose = () => {
+  $('workspacePath').value = '';
+  $('workspaceForm').onsubmit = null;
+};
 const refresh = window.codexLanCreateLatestRefresh(() => call('status'), renderStatus);
 async function action(fn, success) {
   if (busy) return; busy = true; const controls = Array.from(document.querySelectorAll('button,input,textarea,select')).map(node => [node,node.disabled]); controls.forEach(([node]) => node.disabled = true);
@@ -270,8 +305,10 @@ $('restartAdmin').onclick = () => { if (confirm('请求 Windows 管理员授权�
 function pairingNeedsApply() { return settingsDirty || !latest?.gateway.running || mode() !== latest?.gateway.mode || mode() !== latest?.config?.mode; }
 function updatePairButton() {
   const bypass = $('lanNoPair').checked && (mode() === 'existing' || $('overlayNoPair').checked);
-  $('pairCard').hidden = $('deviceCard').hidden = bypass;
-  for (const link of document.querySelectorAll('[data-section="pair"], [data-section="devices"]')) link.hidden = bypass;
+  $('pairCard').hidden = bypass;
+  $('deviceCard').hidden = bypass && !latest?.gateway.devices.some(device => device.workspaceSession);
+  for (const link of document.querySelectorAll('[data-section="pair"], [data-section="devices"]'))
+    link.hidden = link.dataset.section === 'pair' ? bypass : $('deviceCard').hidden;
   if (bypass) clearPairing();
   $('pair').textContent = pairingNeedsApply() ? '保存启用并生成配对码' : '生成新的配对码';
 }

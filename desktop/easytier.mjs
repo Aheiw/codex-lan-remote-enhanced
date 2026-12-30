@@ -44,16 +44,57 @@ export async function availablePort(port, host = '127.0.0.1') {
   });
   await new Promise(resolve => server.close(resolve));
 }
+function publicPathRow(row, previous) {
+  const route = row?.route || '未知';
+  const transport = row?.transport || '';
+  const latencyMs = Number.isFinite(row?.latencyMs) ? row.latencyMs : null;
+  const lossRate = Number.isFinite(row?.lossRate) ? row.lossRate : null;
+  if (previous && previous.route === route && previous.transport === transport
+      && previous.latencyMs === latencyMs && previous.lossRate === lossRate) return previous;
+  return { route, transport, latencyMs, lossRate };
+}
 export class EasyTierManager {
+  #paths = Object.freeze([]);
+  #pathSummary = Object.freeze({ route: 'unknown', paths: Object.freeze([]) });
+  #pathRevision = 0;
   constructor(binDir, { dataDir = binDir, spawnChild = spawn, runCommand = run, checkSubnet = assertNoSubnetConflict, decrypt = value => dpapi(value, true), checkPort = availablePort } = {}) {
     Object.assign(this, { binDir, dataDir, spawnChild, runCommand, checkSubnet, decrypt, checkPort });
     this.child = null; this.state = '未启动'; this.lastExit = null; this.lastError = ''; this.stderr = '';
+  }
+  get paths() { return this.#paths; }
+  get pathSummary() { return this.#pathSummary; }
+  get pathRevision() { return this.#pathRevision; }
+  #replacePaths(paths = []) {
+    // status() shares these rows; changes must always advance the revision.
+    let direct = false, relay = false;
+    for (const row of paths) {
+      Object.freeze(row);
+      if (row?.route === '直连') direct = true;
+      else if (row?.route === '中继') relay = true;
+    }
+    this.#paths = Object.freeze(paths);
+    const route = direct && relay ? 'mixed' : direct ? 'direct' : relay ? 'relay' : 'unknown';
+    const count = Math.min(paths.length, 8);
+    const prior = this.#pathSummary.paths;
+    let visible = prior.length === count ? prior : new Array(count);
+    for (let i = 0; i < count; i++) {
+      const next = i in paths ? publicPathRow(paths[i], prior[i]) : undefined;
+      if (next === visible[i]) continue;
+      if (visible === prior) visible = prior.slice();
+      if (next) visible[i] = next;
+      else delete visible[i];
+    }
+    if (visible !== prior || route !== this.#pathSummary.route) {
+      for (const row of visible) Object.freeze(row);
+      this.#pathSummary = Object.freeze({ route, paths: Object.freeze(visible) });
+    }
+    this.#pathRevision++;
   }
   status() {
     return {
       owned: !!this.child, pid: this.child?.pid, state: this.state, version: '2.6.4',
       rpcLoopbackOnly: true, lastExit: this.lastExit || null, lastError: this.lastError || '', admin:this.admin,
-      paths:this.paths||[], probes:this.probes||[],connectedPeers:this.connectedPeers??null,
+      paths:this.paths, probes:this.probes||[],connectedPeers:this.connectedPeers??null,
     };
   }
   diagnostics() {
@@ -96,7 +137,7 @@ export class EasyTierManager {
       { windowsHide: true, cwd: this.dataDir, env: { ...env, ET_NETWORK_SECRET: secret }, stdio: ['ignore', 'ignore', 'pipe'] });
     this.child = child; this.signature = signature; this.state = '启动中'; this.rpcPort = et.rpcPort; this.lastExit = null;
     this.lastError = '';
-    this.stderr = '';this.paths=[];this.probes=[];this.connectedPeers=null;
+    this.stderr = '';this.#replacePaths();this.probes=[];this.connectedPeers=null;
     this.peers=et.peers;
     this.probeNodes();
     let pending='',overflow=false;
@@ -120,6 +161,7 @@ export class EasyTierManager {
     child.on('error', error => {
       if (this.child === child) {
         this.child = null;
+        this.#replacePaths();
         this.lastError = normalizeEasyTierError(cleanLine(error?.message||'',secret) || '无法启动 EasyTier 进程');
         this.state = '启动失败';
         void persist();
@@ -129,6 +171,7 @@ export class EasyTierManager {
       if (this.child !== child) return;
       capture('\n');
       this.child = null;
+      this.#replacePaths();
       this.lastExit = { code: Number.isInteger(code) ? code : null, signal: typeof signal === 'string' ? signal : null };
       this.lastError = normalizeEasyTierError(this.stderr || (code === 0 ? '' : `EasyTier 进程退出，代码 ${code ?? signal ?? '未知'}`));
       this.state = code === 0 ? '已退出' : '启动失败';
@@ -160,14 +203,14 @@ export class EasyTierManager {
       connectors.some(row=>row?.status===0&&(row.url?.url===peer||row.url===peer))
     ):null;
     try{
-      if(!Array.isArray(peers)){this.paths=[];return;}
-      this.paths=peers.filter(row=>row.cost!=='Local').slice(0,32).map(row=>({
+      if(!Array.isArray(peers)){this.#replacePaths();return;}
+      this.#replacePaths(peers.filter(row=>row.cost!=='Local').slice(0,32).map(row=>({
         ipv4:String(row.ipv4||'').replace(/[^0-9./]/g,'').slice(0,20),
         route:/relay/i.test(row.cost)?'中继':/p2p/i.test(row.cost)?'直连':'未知',
         transport:String(row.tunnel_proto||'').match(/^(?:tcp|udp|quic|wg|ws|wss|icmp)$/i)?.[0]||'',
         latencyMs:parseFloat(row.lat_ms)||null,lossRate:Number.isFinite(parseFloat(row.loss_rate))?parseFloat(row.loss_rate):null
-      }));
-    }catch{if(this.child===owner)this.paths=[];}
+      })));
+    }catch{if(this.child===owner)this.#replacePaths();}
   }
   async node() {
     if (!this.child) return null;
@@ -180,7 +223,7 @@ export class EasyTierManager {
   }
   async stop() {
     const child = this.child; if (!child) return;
-    this.child = null; this.state = '已暂停';this.paths=[];this.connectedPeers=null;this.probes=[];
+    this.child = null; this.state = '已暂停';this.#replacePaths();this.connectedPeers=null;this.probes=[];
     // Only the exact ChildProcess created above is eligible for termination.
     await new Promise(resolve => { const timer = setTimeout(resolve, 5000); child.once('exit', () => { clearTimeout(timer); resolve(); }); child.kill(); });
   }

@@ -20,6 +20,7 @@ final class SentMessages {
     }
     private final Map<String, List<Pending>> pending = new HashMap<>();
     private final Map<String, Set<String>> matched = new HashMap<>();
+    private final MobileState.PageProjection projection = new MobileState.PageProjection();
 
     static Map<String, JSONObject> users(JSONObject thread) throws Exception {
         Map<String, JSONObject> out = new LinkedHashMap<>();
@@ -79,7 +80,7 @@ final class SentMessages {
     JSONObject project(JSONObject thread, JSONObject older) throws Exception {
         // A matching text in a backfilled page is not an echo of a new send.
         JSONObject live = project(thread);
-        return older == null ? live : MobileState.prependHistory(live, older);
+        return older == null ? live : MobileState.prependHistory(live, older, projection);
     }
 
     synchronized JSONObject project(JSONObject thread) throws Exception {
@@ -92,12 +93,11 @@ final class SentMessages {
         Iterator<Pending> iterator = rows.iterator();
         while (iterator.hasNext()) {
             Pending row = iterator.next();
-            String text = row.text.trim();
             String found = null;
             for (Map.Entry<String, JSONObject> entry : canonical.entrySet()) {
                 String key = entry.getKey();
                 if (row.before.contains(key) || consumed.contains(key)) continue;
-                if (text.equals(ChatRows.userText(entry.getValue().optString("text")).trim())) {
+                if (ChatRows.matchesUserText(row.text, entry.getValue().optString("text"))) {
                     found = key;
                     break;
                 }

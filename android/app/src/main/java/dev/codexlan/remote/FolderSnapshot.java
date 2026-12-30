@@ -1,8 +1,11 @@
 package dev.codexlan.remote;
 
 import android.content.SharedPreferences;
+import dev.codexlan.remote.ConversationStatus.Task;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.Predicate;
 import org.json.JSONObject;
@@ -11,8 +14,13 @@ import org.json.JSONObject;
 final class FolderSnapshot {
     record Filter(String query, String selected, String progress, String workspace, boolean canCreate) {}
 
+    @FunctionalInterface
+    interface Working {
+        boolean test(JSONObject row, String id, boolean selected);
+    }
+
     private static final class Row {
-        private static final String[] TEXT = {"name", "groupId", "workspaceId", "groupName", "activeTurnId", "runtimeStatus"};
+        private static final String[] TEXT = {"name", "groupId", "workspaceId", "groupName", "activeTurnId", "runtimeStatus", "taskSignal"};
         private static final String[] FLAGS = {"pinned", "projectPinned", "ready", "historyPending", "metadataOnly"};
         private final String[] text = new String[TEXT.length];
         private final boolean[] flags = new boolean[FLAGS.length];
@@ -26,14 +34,6 @@ final class FolderSnapshot {
         Row(String computer, String id) {
             this.id = id;
             unreadKey = ConversationUnread.key(computer, id);
-        }
-
-        boolean updateIndicators(boolean running, SharedPreferences preferences) {
-            String turn = ConversationUnread.turnId(preferences, unreadKey);
-            boolean changed = working != running || !turn.equals(unread);
-            working = running;
-            unread = turn;
-            return changed;
         }
 
         boolean updateFields(JSONObject row) {
@@ -62,6 +62,7 @@ final class FolderSnapshot {
     private Filter last;
     private String selectedGroup = "";
     private boolean needsGrouping = true;
+    private boolean unreadChanged, taskGroupChanged;
 
     FolderSnapshot(String computer, SharedPreferences unread) {
         this.computer = computer;
@@ -77,21 +78,61 @@ final class FolderSnapshot {
     void grouped() { needsGrouping = false; }
     String selectedGroup() { return selectedGroup; }
 
+    boolean canPatchWorking(boolean overview) {
+        return !needsGrouping() && !unreadChanged && !(overview && taskGroupChanged);
+    }
+
+    // Use the same ordered, workspace- and archive-filtered scan for grouping and change detection.
+    void collectGroups(Map<String, List<JSONObject>> groups, boolean overview, Predicate<JSONObject> matches) {
+        if (last == null) throw new IllegalStateException("Incomplete folder snapshot");
+        groups.clear();
+        Map<Task, List<JSONObject>> tasks = overview ? new EnumMap<>(Task.class) : null;
+        for (Row entry : rows) {
+            JSONObject row = entry.source;
+            if (!matches.test(row)) continue;
+            if (overview) {
+                Task task = ConversationStatus.task(row, entry.working, !entry.unread.isEmpty());
+                if (task != Task.NONE) tasks.computeIfAbsent(task, ignored -> new ArrayList<>()).add(row);
+            } else {
+                groups.computeIfAbsent(row.optString("groupId", "chats"), ignored -> new ArrayList<>()).add(row);
+            }
+        }
+        if (overview) tasks.forEach((task, members) -> groups.put(task.label, members));
+    }
+
     boolean update(List<JSONObject> source, Filter next, PendingArchives archives, Predicate<JSONObject> working) {
+        return updateWithIds(source, next, archives, (row, id, selected) -> working.test(row));
+    }
+
+    boolean updateWithIds(List<JSONObject> source, Filter next, PendingArchives archives, Working working) {
         boolean fieldsChanged = !next.equals(last);
-        boolean indicatorsChanged = false;
+        boolean workingChanged = false;
+        unreadChanged = taskGroupChanged = false;
         last = null; // A failed scan must not leave a partially updated snapshot valid.
         selectedGroup = "";
+        Row displaced = null;
         int count = 0;
         for (JSONObject row : source) {
             String id = row.optString("id");
-            if (next.selected.equals(id)) selectedGroup = row.optString("groupId", "chats");
+            boolean selected = next.selected.equals(id);
+            if (selected) selectedGroup = row.optString("groupId", "chats");
             if (!next.workspace.isEmpty() && !next.workspace.equals(row.optString("workspaceId"))) continue;
             if (archives.hides(computer, id)) continue;
 
             Row entry = count < rows.size() ? rows.get(count) : null;
             if (entry == null || !entry.id.equals(id)) {
-                entry = new Row(computer, id);
+                // After an insertion, carry the displaced row forward one slot at a time.
+                if (displaced != null && displaced.id.equals(id)) {
+                    Row match = displaced;
+                    displaced = entry;
+                    entry = match;
+                } else if (count + 1 < rows.size() && rows.get(count + 1).id.equals(id)) {
+                    // After a removal, swap the following row forward so each slot stays distinct.
+                    entry = rows.set(count + 1, entry);
+                } else {
+                    displaced = entry;
+                    entry = new Row(computer, id);
+                }
                 if (count == rows.size()) rows.add(entry);
                 else rows.set(count, entry);
                 fieldsChanged = true;
@@ -103,7 +144,20 @@ final class FolderSnapshot {
             }
             // Even after a change, consume the complete scan for the next broadcast.
             fieldsChanged |= entry.updateFields(row);
-            indicatorsChanged |= entry.updateIndicators(working.test(row), unread);
+            String turn = ConversationUnread.turnId(unread, entry.unreadKey);
+            if (!turn.equals(entry.unread)) {
+                entry.unread = turn;
+                unreadChanged = true;
+            }
+            boolean running = working.test(row, id, selected);
+            if (entry.working != running) {
+                entry.working = running;
+                workingChanged = true;
+                // Approval and question groups take precedence over the working bit.
+                if (!taskGroupChanged && ConversationStatus.task(row, true, false) == Task.RUNNING) {
+                    taskGroupChanged = true;
+                }
+            }
             count++;
         }
         if (count < rows.size()) {
@@ -112,6 +166,6 @@ final class FolderSnapshot {
         }
         last = next;
         needsGrouping |= fieldsChanged;
-        return fieldsChanged || indicatorsChanged;
+        return fieldsChanged || workingChanged || unreadChanged;
     }
 }

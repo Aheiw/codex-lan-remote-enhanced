@@ -79,12 +79,14 @@ public class LanRecoveryTest {
                 never.await();
             } finally { cancelled.countDown(); }
         }, name -> name.equals("old") ? old : name.equals("fresh") ? fresh : client(name), (api,deadline) -> {
-            if(api!=fresh) {
+            if(api==old) {
+                // Only a still-running probe is retired when the new route wins.
+                // Let cancellation end it even if the test worker was descheduled.
                 started.countDown();
-                try { never.await(1,TimeUnit.SECONDS); }
-                finally { if(api==old)cancelled.countDown(); }
-                throw new IOException();
+                try { never.await(); }
+                finally { cancelled.countDown(); }
             }
+            if(api!=fresh) throw new IOException();
         }, () -> true, 5000);
         assertSame(fresh,winner);
         assertTrue(cancelled.await(3,TimeUnit.SECONDS));
